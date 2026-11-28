@@ -1,0 +1,494 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+/// Default bounded output channel capacity (in read chunks) for backpressure.
+pub const DEFAULT_OUTPUT_CHANNEL_CAPACITY: usize = 64;
+
+/// Default per-read chunk size in bytes.
+pub const DEFAULT_READ_CHUNK_SIZE: usize = 8192;
+
+/// Unified error type for `tt-pty`.
+#[derive(Debug, Error)]
+pub enum PtyError {
+    #[error("failed to open pty: {0}")]
+    Open(String),
+
+    #[error("failed to spawn shell '{shell}': {reason}")]
+    Spawn { shell: String, reason: String },
+
+    #[error("failed to resize pty: {0}")]
+    Resize(String),
+
+    #[error("pty io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("pty session is already closed")]
+    Closed,
+
+    #[error("internal pty lock poisoned")]
+    LockPoisoned,
+}
+
+/// Convenience result alias for `tt-pty`.
+pub type PtyResult<T> = Result<T, PtyError>;
+
+/// Launch configuration for a local pseudo-terminal shell session.
+#[derive(Debug, Clone)]
+pub struct PtyConfig {
+    /// Shell executable override. When `None`, `detect_default_shell()` is used.
+    pub shell: Option<String>,
+    /// Optional command arguments passed to the shell.
+    pub args: Vec<String>,
+    /// Optional initial working directory.
+    pub cwd: Option<PathBuf>,
+    /// Initial terminal width in columns.
+    pub cols: u16,
+    /// Initial terminal height in rows.
+    pub rows: u16,
+    /// Extra environment variables merged on top of default terminal env vars.
+    pub env: Vec<(String, String)>,
+    /// Bounded channel capacity for output chunks (prevents unbounded RAM growth).
+    pub output_channel_capacity: usize,
+    /// Buffer size per PTY read call in bytes.
+    pub read_chunk_size: usize,
+}
+
+impl Default for PtyConfig {
+    fn default() -> Self {
+        Self {
+            shell: None,
+            args: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+            output_channel_capacity: DEFAULT_OUTPUT_CHANNEL_CAPACITY,
+            read_chunk_size: DEFAULT_READ_CHUNK_SIZE,
+        }
+    }
+}
+
+/// Events emitted by a running `LocalPty` over its bounded receiver channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyEvent {
+    Output(Vec<u8>),
+    Exit(Option<u32>),
+    Error(String),
+}
+
+/// Detect the platform's preferred interactive local shell.
+///
+/// - Unix/macOS: `$SHELL` (if present on disk), then `/bin/zsh`, `/bin/bash`, `/bin/sh`.
+/// - Windows: `pwsh.exe`, then `powershell.exe`, then `%COMSPEC%` / `cmd.exe`.
+pub fn detect_default_shell() -> String {
+    #[cfg(unix)]
+    {
+        if let Ok(shell) = std::env::var("SHELL") {
+            let trimmed = shell.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                return trimmed.to_string();
+            }
+        }
+        for candidate in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            if Path::new(candidate).exists() {
+                return candidate.to_string();
+            }
+        }
+        "/bin/sh".to_string()
+    }
+
+    #[cfg(windows)]
+    {
+        for candidate in ["pwsh.exe", "powershell.exe"] {
+            if find_on_path(candidate) {
+                return candidate.to_string();
+            }
+        }
+        std::env::var("COMSPEC")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "cmd.exe".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn find_on_path(binary: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(binary).is_file())
+}
+
+/// Handle to a live local shell PTY session.
+///
+/// Dropping `LocalPty` immediately closes the PTY writer, terminates any running
+/// child process, and reaps it so no zombie processes remain.
+pub struct LocalPty {
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    size: Mutex<(u16, u16)>,
+    closed: Arc<AtomicBool>,
+    pid: Option<u32>,
+    shell: String,
+}
+
+impl LocalPty {
+    /// Spawn a new local shell in a native PTY and return the control handle plus
+    /// a bounded channel receiver streaming `PtyEvent`s.
+    pub fn spawn(config: PtyConfig) -> PtyResult<(Self, mpsc::Receiver<PtyEvent>)> {
+        let cols = config.cols.max(1);
+        let rows = config.rows.max(1);
+        let channel_cap = config.output_channel_capacity.max(1);
+        let chunk_size = config.read_chunk_size.max(256);
+
+        let shell = config.shell.unwrap_or_else(detect_default_shell);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| PtyError::Open(err.to_string()))?;
+
+        let mut cmd = CommandBuilder::new(&shell);
+        for arg in &config.args {
+            cmd.arg(arg);
+        }
+        if let Some(cwd) = &config.cwd {
+            cmd.cwd(cwd);
+        }
+
+        // Standard terminal environment defaults (overridable via `config.env`).
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        if std::env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+        for (key, value) in &config.env {
+            cmd.env(key, value);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| PtyError::Spawn {
+                shell: shell.clone(),
+                reason: err.to_string(),
+            })?;
+
+        // Drop slave immediately in parent so master receives EOF when child exits.
+        drop(pair.slave);
+
+        let pid = child.process_id();
+        tracing::debug!(shell = %shell, pid = ?pid, cols, rows, "spawned local pty");
+        let killer = child.clone_killer();
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| PtyError::Open(err.to_string()))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|err| PtyError::Open(err.to_string()))?;
+
+        let child = Arc::new(Mutex::new(child));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(channel_cap);
+
+        let reader_child = Arc::clone(&child);
+        let reader_closed = Arc::clone(&closed);
+
+        thread::Builder::new()
+            .name("tt-pty-reader".to_string())
+            .spawn(move || {
+                let mut buf = vec![0u8; chunk_size];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx
+                                .blocking_send(PtyEvent::Output(buf[..n].to_vec()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if !reader_closed.load(Ordering::Acquire) {
+                                let _ = tx.blocking_send(PtyEvent::Error(err.to_string()));
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                let exit_code = reader_child
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.try_wait().ok().flatten())
+                    .map(|status| status.exit_code());
+                let _ = tx.blocking_send(PtyEvent::Exit(exit_code));
+            })
+            .map_err(PtyError::Io)?;
+
+        Ok((
+            Self {
+                master: Mutex::new(Some(pair.master)),
+                writer: Mutex::new(Some(writer)),
+                child,
+                killer: Mutex::new(killer),
+                size: Mutex::new((cols, rows)),
+                closed,
+                pid,
+                shell,
+            },
+            rx,
+        ))
+    }
+
+    /// Write raw bytes (e.g. keyboard input or pasted text) to the PTY stdin.
+    pub fn write(&self, data: &[u8]) -> PtyResult<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PtyError::Closed);
+        }
+        let mut guard = self.writer.lock().map_err(|_| PtyError::LockPoisoned)?;
+        let writer = guard.as_mut().ok_or(PtyError::Closed)?;
+        writer.write_all(data)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Resize the PTY grid dimensions (clamped to at least 1x1).
+    pub fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PtyError::Closed);
+        }
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+
+        let guard = self.master.lock().map_err(|_| PtyError::LockPoisoned)?;
+        let master = guard.as_ref().ok_or(PtyError::Closed)?;
+        master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| PtyError::Resize(err.to_string()))?;
+
+        let mut size_guard = self.size.lock().map_err(|_| PtyError::LockPoisoned)?;
+        *size_guard = (cols, rows);
+        Ok(())
+    }
+
+    /// Current PTY `(cols, rows)` dimensions.
+    pub fn size(&self) -> (u16, u16) {
+        self.size.lock().map(|g| *g).unwrap_or((80, 24))
+    }
+
+    /// OS process ID of the spawned shell child, if available.
+    pub fn process_id(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Shell path/name used to launch this PTY.
+    pub fn shell(&self) -> &str {
+        &self.shell
+    }
+
+    /// Returns `true` if the child process has not yet exited.
+    pub fn is_alive(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.child
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.try_wait().ok())
+            .is_some_and(|status| status.is_none())
+    }
+
+    /// Cleanly terminate and reap the child process and close PTY handles.
+    pub fn kill(&self) -> PtyResult<()> {
+        self.shutdown_internal();
+        Ok(())
+    }
+
+    fn shutdown_internal(&self) {
+        self.closed.store(true, Ordering::Release);
+
+        // Drop writer first to signal EOF.
+        if let Ok(mut guard) = self.writer.lock() {
+            guard.take();
+        }
+
+        // Terminate child process if still running.
+        if let Ok(mut killer) = self.killer.lock() {
+            let _ = killer.kill();
+        }
+
+        // Reap child to prevent zombie accumulation.
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.wait();
+        }
+
+        // Close master handle so any blocked reader exits promptly.
+        if let Ok(mut master) = self.master.lock() {
+            master.take();
+        }
+    }
+}
+
+impl Drop for LocalPty {
+    fn drop(&mut self) {
+        self.shutdown_internal();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn collect_until_contains(
+        rx: &mut mpsc::Receiver<PtyEvent>,
+        needle: &str,
+        timeout: Duration,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        let mut collected = String::new();
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(PtyEvent::Output(bytes)) => {
+                    collected.push_str(&String::from_utf8_lossy(&bytes));
+                    if collected.contains(needle) {
+                        return collected;
+                    }
+                }
+                Ok(PtyEvent::Exit(_)) => break,
+                Ok(PtyEvent::Error(_)) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        collected
+    }
+
+    #[test]
+    fn detects_default_shell() {
+        let shell = detect_default_shell();
+        assert!(!shell.trim().is_empty());
+    }
+
+    #[test]
+    fn spawns_real_shell_runs_echo_and_resizes() {
+        #[cfg(unix)]
+        let config = PtyConfig {
+            shell: Some("/bin/sh".to_string()),
+            cols: 80,
+            rows: 24,
+            ..PtyConfig::default()
+        };
+
+        #[cfg(windows)]
+        let config = PtyConfig {
+            shell: Some("cmd.exe".to_string()),
+            cols: 80,
+            rows: 24,
+            ..PtyConfig::default()
+        };
+
+        let (pty, mut rx) = LocalPty::spawn(config).expect("spawn local shell");
+        assert!(pty.process_id().is_some());
+        assert_eq!(pty.size(), (80, 24));
+
+        pty.write(b"echo TT_PTY_ECHO_OK_98765\r\n")
+            .expect("write echo command");
+        let output =
+            collect_until_contains(&mut rx, "TT_PTY_ECHO_OK_98765", Duration::from_secs(5));
+        assert!(
+            output.contains("TT_PTY_ECHO_OK_98765"),
+            "expected echo marker in PTY output, got: {output:?}"
+        );
+
+        pty.resize(120, 40).expect("resize pty");
+        assert_eq!(pty.size(), (120, 40));
+
+        pty.write(b"echo TT_PTY_AFTER_RESIZE_54321\r\n")
+            .expect("write post-resize echo");
+        let after =
+            collect_until_contains(&mut rx, "TT_PTY_AFTER_RESIZE_54321", Duration::from_secs(5));
+        assert!(
+            after.contains("TT_PTY_AFTER_RESIZE_54321"),
+            "expected post-resize marker, got: {after:?}"
+        );
+
+        pty.kill().expect("kill pty");
+        assert!(!pty.is_alive());
+    }
+
+    #[test]
+    fn clean_drop_kills_and_reaps_child_process() {
+        #[cfg(unix)]
+        let config = PtyConfig {
+            shell: Some("/bin/sh".to_string()),
+            args: vec!["-c".to_string(), "sleep 60".to_string()],
+            ..PtyConfig::default()
+        };
+
+        #[cfg(windows)]
+        let config = PtyConfig {
+            shell: Some("cmd.exe".to_string()),
+            args: vec!["/C".to_string(), "ping -n 60 127.0.0.1 >nul".to_string()],
+            ..PtyConfig::default()
+        };
+
+        let (pty, _rx) = LocalPty::spawn(config).expect("spawn sleeping shell");
+        let pid = pty.process_id().expect("child pid should be present");
+        assert!(pty.is_alive());
+
+        let start = Instant::now();
+        drop(pty);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "dropping LocalPty took too long"
+        );
+
+        #[cfg(unix)]
+        {
+            // Give the kernel a brief window to finalize process table cleanup.
+            let mut gone = false;
+            for _ in 0..20 {
+                // SAFETY: `kill(pid, 0)` only checks process existence.
+                let rc = unsafe {
+                    unsafe extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    kill(pid as i32, 0)
+                };
+                if rc != 0 {
+                    gone = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(gone, "child pid {pid} still alive after LocalPty drop");
+        }
+    }
+}
