@@ -1,0 +1,2179 @@
+use std::cell::Cell;
+use std::ops::Range;
+use std::panic::Location;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::{
+    App, AppContext, BorderStyle, Bounds, ClipboardItem, Context, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, LayoutId,
+    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign,
+    TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
+};
+use tokio::sync::mpsc;
+use tt_core::{HostProfile, SharedRuntime};
+use tt_pty::{LocalPty, PtyConfig, PtyEvent};
+use tt_ssh::{SessionEvent, SshSession, SshShellEvent};
+use tt_term::{
+    CursorKind, DEFAULT_SCROLLBACK_LINES, FrameCoalescer, KeyInput, Modifiers as TermModifiers,
+    MouseButton as TermMouseButton, MouseEventKind, MouseInput, RenderSnapshot, SearchHighlight,
+    SelectionMode, TerminalEngine, WarmTermPalette, encode_key, encode_mouse, encode_paste,
+};
+use uuid::Uuid;
+
+use crate::state::AppState;
+use crate::theme::{RADIUS_MD, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla};
+
+const PADDING_X: f32 = 12.0;
+const PADDING_Y: f32 = 8.0;
+
+/// Lifecycle events emitted by `TerminalView` so `WorkspaceView` keeps Monitor/SFTP synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalViewEvent {
+    Connected,
+    Focused,
+    Disconnected,
+}
+
+/// Session origin descriptor for display, icons, and reconnect logic.
+#[derive(Debug, Clone)]
+pub enum TerminalSessionKind {
+    Local { shell: String },
+    Ssh { host: Box<HostProfile> },
+}
+
+enum SshWriterCmd {
+    Write(Vec<u8>),
+    Resize { cols: u32, rows: u32 },
+    Close,
+}
+
+enum SshBridgeEvent {
+    Connected {
+        session: SshSession,
+        writer_tx: mpsc::Sender<SshWriterCmd>,
+    },
+    Banner(String),
+    Data(Vec<u8>),
+    Disconnected(String),
+}
+
+/// Active transport backing a `TerminalView`.
+enum TerminalBackend {
+    Local(Arc<LocalPty>),
+    Connecting,
+    Ssh {
+        _session: SshSession,
+        writer_tx: mpsc::Sender<SshWriterCmd>,
+    },
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CellMetrics {
+    width: f32,
+    height: f32,
+}
+
+impl Default for CellMetrics {
+    fn default() -> Self {
+        Self {
+            width: 8.2,
+            height: 19.0,
+        }
+    }
+}
+
+/// Native GPU terminal pane mounted inside `DockArea` as tabs or split panes.
+pub struct TerminalView {
+    id: Uuid,
+    kind: TerminalSessionKind,
+    title: String,
+    app_state: Entity<AppState>,
+    engine: Arc<Mutex<TerminalEngine>>,
+    backend: TerminalBackend,
+    focus_handle: FocusHandle,
+    active: bool,
+    cursor_blink_on: bool,
+    marked_text: String,
+    search_open: bool,
+    search_input: Entity<InputState>,
+    cell_metrics: Rc<Cell<CellMetrics>>,
+    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    selection_dragging: bool,
+    closed: Arc<AtomicBool>,
+    exited_banner: Option<String>,
+    cached_font_request: String,
+    cached_resolved_font: Option<String>,
+    _reader_task: Option<Task<()>>,
+    _blink_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TerminalView {
+    /// Spawn a new interactive local shell terminal pane via `tt_pty::LocalPty`.
+    pub fn new_local(
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scrollback = app_state.read(cx).settings.scrollback_lines as usize;
+        let scrollback = if scrollback == 0 {
+            DEFAULT_SCROLLBACK_LINES
+        } else {
+            scrollback
+        };
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(80, 24, scrollback)));
+        let focus_handle = cx.focus_handle();
+        let search_input = cx.new(|cx| {
+            let ph = app_state
+                .read(cx)
+                .i18n
+                .t("terminal.search_placeholder")
+                .to_string();
+            InputState::new(window, cx).placeholder(ph)
+        });
+
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    if let Ok(mut eng) = this.engine.lock() {
+                        eng.search(&query);
+                    }
+                    cx.notify();
+                } else if matches!(event, InputEvent::PressEnter { .. }) {
+                    if let Ok(mut eng) = this.engine.lock() {
+                        eng.next_match();
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let shell = tt_pty::detect_default_shell();
+        let shell_label = std::path::Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("shell")
+            .to_string();
+
+        let mut view = Self {
+            id: Uuid::new_v4(),
+            kind: TerminalSessionKind::Local {
+                shell: shell.clone(),
+            },
+            title: shell_label,
+            app_state,
+            engine,
+            backend: TerminalBackend::Disconnected,
+            focus_handle,
+            active: true,
+            cursor_blink_on: true,
+            marked_text: String::new(),
+            search_open: false,
+            search_input,
+            cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            selection_dragging: false,
+            closed: Arc::new(AtomicBool::new(false)),
+            exited_banner: None,
+            cached_font_request: String::new(),
+            cached_resolved_font: None,
+            _reader_task: None,
+            _blink_task: None,
+            _subscriptions: vec![search_sub],
+        };
+
+        view.attach_focus_observers(window, cx);
+        view.start_local_shell(cx);
+        view.sync_cursor_blink(window, cx);
+        view
+    }
+
+    /// Spawn a live multiplexed SSH terminal pane via `tt_ssh::SshSession` + `SshShellChannel`.
+    pub fn new_ssh(
+        host: HostProfile,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scrollback = app_state.read(cx).settings.scrollback_lines as usize;
+        let scrollback = if scrollback == 0 {
+            DEFAULT_SCROLLBACK_LINES
+        } else {
+            scrollback
+        };
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(80, 24, scrollback)));
+        let focus_handle = cx.focus_handle();
+        let search_input = cx.new(|cx| {
+            let ph = app_state
+                .read(cx)
+                .i18n
+                .t("terminal.search_placeholder")
+                .to_string();
+            InputState::new(window, cx).placeholder(ph)
+        });
+
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    if let Ok(mut eng) = this.engine.lock() {
+                        eng.search(&query);
+                    }
+                    cx.notify();
+                } else if matches!(event, InputEvent::PressEnter { .. }) {
+                    if let Ok(mut eng) = this.engine.lock() {
+                        eng.next_match();
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let title = host.name.clone();
+        let mut view = Self {
+            id: Uuid::new_v4(),
+            kind: TerminalSessionKind::Ssh {
+                host: Box::new(host),
+            },
+            title,
+            app_state,
+            engine,
+            backend: TerminalBackend::Connecting,
+            focus_handle,
+            active: true,
+            cursor_blink_on: true,
+            marked_text: String::new(),
+            search_open: false,
+            search_input,
+            cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            selection_dragging: false,
+            closed: Arc::new(AtomicBool::new(false)),
+            exited_banner: None,
+            cached_font_request: String::new(),
+            cached_resolved_font: None,
+            _reader_task: None,
+            _blink_task: None,
+            _subscriptions: vec![search_sub],
+        };
+
+        view.attach_focus_observers(window, cx);
+        view.start_ssh_session(false, cx);
+        view.sync_cursor_blink(window, cx);
+        view
+    }
+
+    fn attach_focus_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus_handle = self.focus_handle.clone();
+        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.sync_cursor_blink(window, cx);
+        });
+        let focus_sub = cx.on_focus(&focus_handle, window, |this, window, cx| {
+            this.cursor_blink_on = true;
+            this.sync_cursor_blink(window, cx);
+            cx.notify();
+        });
+        let blur_sub = cx.on_blur(&focus_handle, window, |this, window, cx| {
+            this.cursor_blink_on = true;
+            this.sync_cursor_blink(window, cx);
+            cx.notify();
+        });
+        self._subscriptions.push(act_sub);
+        self._subscriptions.push(focus_sub);
+        self._subscriptions.push(blur_sub);
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Ok(eng) = self.engine.lock()
+            && let Some(osc_title) = eng.title()
+            && !osc_title.trim().is_empty()
+        {
+            return osc_title;
+        }
+        self.title.clone()
+    }
+
+    /// Write raw bytes to the active PTY/SSH backend.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match &self.backend {
+            TerminalBackend::Local(pty) => {
+                if let Err(err) = pty.write(bytes) {
+                    tracing::warn!(error = %err, "failed to write to local pty");
+                }
+            }
+            TerminalBackend::Ssh { writer_tx, .. } => {
+                let _ = writer_tx.try_send(SshWriterCmd::Write(bytes.to_vec()));
+            }
+            TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
+        }
+    }
+
+    /// Insert or immediately execute a command string (used by Quick Scripts & broadcast).
+    pub fn send_text(&mut self, text: &str, execute: bool, cx: &mut Context<Self>) {
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.scroll_to_bottom();
+        }
+        let mut payload = text.as_bytes().to_vec();
+        if execute && !text.ends_with('\r') && !text.ends_with('\n') {
+            payload.push(b'\r');
+        }
+        self.write_bytes(&payload);
+        cx.notify();
+    }
+
+    pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = !self.search_open;
+        if self.search_open {
+            let search_focus = self.search_input.read(cx).focus_handle(cx);
+            window.focus(&search_focus, cx);
+        } else {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.clear_search();
+            }
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reconnect local PTY or SSH session while preserving the existing scrollback buffer.
+    pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exited_banner = None;
+        match &self.kind {
+            TerminalSessionKind::Local { .. } => {
+                self.start_local_shell(cx);
+            }
+            TerminalSessionKind::Ssh { .. } => {
+                self.start_ssh_session(true, cx);
+            }
+        }
+        self.sync_cursor_blink(window, cx);
+        cx.notify();
+    }
+
+    fn start_local_shell(&mut self, cx: &mut Context<Self>) {
+        let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
+        let shell = match &self.kind {
+            TerminalSessionKind::Local { shell } => Some(shell.clone()),
+            TerminalSessionKind::Ssh { .. } => None,
+        };
+
+        // Launch macOS login shell (`-l`) so `.app` bundles inherit Homebrew & user PATH
+        // via `/etc/zprofile` and `~/.zprofile` instead of LaunchServices' minimal PATH.
+        #[cfg(target_os = "macos")]
+        let args = shell
+            .as_deref()
+            .and_then(|s| std::path::Path::new(s).file_name())
+            .and_then(|n| n.to_str())
+            .filter(|name| matches!(*name, "zsh" | "bash" | "fish"))
+            .map(|_| vec!["-l".to_string()])
+            .unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        let args = Vec::new();
+
+        let config = PtyConfig {
+            shell,
+            args,
+            cols: cols as u16,
+            rows: rows as u16,
+            ..PtyConfig::default()
+        };
+
+        match LocalPty::spawn(config) {
+            Ok((pty, mut rx)) => {
+                let pty = Arc::new(pty);
+                self.backend = TerminalBackend::Local(Arc::clone(&pty));
+                self.exited_banner = None;
+                self.closed.store(false, Ordering::Release);
+
+                let engine = Arc::clone(&self.engine);
+                let closed = Arc::clone(&self.closed);
+                let pty_for_replies = Arc::clone(&pty);
+
+                // Event-driven reader awaiting `tokio::sync::mpsc::Receiver::recv()` directly
+                // (zero idle wakeups) with 4ms-8ms `FrameCoalescer` burst batching.
+                let task = cx.spawn(async move |this, cx| {
+                    let mut coalescer = FrameCoalescer::default();
+                    let mut exited_reason: Option<String> = None;
+
+                    loop {
+                        if closed.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        let mut disconnected = false;
+                        if coalescer.is_empty() {
+                            match rx.recv().await {
+                                Some(PtyEvent::Output(bytes)) => {
+                                    let _ = coalescer.push(&bytes);
+                                }
+                                Some(PtyEvent::Exit(code)) => {
+                                    exited_reason = Some(match code {
+                                        Some(c) => format!("Process exited (status {c})"),
+                                        None => "Process exited".to_string(),
+                                    });
+                                    disconnected = true;
+                                }
+                                Some(PtyEvent::Error(err)) => {
+                                    exited_reason = Some(format!("PTY error: {err}"));
+                                    disconnected = true;
+                                }
+                                None => {
+                                    disconnected = true;
+                                }
+                            }
+                        }
+
+                        if !disconnected {
+                            // Short 4ms coalescing window for rapid bursts before flushing frame.
+                            cx.background_executor()
+                                .timer(Duration::from_millis(4))
+                                .await;
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(PtyEvent::Output(bytes)) => {
+                                        if coalescer.push(&bytes) {
+                                            break;
+                                        }
+                                    }
+                                    Ok(PtyEvent::Exit(code)) => {
+                                        exited_reason = Some(match code {
+                                            Some(c) => format!("Process exited (status {c})"),
+                                            None => "Process exited".to_string(),
+                                        });
+                                        disconnected = true;
+                                        break;
+                                    }
+                                    Ok(PtyEvent::Error(err)) => {
+                                        exited_reason = Some(format!("PTY error: {err}"));
+                                        disconnected = true;
+                                        break;
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(batch) = coalescer.take_batch(true) {
+                            let (pty_writes, clipboards) = {
+                                if let Ok(mut eng) = engine.lock() {
+                                    eng.feed_bytes(&batch);
+                                    (eng.drain_pty_writes(), eng.drain_clipboard_stores())
+                                } else {
+                                    (Vec::new(), Vec::new())
+                                }
+                            };
+                            for reply in pty_writes {
+                                let _ = pty_for_replies.write(&reply);
+                            }
+
+                            let keep_going = this
+                                .update(cx, |view, cx| {
+                                    for clip in clipboards {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                                    }
+                                    if view.active {
+                                        cx.notify();
+                                    }
+                                })
+                                .is_ok();
+                            if !keep_going {
+                                break;
+                            }
+                        }
+
+                        if disconnected {
+                            let reason =
+                                exited_reason.unwrap_or_else(|| "Shell session ended".to_string());
+                            let _ = this.update(cx, |view, cx| {
+                                view.exited_banner = Some(reason);
+                                view.backend = TerminalBackend::Disconnected;
+                                cx.notify();
+                            });
+                            break;
+                        }
+                    }
+                });
+                self._reader_task = Some(task);
+            }
+            Err(err) => {
+                let reason = format!("Failed to spawn local shell: {err}");
+                self.exited_banner = Some(reason);
+                self.backend = TerminalBackend::Disconnected;
+            }
+        }
+    }
+
+    fn start_ssh_session(&mut self, force_new_session: bool, cx: &mut Context<Self>) {
+        let host = match &self.kind {
+            TerminalSessionKind::Ssh { host } => (**host).clone(),
+            TerminalSessionKind::Local { .. } => return,
+        };
+        let host_id = host.id;
+        let endpoint = host.endpoint_display();
+        let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
+
+        // Close any previous SSH writer channel cleanly without dropping scrollback.
+        if let TerminalBackend::Ssh { writer_tx, .. } = &self.backend {
+            let _ = writer_tx.try_send(SshWriterCmd::Close);
+        }
+
+        self.backend = TerminalBackend::Connecting;
+        self.exited_banner = None;
+        self.closed.store(false, Ordering::Release);
+
+        if let Ok(mut eng) = self.engine.lock() {
+            let verb = if force_new_session {
+                "Reconnecting to"
+            } else {
+                "Connecting to"
+            };
+            let status_line = format!("\r\n\x1b[33m{verb} {endpoint}...\x1b[0m\r\n");
+            eng.feed_bytes(status_line.as_bytes());
+        }
+
+        let (existing_session, connect_cfg) = {
+            let st = self.app_state.read(cx);
+            let existing = if force_new_session {
+                None
+            } else {
+                st.get_live_ssh_session(host_id)
+            };
+            (existing, st.build_ssh_connect_config(&host))
+        };
+
+        let (bridge_tx, mut bridge_rx) = mpsc::channel::<SshBridgeEvent>(128);
+        let closed_for_rt = Arc::clone(&self.closed);
+
+        SharedRuntime::global().spawn(async move {
+            let session = match existing_session {
+                Some(s) => s,
+                None => match SshSession::connect(connect_cfg).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = bridge_tx
+                            .send(SshBridgeEvent::Disconnected(format!(
+                                "SSH connection failed: {err}"
+                            )))
+                            .await;
+                        return;
+                    }
+                },
+            };
+
+            if closed_for_rt.load(Ordering::Acquire) {
+                return;
+            }
+
+            let shell = match session
+                .open_shell(cols as u32, rows as u32, "xterm-256color")
+                .await
+            {
+                Ok(ch) => ch,
+                Err(err) => {
+                    let _ = bridge_tx
+                        .send(SshBridgeEvent::Disconnected(format!(
+                            "Failed to open remote shell: {err}"
+                        )))
+                        .await;
+                    return;
+                }
+            };
+
+            let (writer, mut shell_rx) = shell.split();
+            let (writer_tx, mut writer_rx) = mpsc::channel::<SshWriterCmd>(256);
+
+            // Single ordered writer task per shell guarantees FIFO delivery of keystrokes & resizes.
+            tokio::spawn(async move {
+                while let Some(cmd) = writer_rx.recv().await {
+                    match cmd {
+                        SshWriterCmd::Write(bytes) => {
+                            if writer.write(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        SshWriterCmd::Resize { cols, rows } => {
+                            let _ = writer.resize(cols, rows).await;
+                        }
+                        SshWriterCmd::Close => {
+                            let _ = writer.close().await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let mut session_events = session.subscribe_events();
+            if bridge_tx
+                .send(SshBridgeEvent::Connected { session, writer_tx })
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            loop {
+                if closed_for_rt.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::select! {
+                    shell_ev = shell_rx.recv() => {
+                        match shell_ev {
+                            Some(SshShellEvent::Data(bytes))
+                            | Some(SshShellEvent::ExtendedData { data: bytes, .. }) => {
+                                if bridge_tx.send(SshBridgeEvent::Data(bytes)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(SshShellEvent::ExitStatus(code)) => {
+                                let _ = bridge_tx
+                                    .send(SshBridgeEvent::Disconnected(format!(
+                                        "Remote shell exited (status {code})"
+                                    )))
+                                    .await;
+                                break;
+                            }
+                            Some(SshShellEvent::ExitSignal { signal, message, .. }) => {
+                                let msg = if message.is_empty() {
+                                    format!("Remote shell killed by {signal}")
+                                } else {
+                                    format!("Remote shell killed by {signal}: {message}")
+                                };
+                                let _ = bridge_tx.send(SshBridgeEvent::Disconnected(msg)).await;
+                                break;
+                            }
+                            Some(SshShellEvent::Eof) => {}
+                            Some(SshShellEvent::Closed) | None => {
+                                let _ = bridge_tx
+                                    .send(SshBridgeEvent::Disconnected(
+                                        "Remote SSH channel closed".to_string(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                    sess_ev = session_events.recv() => {
+                        match sess_ev {
+                            Ok(SessionEvent::Banner(text)) => {
+                                let _ = bridge_tx.send(SshBridgeEvent::Banner(text)).await;
+                            }
+                            Ok(SessionEvent::Disconnected { reason }) => {
+                                let _ = bridge_tx
+                                    .send(SshBridgeEvent::Disconnected(format!(
+                                        "SSH disconnected: {reason}"
+                                    )))
+                                    .await;
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        let engine = Arc::clone(&self.engine);
+        let closed = Arc::clone(&self.closed);
+        let app_state = self.app_state.clone();
+
+        let task = cx.spawn(async move |this, cx| {
+            let mut coalescer = FrameCoalescer::default();
+            let mut active_writer: Option<mpsc::Sender<SshWriterCmd>> = None;
+
+            loop {
+                if closed.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let mut disconnect_reason: Option<String> = None;
+
+                if coalescer.is_empty() {
+                    match bridge_rx.recv().await {
+                        Some(SshBridgeEvent::Connected { session, writer_tx }) => {
+                            active_writer = Some(writer_tx.clone());
+                            let ok = this
+                                .update(cx, |view, cx| {
+                                    view.backend = TerminalBackend::Ssh {
+                                        _session: session.clone(),
+                                        writer_tx: writer_tx.clone(),
+                                    };
+                                    view.exited_banner = None;
+                                    app_state.update(cx, |st, _| {
+                                        st.register_ssh_session(host_id, session);
+                                    });
+                                    cx.emit(TerminalViewEvent::Connected);
+                                    cx.notify();
+                                })
+                                .is_ok();
+                            if !ok {
+                                break;
+                            }
+                            // Sync current viewport size immediately after shell attach.
+                            let (c, r) = engine.lock().map(|e| e.size()).unwrap_or((80, 24));
+                            let _ = writer_tx.try_send(SshWriterCmd::Resize {
+                                cols: c as u32,
+                                rows: r as u32,
+                            });
+                            continue;
+                        }
+                        Some(SshBridgeEvent::Banner(banner)) => {
+                            let formatted = banner.replace('\n', "\r\n");
+                            let _ = coalescer.push(formatted.as_bytes());
+                        }
+                        Some(SshBridgeEvent::Data(bytes)) => {
+                            let _ = coalescer.push(&bytes);
+                        }
+                        Some(SshBridgeEvent::Disconnected(reason)) => {
+                            disconnect_reason = Some(reason);
+                        }
+                        None => {
+                            disconnect_reason = Some("SSH session ended".to_string());
+                        }
+                    }
+                }
+
+                if disconnect_reason.is_none() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(4))
+                        .await;
+                    loop {
+                        match bridge_rx.try_recv() {
+                            Ok(SshBridgeEvent::Data(bytes)) => {
+                                if coalescer.push(&bytes) {
+                                    break;
+                                }
+                            }
+                            Ok(SshBridgeEvent::Banner(banner)) => {
+                                let formatted = banner.replace('\n', "\r\n");
+                                if coalescer.push(formatted.as_bytes()) {
+                                    break;
+                                }
+                            }
+                            Ok(SshBridgeEvent::Connected { session, writer_tx }) => {
+                                active_writer = Some(writer_tx.clone());
+                                let _ = this.update(cx, |view, cx| {
+                                    view.backend = TerminalBackend::Ssh {
+                                        _session: session.clone(),
+                                        writer_tx,
+                                    };
+                                    app_state.update(cx, |st, _| {
+                                        st.register_ssh_session(host_id, session);
+                                    });
+                                    cx.emit(TerminalViewEvent::Connected);
+                                    cx.notify();
+                                });
+                            }
+                            Ok(SshBridgeEvent::Disconnected(reason)) => {
+                                disconnect_reason = Some(reason);
+                                break;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                disconnect_reason = Some("SSH session ended".to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(batch) = coalescer.take_batch(true) {
+                    let (pty_writes, clipboards) = {
+                        if let Ok(mut eng) = engine.lock() {
+                            eng.feed_bytes(&batch);
+                            (eng.drain_pty_writes(), eng.drain_clipboard_stores())
+                        } else {
+                            (Vec::new(), Vec::new())
+                        }
+                    };
+                    if let Some(ref writer_tx) = active_writer {
+                        for reply in pty_writes {
+                            let _ = writer_tx.try_send(SshWriterCmd::Write(reply));
+                        }
+                    }
+
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            for clip in clipboards {
+                                cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                            }
+                            if view.active {
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !keep_going {
+                        break;
+                    }
+                }
+
+                if let Some(reason) = disconnect_reason {
+                    let _ = this.update(cx, |view, cx| {
+                        view.exited_banner = Some(reason.clone());
+                        view.backend = TerminalBackend::Disconnected;
+                        app_state.update(cx, |st, _| {
+                            if st
+                                .active_ssh_sessions
+                                .get(&host_id)
+                                .is_some_and(|s| !s.is_connected())
+                            {
+                                st.remove_ssh_session(host_id);
+                            }
+                        });
+                        cx.emit(TerminalViewEvent::Disconnected);
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        });
+        self._reader_task = Some(task);
+    }
+
+    /// Start or suspend the 530ms cursor blink timer so unfocused or hidden windows
+    /// perform ZERO background wakeups or Metal repaints.
+    fn sync_cursor_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let should_blink = self.active
+            && self.exited_banner.is_none()
+            && !self.closed.load(Ordering::Acquire)
+            && window.is_window_active()
+            && self.focus_handle.is_focused(window);
+
+        if !should_blink {
+            self._blink_task = None;
+            self.cursor_blink_on = true;
+            return;
+        }
+        if self._blink_task.is_some() {
+            return;
+        }
+
+        let closed = Arc::clone(&self.closed);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                if closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let keep = this
+                    .update_in(cx, |view, window, cx| {
+                        let active_focus = view.active
+                            && view.exited_banner.is_none()
+                            && window.is_window_active()
+                            && view.focus_handle.is_focused(window);
+                        if active_focus {
+                            view.cursor_blink_on = !view.cursor_blink_on;
+                            cx.notify();
+                            true
+                        } else {
+                            view.cursor_blink_on = true;
+                            view._blink_task = None;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        });
+        self._blink_task = Some(task);
+    }
+
+    fn sync_resize(&mut self, cols: usize, rows: usize) {
+        let cols = cols.max(tt_term::MIN_COLS);
+        let rows = rows.max(tt_term::MIN_ROWS);
+        let changed = {
+            if let Ok(mut eng) = self.engine.lock() {
+                if eng.size() != (cols, rows) {
+                    eng.resize(cols, rows);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            match &self.backend {
+                TerminalBackend::Local(pty) => {
+                    let _ = pty.resize(cols as u16, rows as u16);
+                }
+                TerminalBackend::Ssh { writer_tx, .. } => {
+                    let _ = writer_tx.try_send(SshWriterCmd::Resize {
+                        cols: cols as u32,
+                        rows: rows as u32,
+                    });
+                }
+                TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
+            }
+        }
+    }
+
+    fn pixel_to_cell(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let bounds = self.canvas_bounds.get();
+        let metrics = self.cell_metrics.get();
+        let rel_x = (f32::from(pos.x - bounds.origin.x) - PADDING_X).max(0.0);
+        let rel_y = (f32::from(pos.y - bounds.origin.y) - PADDING_Y).max(0.0);
+        let col = (rel_x / metrics.width.max(1.0)).floor() as usize;
+        let row = (rel_y / metrics.height.max(1.0)).floor() as usize;
+        (col, row)
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let primary_cmd = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control && ks.modifiers.shift
+        };
+
+        // App shortcuts handled before PTY encoding.
+        if primary_cmd && ks.key.eq_ignore_ascii_case("f") {
+            self.toggle_search(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if primary_cmd && ks.key.eq_ignore_ascii_case("v") {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                let modes = self
+                    .engine
+                    .lock()
+                    .map(|e| e.input_modes())
+                    .unwrap_or_default();
+                let bytes = encode_paste(&text, modes);
+                self.write_bytes(&bytes);
+                if let Ok(mut eng) = self.engine.lock() {
+                    eng.scroll_to_bottom();
+                }
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if primary_cmd && ks.key.eq_ignore_ascii_case("c") {
+            let selected = self.engine.lock().ok().and_then(|e| e.selected_text());
+            if let Some(text) = selected
+                && !text.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if primary_cmd && ks.key.eq_ignore_ascii_case("k") {
+            // Let global Command Palette handle Cmd/Ctrl+K.
+            return;
+        }
+        if ks.modifiers.platform {
+            // Preserve macOS window/app shortcuts (Cmd+T, Cmd+B, Cmd+,, Cmd+Q).
+            return;
+        }
+
+        // Shift+PageUp / Shift+PageDown for scrollback navigation.
+        if ks.modifiers.shift && ks.key == "pageup" {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.scroll_page_up();
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if ks.modifiers.shift && ks.key == "pagedown" {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.scroll_page_down();
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        // If IME composition is active, let the OS IME handle regular keystrokes.
+        if !self.marked_text.is_empty() {
+            return;
+        }
+
+        if let Some(key_input) = map_gpui_keystroke(ks) {
+            // On macOS, plain printable characters without Ctrl/Alt are delivered through
+            // `EntityInputHandler::replace_text_in_range` for full CJK IME support.
+            // Handle control/special keys directly here to avoid duplicate character entry.
+            let is_plain_text = matches!(key_input, KeyInput::Char(_) | KeyInput::Space)
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform;
+            if is_plain_text && ks.key_char.is_some() {
+                return;
+            }
+
+            let modes = self
+                .engine
+                .lock()
+                .map(|e| e.input_modes())
+                .unwrap_or_default();
+            let mods = to_term_modifiers(ks);
+            let encoded = encode_key(key_input, mods, modes);
+            if !encoded.is_empty() {
+                if let Ok(mut eng) = self.engine.lock() {
+                    eng.clear_selection();
+                    eng.scroll_to_bottom();
+                }
+                self.cursor_blink_on = true;
+                self.write_bytes(&encoded);
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let (col, row) = self.pixel_to_cell(event.position);
+        let cmd_clicked = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+
+        if cmd_clicked
+            && event.button == GpuiMouseButton::Left
+            && let Ok(eng) = self.engine.lock()
+            && let Some(url) = eng.url_at(col, row)
+        {
+            cx.open_url(&url);
+            return;
+        }
+
+        let modes = self
+            .engine
+            .lock()
+            .map(|e| e.input_modes())
+            .unwrap_or_default();
+        if modes.mouse_reporting_active() && !event.modifiers.shift {
+            let input = MouseInput {
+                button: map_gpui_mouse_button(event.button),
+                kind: MouseEventKind::Press,
+                col,
+                row,
+                mods: TermModifiers {
+                    shift: event.modifiers.shift,
+                    alt: event.modifiers.alt,
+                    ctrl: event.modifiers.control,
+                    meta: event.modifiers.platform,
+                },
+            };
+            if let Some(bytes) = encode_mouse(input, modes) {
+                self.write_bytes(&bytes);
+                return;
+            }
+        }
+
+        if event.button == GpuiMouseButton::Left {
+            let mode = match event.click_count {
+                3.. => SelectionMode::Line,
+                2 => SelectionMode::Word,
+                _ => SelectionMode::Char,
+            };
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.start_selection(col, row, mode);
+            }
+            self.selection_dragging = true;
+            cx.notify();
+        }
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (col, row) = self.pixel_to_cell(event.position);
+        let modes = self
+            .engine
+            .lock()
+            .map(|e| e.input_modes())
+            .unwrap_or_default();
+
+        if modes.mouse_reporting_active() && !event.modifiers.shift {
+            let kind = if event.pressed_button.is_some() {
+                MouseEventKind::Drag
+            } else {
+                MouseEventKind::Move
+            };
+            let button = event
+                .pressed_button
+                .map(map_gpui_mouse_button)
+                .unwrap_or(TermMouseButton::None);
+            let input = MouseInput {
+                button,
+                kind,
+                col,
+                row,
+                mods: TermModifiers {
+                    shift: event.modifiers.shift,
+                    alt: event.modifiers.alt,
+                    ctrl: event.modifiers.control,
+                    meta: event.modifiers.platform,
+                },
+            };
+            if let Some(bytes) = encode_mouse(input, modes) {
+                self.write_bytes(&bytes);
+                return;
+            }
+        }
+
+        if self.selection_dragging && event.pressed_button == Some(GpuiMouseButton::Left) {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.update_selection(col, row);
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (col, row) = self.pixel_to_cell(event.position);
+        let modes = self
+            .engine
+            .lock()
+            .map(|e| e.input_modes())
+            .unwrap_or_default();
+        if modes.mouse_reporting_active() && !event.modifiers.shift {
+            let input = MouseInput {
+                button: map_gpui_mouse_button(event.button),
+                kind: MouseEventKind::Release,
+                col,
+                row,
+                mods: TermModifiers {
+                    shift: event.modifiers.shift,
+                    alt: event.modifiers.alt,
+                    ctrl: event.modifiers.control,
+                    meta: event.modifiers.platform,
+                },
+            };
+            if let Some(bytes) = encode_mouse(input, modes) {
+                self.write_bytes(&bytes);
+                return;
+            }
+        }
+
+        if self.selection_dragging {
+            self.selection_dragging = false;
+            cx.notify();
+        }
+    }
+
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let metrics = self.cell_metrics.get();
+        let line_delta: i32 = match event.delta {
+            ScrollDelta::Lines(pt) => pt.y.round() as i32,
+            ScrollDelta::Pixels(pt) => (f32::from(pt.y) / metrics.height.max(1.0)).round() as i32,
+        };
+        if line_delta == 0 {
+            return;
+        }
+
+        let (col, row) = self.pixel_to_cell(event.position);
+        let modes = self
+            .engine
+            .lock()
+            .map(|e| e.input_modes())
+            .unwrap_or_default();
+
+        if modes.mouse_reporting_active() || (modes.alt_screen && modes.alternate_scroll) {
+            let button = if line_delta > 0 {
+                TermMouseButton::WheelUp
+            } else {
+                TermMouseButton::WheelDown
+            };
+            let steps = line_delta.unsigned_abs().min(5);
+            for _ in 0..steps {
+                let input = MouseInput {
+                    button,
+                    kind: MouseEventKind::Press,
+                    col,
+                    row,
+                    mods: TermModifiers::NONE,
+                };
+                if let Some(bytes) = encode_mouse(input, modes) {
+                    self.write_bytes(&bytes);
+                }
+            }
+            return;
+        }
+
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.scroll_lines(line_delta);
+        }
+        cx.notify();
+    }
+
+    fn render_search_overlay(
+        &self,
+        palette: WarmPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (match_count, active_idx) = self
+            .engine
+            .lock()
+            .map(|e| {
+                (
+                    e.search_matches().len(),
+                    e.active_search_match().map(|(i, _)| i),
+                )
+            })
+            .unwrap_or((0, None));
+        let counter = match (match_count, active_idx) {
+            (0, _) => "0/0".to_string(),
+            (total, Some(idx)) => format!("{}/{total}", idx + 1),
+            (total, None) => format!("0/{total}"),
+        };
+
+        div()
+            .absolute()
+            .top(px(10.0))
+            .right(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(RADIUS_MD))
+            .bg(rgb_hsla(palette.bg_surface))
+            .border_1()
+            .border_color(rgba_hsla(palette.border_strong))
+            .child(div().w(px(200.0)).child(Input::new(&self.search_input)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb_hsla(palette.text_muted))
+                    .child(SharedString::from(counter)),
+            )
+            .child(
+                div()
+                    .id("term-search-prev")
+                    .cursor_pointer()
+                    .p(px(4.0))
+                    .rounded(px(RADIUS_SM))
+                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Ok(mut eng) = this.engine.lock() {
+                            eng.prev_match();
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::ArrowUp)),
+            )
+            .child(
+                div()
+                    .id("term-search-next")
+                    .cursor_pointer()
+                    .p(px(4.0))
+                    .rounded(px(RADIUS_SM))
+                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Ok(mut eng) = this.engine.lock() {
+                            eng.next_match();
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::ArrowDown)),
+            )
+            .child(
+                div()
+                    .id("term-search-close")
+                    .cursor_pointer()
+                    .p(px(4.0))
+                    .rounded(px(RADIUS_SM))
+                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_search(window, cx);
+                    }))
+                    .child(Icon::new(IconName::Close)),
+            )
+    }
+}
+
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        match &self.backend {
+            TerminalBackend::Local(pty) => {
+                let _ = pty.kill();
+            }
+            TerminalBackend::Ssh { writer_tx, .. } => {
+                let _ = writer_tx.try_send(SshWriterCmd::Close);
+            }
+            TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for TerminalView {}
+impl EventEmitter<TerminalViewEvent> for TerminalView {}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for TerminalView {
+    fn panel_name(&self) -> &'static str {
+        "terminal_pane"
+    }
+
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.set_focused(active);
+        }
+        self.sync_cursor_blink(window, cx);
+        if active {
+            if let TerminalSessionKind::Ssh { host } = &self.kind {
+                let host_id = host.id;
+                self.app_state.update(cx, |st, _| {
+                    if st.get_live_ssh_session(host_id).is_some() {
+                        st.active_ssh_host_id = Some(host_id);
+                    }
+                });
+                cx.emit(TerminalViewEvent::Focused);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_removed(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.closed.store(true, Ordering::Release);
+        self._blink_task = None;
+        self._reader_task = None;
+        match &self.backend {
+            TerminalBackend::Local(pty) => {
+                let _ = pty.kill();
+            }
+            TerminalBackend::Ssh { writer_tx, .. } => {
+                let _ = writer_tx.try_send(SshWriterCmd::Close);
+            }
+            TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
+        }
+    }
+}
+
+impl Panel for TerminalView {
+    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
+        Some(SharedString::from(self.display_title()))
+    }
+
+    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        SharedString::from(self.display_title())
+    }
+
+    fn inner_padding(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+/// Native macOS & Windows IME integration (`EntityInputHandler`) for CJK composition.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let len = self.marked_text.encode_utf16().count();
+        let clamped_start = range.start.min(len);
+        let clamped_end = range.end.min(len);
+        *adjusted_range = Some(clamped_start..clamped_end);
+        let units: Vec<u16> = self.marked_text.encode_utf16().collect();
+        String::from_utf16(&units[clamped_start..clamped_end]).ok()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.marked_text.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        if self.marked_text.is_empty() {
+            None
+        } else {
+            Some(0..self.marked_text.encode_utf16().count())
+        }
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.marked_text.is_empty() {
+            self.marked_text.clear();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text.clear();
+        if !text.is_empty() {
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.clear_selection();
+                eng.scroll_to_bottom();
+            }
+            self.cursor_blink_on = true;
+            self.write_bytes(text.as_bytes());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = new_text.to_string();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let metrics = self.cell_metrics.get();
+        let (col, row) = self
+            .engine
+            .lock()
+            .ok()
+            .map(|eng| {
+                let snap = eng.render_snapshot(&WarmTermPalette::dark());
+                (snap.cursor.col, snap.cursor.row)
+            })
+            .unwrap_or((0, 0));
+        let x = element_bounds.origin.x + px(PADDING_X + (col as f32) * metrics.width);
+        let y = element_bounds.origin.y + px(PADDING_Y + (row as f32) * metrics.height);
+        Some(Bounds::new(
+            point(x, y),
+            size(px(metrics.width), px(metrics.height)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.marked_text.encode_utf16().count())
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        let state = self.app_state.read(cx);
+        let ui_palette = state.palette(system_dark);
+        let term_palette = state.term_palette(system_dark);
+        let requested_font = state.settings.terminal_font_family.clone();
+        let font_size = state.settings.terminal_font_size.clamp(10.0, 24.0);
+        let reconnect_label = state.i18n.t("terminal.reconnect").to_string();
+
+        if self.cached_resolved_font.is_none() || self.cached_font_request != requested_font {
+            self.cached_font_request = requested_font.clone();
+            self.cached_resolved_font =
+                Some(resolve_installed_mono_family(&requested_font, window));
+        }
+        let font_family = self
+            .cached_resolved_font
+            .clone()
+            .unwrap_or_else(|| default_mono_family().to_string());
+
+        let is_focused = self.focus_handle.is_focused(window);
+        let view_entity = cx.entity().clone();
+
+        let element = TerminalElement {
+            view: view_entity,
+            engine: Arc::clone(&self.engine),
+            focus_handle: self.focus_handle.clone(),
+            active: self.active,
+            is_focused,
+            cursor_blink_on: self.cursor_blink_on || !is_focused,
+            term_palette: term_palette.clone(),
+            font_family,
+            font_size,
+            marked_text: self.marked_text.clone(),
+            cell_metrics: Rc::clone(&self.cell_metrics),
+            canvas_bounds: Rc::clone(&self.canvas_bounds),
+        };
+
+        let mut root = div()
+            .id(("terminal-pane", self.id.as_u128() as usize))
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb_hsla(term_palette.background))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(GpuiMouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(GpuiMouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(
+                GpuiMouseButton::Middle,
+                cx.listener(Self::handle_mouse_down),
+            )
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(GpuiMouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(GpuiMouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .child(div().flex_1().size_full().child(element));
+
+        if let Some(banner) = &self.exited_banner {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(rgb_hsla(ui_palette.warn_soft))
+                    .border_t_1()
+                    .border_color(rgba_hsla(ui_palette.border_subtle))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_xs()
+                            .text_color(rgb_hsla(ui_palette.warn))
+                            .child(Icon::new(IconName::TriangleAlert))
+                            .child(SharedString::from(banner.clone())),
+                    )
+                    .child(
+                        div()
+                            .id("term-reconnect-btn")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(ui_palette.accent))
+                            .text_color(rgb_hsla(ui_palette.on_accent))
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reconnect(window, cx);
+                            }))
+                            .child(SharedString::from(reconnect_label)),
+                    ),
+            );
+        }
+
+        if self.search_open {
+            root = root.child(self.render_search_overlay(ui_palette, cx));
+        }
+
+        root
+    }
+}
+
+struct PreparedRow {
+    row_index: usize,
+    bg_quads: Vec<(usize, usize, Hsla)>,
+    shaped_runs: Vec<(usize, ShapedLine)>,
+}
+
+struct TerminalPrepaintState {
+    hitbox: Hitbox,
+    cell_width: f32,
+    cell_height: f32,
+    snapshot: Option<RenderSnapshot>,
+    prepared_rows: Vec<PreparedRow>,
+    marked_line: Option<ShapedLine>,
+}
+
+/// Custom GPU `Element` rendering `tt_term::RenderSnapshot` directly via `paint_quad`
+/// and `window.text_system().shape_line(...)` with zero layout/shaping on hidden panes.
+struct TerminalElement {
+    view: Entity<TerminalView>,
+    engine: Arc<Mutex<TerminalEngine>>,
+    focus_handle: FocusHandle,
+    active: bool,
+    is_focused: bool,
+    cursor_blink_on: bool,
+    term_palette: WarmTermPalette,
+    font_family: String,
+    font_size: f32,
+    marked_text: String,
+    cell_metrics: Rc<Cell<CellMetrics>>,
+    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Element for TerminalElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TerminalPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui_kit::relative(1.0).into();
+        style.size.height = gpui_kit::relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.canvas_bounds.set(bounds);
+
+        // Hidden tabs skip all GPU text shaping & layout work (memory/power guardrail).
+        if !self.active
+            || f32::from(bounds.size.width) <= 4.0
+            || f32::from(bounds.size.height) <= 4.0
+        {
+            return TerminalPrepaintState {
+                hitbox,
+                cell_width: self.cell_metrics.get().width,
+                cell_height: self.cell_metrics.get().height,
+                snapshot: None,
+                prepared_rows: Vec::new(),
+                marked_line: None,
+            };
+        }
+
+        let font_px = px(self.font_size);
+        let base_font = resolve_mono_font(&self.font_family, FontWeight::NORMAL, FontStyle::Normal);
+        let sample_str = "0000000000";
+        let sample_run = TextRun {
+            len: sample_str.len(),
+            font: base_font.clone(),
+            color: rgb_hsla(self.term_palette.foreground),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped_sample = window.text_system().shape_line(
+            SharedString::from(sample_str),
+            font_px,
+            &[sample_run],
+            None,
+        );
+        let cell_width = (f32::from(shaped_sample.width) / 10.0).max(self.font_size * 0.54);
+        let cell_height = (self.font_size * 1.42).round().max(14.0);
+        self.cell_metrics.set(CellMetrics {
+            width: cell_width,
+            height: cell_height,
+        });
+
+        let inner_w = (f32::from(bounds.size.width) - PADDING_X * 2.0).max(cell_width * 2.0);
+        let inner_h = (f32::from(bounds.size.height) - PADDING_Y * 2.0).max(cell_height);
+        let cols = ((inner_w / cell_width).floor() as usize).max(tt_term::MIN_COLS);
+        let rows = ((inner_h / cell_height).floor() as usize).max(tt_term::MIN_ROWS);
+
+        self.view.update(cx, |view, _| {
+            view.sync_resize(cols, rows);
+        });
+
+        let snapshot = self
+            .engine
+            .lock()
+            .ok()
+            .map(|eng| eng.render_snapshot(&self.term_palette));
+
+        let mut prepared_rows = Vec::new();
+        if let Some(ref snap) = snapshot {
+            prepared_rows.reserve(snap.lines.len());
+            for row in &snap.lines {
+                let mut bg_quads = Vec::new();
+                let mut shaped_runs = Vec::new();
+
+                for run in &row.runs {
+                    let effective_bg = if run.selected {
+                        Some(rgba_hsla(self.term_palette.selection_bg))
+                    } else {
+                        match run.search_highlight {
+                            SearchHighlight::ActiveMatch => {
+                                Some(rgba_hsla(self.term_palette.search_active_bg))
+                            }
+                            SearchHighlight::Match => {
+                                Some(rgba_hsla(self.term_palette.search_match_bg))
+                            }
+                            SearchHighlight::None => {
+                                if run.bg != self.term_palette.background {
+                                    Some(rgb_hsla(run.bg))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    };
+
+                    if let Some(bg_hsla) = effective_bg {
+                        bg_quads.push((run.start_col, run.col_span, bg_hsla));
+                    }
+
+                    // Skip shaping pure whitespace runs that have no text decorations.
+                    if run.text.bytes().all(|b| b == b' ')
+                        && !run.flags.is_underline()
+                        && !run.flags.is_strikeout()
+                    {
+                        continue;
+                    }
+
+                    let weight = if run.flags.is_bold() {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    };
+                    let style = if run.flags.is_italic() {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    };
+                    let fg_hsla = rgb_hsla(run.fg);
+                    let underline = if run.flags.is_underline() || run.flags.has_hyperlink() {
+                        Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(fg_hsla),
+                            wavy: (run.flags.bits() & tt_term::CellStyleFlags::UNDERCURL) != 0,
+                        })
+                    } else {
+                        None
+                    };
+                    let strikethrough = if run.flags.is_strikeout() {
+                        Some(StrikethroughStyle {
+                            thickness: px(1.0),
+                            color: Some(fg_hsla),
+                        })
+                    } else {
+                        None
+                    };
+
+                    let text_run = TextRun {
+                        len: run.text.len(),
+                        font: resolve_mono_font(&self.font_family, weight, style),
+                        color: fg_hsla,
+                        background_color: None,
+                        underline,
+                        strikethrough,
+                    };
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from(run.text.clone()),
+                        font_px,
+                        &[text_run],
+                        None,
+                    );
+                    shaped_runs.push((run.start_col, shaped));
+                }
+
+                prepared_rows.push(PreparedRow {
+                    row_index: row.row,
+                    bg_quads,
+                    shaped_runs,
+                });
+            }
+        }
+
+        let marked_line = if !self.marked_text.is_empty() {
+            let fg_hsla = rgb_hsla(self.term_palette.foreground);
+            let run = TextRun {
+                len: self.marked_text.len(),
+                font: base_font,
+                color: fg_hsla,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.5),
+                    color: Some(rgb_hsla(self.term_palette.cursor)),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            Some(window.text_system().shape_line(
+                SharedString::from(self.marked_text.clone()),
+                font_px,
+                &[run],
+                None,
+            ))
+        } else {
+            None
+        };
+
+        TerminalPrepaintState {
+            hitbox,
+            cell_width,
+            cell_height,
+            snapshot,
+            prepared_rows,
+            marked_line,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = &prepaint.hitbox;
+        window.handle_input(
+            &self.focus_handle,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+
+        // Paint warm canvas background.
+        window.paint_quad(fill(bounds, rgb_hsla(self.term_palette.background)));
+
+        let Some(ref snapshot) = prepaint.snapshot else {
+            return;
+        };
+
+        let origin_x = f32::from(bounds.origin.x) + PADDING_X;
+        let origin_y = f32::from(bounds.origin.y) + PADDING_Y;
+        let cell_w = prepaint.cell_width;
+        let cell_h = prepaint.cell_height;
+
+        // 1. Paint per-run background, selection, and search highlight quads.
+        for row in &prepaint.prepared_rows {
+            let y = origin_y + (row.row_index as f32) * cell_h;
+            for &(start_col, col_span, bg) in &row.bg_quads {
+                let x = origin_x + (start_col as f32) * cell_w;
+                let w = (col_span as f32) * cell_w;
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), px(y)), size(px(w), px(cell_h))),
+                    bg,
+                ));
+            }
+        }
+
+        // 2. Paint cursor behind/around glyph (focus-only blink).
+        if snapshot.cursor.visible && self.cursor_blink_on {
+            let cx_px = origin_x + (snapshot.cursor.col as f32) * cell_w;
+            let cy_px = origin_y + (snapshot.cursor.row as f32) * cell_h;
+            let cursor_color = rgb_hsla(self.term_palette.cursor);
+            let effective_shape = if !self.is_focused {
+                CursorKind::HollowBlock
+            } else {
+                snapshot.cursor.shape
+            };
+
+            match effective_shape {
+                CursorKind::Block => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(cx_px), px(cy_px)), size(px(cell_w), px(cell_h))),
+                        cursor_color,
+                    ));
+                }
+                CursorKind::HollowBlock => {
+                    window.paint_quad(outline(
+                        Bounds::new(point(px(cx_px), px(cy_px)), size(px(cell_w), px(cell_h))),
+                        cursor_color,
+                        BorderStyle::Solid,
+                    ));
+                }
+                CursorKind::Beam => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(cx_px), px(cy_px)), size(px(2.0), px(cell_h))),
+                        cursor_color,
+                    ));
+                }
+                CursorKind::Underline => {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(cx_px), px(cy_px + cell_h - 2.0)),
+                            size(px(cell_w), px(2.0)),
+                        ),
+                        cursor_color,
+                    ));
+                }
+                CursorKind::Hidden => {}
+            }
+        }
+
+        // 3. Paint shaped glyph lines.
+        let line_height_px = px(cell_h);
+        for row in &prepaint.prepared_rows {
+            let y = origin_y + (row.row_index as f32) * cell_h;
+            for (start_col, shaped) in &row.shaped_runs {
+                let x = origin_x + (*start_col as f32) * cell_w;
+                let _ = shaped.paint(
+                    point(px(x), px(y)),
+                    line_height_px,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+
+        // 4. Paint active CJK IME preedit string directly at the cursor position.
+        if let Some(ref marked) = prepaint.marked_line {
+            let cx_px = origin_x + (snapshot.cursor.col as f32) * cell_w;
+            let cy_px = origin_y + (snapshot.cursor.row as f32) * cell_h;
+            let preedit_w = f32::from(marked.width).max(cell_w);
+            window.paint_quad(fill(
+                Bounds::new(point(px(cx_px), px(cy_px)), size(px(preedit_w), px(cell_h))),
+                rgb_hsla(self.term_palette.background),
+            ));
+            let _ = marked.paint(
+                point(px(cx_px), px(cy_px)),
+                line_height_px,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+fn default_mono_family() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Consolas"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// Resolve the first installed monospace font family from the platform preference chain
+/// so missing optional fonts (e.g. JetBrains Mono) never degrade to proportional sans-serif.
+fn resolve_installed_mono_family(requested: &str, window: &Window) -> String {
+    let installed = window.text_system().all_font_names();
+    let trimmed = requested.trim();
+
+    #[cfg(target_os = "macos")]
+    let defaults = [
+        "JetBrains Mono",
+        "SF Mono",
+        "Menlo",
+        "Monaco",
+        "Courier New",
+    ];
+    #[cfg(target_os = "windows")]
+    let defaults = ["JetBrains Mono", "Cascadia Mono", "Consolas", "Courier New"];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let defaults = [
+        "JetBrains Mono",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Monospace",
+    ];
+
+    if !trimmed.is_empty()
+        && let Some(found) = installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(trimmed))
+    {
+        return found.clone();
+    }
+    for candidate in defaults {
+        if let Some(found) = installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            return found.clone();
+        }
+    }
+    default_mono_family().to_string()
+}
+
+fn mono_font_fallbacks() -> FontFallbacks {
+    #[cfg(target_os = "macos")]
+    let list = vec![
+        "Menlo".to_string(),
+        "PingFang SC".to_string(),
+        "Apple Symbols".to_string(),
+    ];
+    #[cfg(target_os = "windows")]
+    let list = vec![
+        "Consolas".to_string(),
+        "Microsoft YaHei UI".to_string(),
+        "Segoe UI Symbol".to_string(),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let list = vec![
+        "DejaVu Sans Mono".to_string(),
+        "Noto Sans CJK SC".to_string(),
+    ];
+    FontFallbacks::from_fonts(list)
+}
+
+fn resolve_mono_font(family: &str, weight: FontWeight, style: FontStyle) -> Font {
+    let resolved = if family.trim().is_empty() {
+        default_mono_family()
+    } else {
+        family
+    };
+
+    Font {
+        family: SharedString::from(resolved.to_string()),
+        features: FontFeatures::default(),
+        fallbacks: Some(mono_font_fallbacks()),
+        weight,
+        style,
+    }
+}
+
+fn to_term_modifiers(ks: &Keystroke) -> TermModifiers {
+    TermModifiers {
+        shift: ks.modifiers.shift,
+        alt: ks.modifiers.alt,
+        ctrl: ks.modifiers.control,
+        meta: ks.modifiers.platform,
+    }
+}
+
+fn map_gpui_keystroke(ks: &Keystroke) -> Option<KeyInput> {
+    match ks.key.as_str() {
+        "enter" | "return" => Some(KeyInput::Enter),
+        "tab" => Some(KeyInput::Tab),
+        "backspace" => Some(KeyInput::Backspace),
+        "escape" => Some(KeyInput::Escape),
+        "space" => Some(KeyInput::Space),
+        "up" => Some(KeyInput::Up),
+        "down" => Some(KeyInput::Down),
+        "left" => Some(KeyInput::Left),
+        "right" => Some(KeyInput::Right),
+        "home" => Some(KeyInput::Home),
+        "end" => Some(KeyInput::End),
+        "pageup" => Some(KeyInput::PageUp),
+        "pagedown" => Some(KeyInput::PageDown),
+        "insert" => Some(KeyInput::Insert),
+        "delete" => Some(KeyInput::Delete),
+        "f1" => Some(KeyInput::F(1)),
+        "f2" => Some(KeyInput::F(2)),
+        "f3" => Some(KeyInput::F(3)),
+        "f4" => Some(KeyInput::F(4)),
+        "f5" => Some(KeyInput::F(5)),
+        "f6" => Some(KeyInput::F(6)),
+        "f7" => Some(KeyInput::F(7)),
+        "f8" => Some(KeyInput::F(8)),
+        "f9" => Some(KeyInput::F(9)),
+        "f10" => Some(KeyInput::F(10)),
+        "f11" => Some(KeyInput::F(11)),
+        "f12" => Some(KeyInput::F(12)),
+        _ => {
+            if let Some(ref text) = ks.key_char {
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    return Some(KeyInput::Char(ch));
+                }
+            }
+            let mut chars = ks.key.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                return Some(KeyInput::Char(ch));
+            }
+            None
+        }
+    }
+}
+
+fn map_gpui_mouse_button(btn: GpuiMouseButton) -> TermMouseButton {
+    match btn {
+        GpuiMouseButton::Left => TermMouseButton::Left,
+        GpuiMouseButton::Middle => TermMouseButton::Middle,
+        GpuiMouseButton::Right => TermMouseButton::Right,
+        _ => TermMouseButton::None,
+    }
+}
