@@ -1,0 +1,130 @@
+# terminal_tool
+
+English | [简体中文](README.zh-CN.md)
+
+> **Status Note**: `terminal_tool` is the working project name while final brand
+> naming and logo lock are pending Stage 3 selection.
+
+A cross-platform (macOS & Windows), pure-Rust, GPU-accelerated SSH, SFTP, and
+Local Terminal desktop workspace built on `gpui-kit`, `alacritty_terminal`,
+`russh`, `russh-sftp`, and `portable-pty`.
+
+Designed to deliver a warm, calm, high-craft workspace (`04-notion-arc-warm`
+Light & Dark themes) at a fraction of the RAM and battery footprint of
+Electron/WebView terminal managers.
+
+## Why Pure Rust + GPUI?
+
+Traditional cross-platform SSH clients bundle Chromium/Electron or heavy web
+runtimes, commonly consuming 300-600 MB of RSS at idle and spiking CPU during
+continuous terminal output or host polling.
+
+`terminal_tool` compiles to a single native binary with strict memory and
+zero-idle-wakeup guardrails:
+
+| Subsystem | Design Guardrail |
+| --- | --- |
+| UI & Terminal Rendering | Native GPU rendering via `gpui-kit` (Metal on macOS / DirectX on Windows) + `alacritty_terminal` headless grid, 5,000-line default scrollback cap, 4-8 ms frame coalescing, zero layout/shaping for hidden tabs |
+| Async Runtime | Bounded shared Tokio runtime (`2..=4` worker threads, never spawning unbounded threads per tab) |
+| Local Vault | SQLite WAL mode with `PRAGMA cache_size = -2000` (2 MB page cache cap) |
+| SFTP Transfers | Streaming fixed `128 KiB` chunk buffers (never loading multi-GB files into RAM), concurrency cap of `3`, `2 MiB` default guard on remote quick-edit |
+| Host Monitor | Zero-agent multiplexed SSH exec, `60`-sample fixed inline ring buffer, and strict zero-idle-wakeup lifecycle (zero timers and zero SSH commands whenever hidden or unfocused) |
+| Target Footprint | `<= 45 MB` cold idle RSS, `<= 75 MB` with 5 active sessions + SFTP + Host Monitor |
+
+## Key Features
+
+- **SSH 2.0 Client (`tt-ssh`)**:
+  - Multi-hop `ProxyJump` chaining (e.g. `ops@bastion.example.com` -> `app@198.51.100.10`) over `direct-tcpip`.
+  - Full authentication pipeline: SSH Agent (`SSH_AUTH_SOCK` / Windows OpenSSH agent), OpenSSH private keys (`ed25519`, `rsa`, `ecdsa`), OS Keychain passwords, and 2FA/PAM Keyboard-Interactive prompts.
+  - Strict `~/.ssh/known_hosts` verification (including hashed `|1|` entries and SHA-256 fingerprint trust prompts — never silently auto-accepting unknown or mismatched host keys).
+  - One-click `~/.ssh/config` host & port-forward importer.
+- **Dual-Pane SFTP & Remote Quick Editor (`tt-sftp`)**:
+  - Multiplexed SFTP v3 over existing SSH sessions with local/remote dual-pane parity.
+  - Bounded streaming uploads/downloads (`128 KiB` chunks), directory recursion, progress throttling, and clean mid-flight cancellation.
+  - Built-in remote text quick-edit with a `2 MiB` safety cap and binary NUL detection.
+- **Native Local Terminal (`tt-pty` + `tt-term`)**:
+  - Cross-platform PTY shell launcher (`/bin/zsh` / `$SHELL` on macOS, `pwsh` / `powershell` / `cmd` on Windows).
+  - Full xterm/256-color/TrueColor ANSI emulation, CJK double-width & IME support, bracketed paste sanitization, SGR 1006 mouse reporting, scrollback search, and OSC-8 / URL detection.
+- **Port Forwarding & SOCKS5 (`tt-forward`)**:
+  - Local (`-L`), Remote (`-R`), and pure-Rust RFC 1928 Dynamic SOCKS5 (`-D`, IPv4/IPv6/Domain) tunnels.
+  - Live atomic TX/RX byte and active connection counters, clean port release on stop, and bounded exponential backoff auto-reconnect (`1s -> 2s -> 4s -> ... -> 30s`).
+- **Quick Scripts & Broadcast**:
+  - Reusable command snippets with `{{param}}` parameter templates, insert vs. execute actions, and optional broadcast mode gated behind an explicit safety banner.
+- **Zero-Agent Host Monitor (`tt-monitor`)**:
+  - Single-command Linux `/proc` + `df -Pk` telemetry probe with automatic macOS/BSD (`sysctl`, `vm_stat`, `df -Pk`) fallback.
+  - CPU, load average, memory/swap, network throughput deltas, and pseudo-fs-filtered disk capacity charts.
+- **Warm Design & Bilingual UI**:
+  - Locked `04-notion-arc-warm` Light and Dark palettes (warm paper/charcoal canvases, zero pure `#000000`, 9 calibrated pastel server tag colors, optional Always-Dark Terminal Canvas).
+  - Compile-time embedded `en` and `zh-CN` localization with system locale detection.
+
+## Workspace Architecture
+
+```text
+terminal_tool/
+├── crates/
+│   ├── tt-core/     # Domain models, SQLite WAL vault, encrypted export, Keychain, ssh_config, i18n, runtime, RSS
+│   ├── tt-pty/      # Cross-platform local PTY launcher (portable-pty)
+│   ├── tt-ssh/      # Async SSH 2.0 client (russh 0.65, ring+rsa+flate2), ProxyJump, strict known_hosts
+│   ├── tt-sftp/     # Multiplexed SFTP v3 client & streaming transfer queue (russh-sftp 4.0)
+│   ├── tt-forward/  # Local (-L), Remote (-R), Dynamic SOCKS5 (-D) manager & auto-reconnect
+│   ├── tt-monitor/  # Zero-agent /proc & sysctl telemetry collector + 60-sample fixed ring
+│   ├── tt-term/     # Headless terminal engine (alacritty_terminal + vte), warm ANSI palette, coalescer
+│   └── tt-app/      # Native GPU desktop workspace (gpui-kit 0.11)
+├── assets/
+│   ├── locales/     # Embedded en.json & zh-CN.json copy
+│   └── bundle/      # macOS Info.plist bundle metadata
+└── scripts/
+    └── build-macos-app.sh
+```
+
+## Security & Privacy
+
+- **Local-First & Zero Telemetry**: All host profiles, scripts, and forwarding rules live strictly on your machine. No cloud sync, analytics, or background phone-home requests.
+- **OS Keychain Secret Hygiene**: Passwords and key passphrases are never written in plaintext to SQLite or logs; they are stored in the native OS Keychain (macOS Keychain / Windows Credential Manager) and held in memory using zeroizing `SecretString`.
+- **Encrypted Portable Backups**: Vault JSON export/import encrypts snapshots with Argon2id key derivation and ChaCha20-Poly1305 authenticated encryption.
+- **Strict Host Key Trust**: Unknown or changed server host keys always require explicit interactive verification against SHA-256 fingerprints.
+
+## Building & Testing
+
+Prerequisites: Rust stable toolchain (edition 2024). No NASM, CMake, or Perl is
+required on Windows because `russh` uses pure-Rust/ring cryptography.
+
+```bash
+# Format check
+cargo fmt --all -- --check
+
+# Lint (warnings denied)
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run all unit & loopback integration tests
+cargo test --workspace
+
+# Build optimized release binary
+cargo build --release
+```
+
+### macOS `.app` Bundle
+
+```bash
+./scripts/build-macos-app.sh
+codesign --verify --deep --strict dist/TerminalTool.app
+```
+
+### Example `~/.ssh/config` Snippet Supported by Importer
+
+```sshconfig
+Host prod-app
+    HostName 198.51.100.10
+    User ops
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519
+    ProxyJump ops@bastion.example.com
+    LocalForward 127.0.0.1:5432 127.0.0.1:5432
+    DynamicForward 127.0.0.1:1080
+```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party
+crate license attributions.

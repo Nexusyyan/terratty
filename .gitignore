@@ -1,0 +1,31 @@
+# Build outputs
+/target/
+/dist/
+/dist-release/
+/release-artifacts/
+/release-stage/
+
+# Local runtime data & SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+terminal_tool-data/
+
+# Secrets, keys, and local environment
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
