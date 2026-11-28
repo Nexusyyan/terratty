@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-build:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pure 7-bit ASCII source audit
+        shell: bash
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const includePatterns = [
+            /\.rs$/i,
+            /\.toml$/i,
+            /\.yml$/i,
+            /\.yaml$/i,
+            /\.sh$/i,
+            /\.ts$/i,
+            /\.tsx$/i,
+            /\.js$/i,
+            /\.jsx$/i,
+            /\.mjs$/i,
+            /\.cjs$/i,
+            /\.py$/i,
+            /\.ps1$/i,
+          ];
+          const excludeDirs = new Set([
+            "target",
+            "node_modules",
+            "dist",
+            ".git",
+            "dist-release",
+            "release-artifacts",
+            "release-stage",
+            ".venv",
+            "__pycache__",
+          ]);
+
+          const files = [];
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (!excludeDirs.has(entry.name)) {
+                  walk(full);
+                }
+              } else if (entry.isFile()) {
+                if (includePatterns.some((re) => re.test(entry.name))) {
+                  files.push(full);
+                }
+              }
+            }
+          }
+
+          walk(process.cwd());
+          files.sort((a, b) => a.localeCompare(b));
+
+          const violations = [];
+          for (const file of files) {
+            const buf = fs.readFileSync(file);
+            const bad = [];
+            let line = 1;
+            let col = 1;
+            for (let i = 0; i < buf.length; i++) {
+              const b = buf[i];
+              if (b > 127 && bad.length < 5) {
+                bad.push(`L${line}:C${col}(0x${b.toString(16).toUpperCase().padStart(2, "0")})`);
+              }
+              if (b === 10) {
+                line++;
+                col = 1;
+              } else {
+                col++;
+              }
+            }
+            if (bad.length > 0) {
+              const rel = path.relative(process.cwd(), file).split(path.sep).join("/");
+              violations.push(`${rel}: ${bad.join(", ")}`);
+            }
+          }
+
+          if (violations.length > 0) {
+            console.error(`FAIL: non-ASCII bytes found in ${violations.length} file(s):`);
+            for (const v of violations) {
+              console.error(`  - ${v}`);
+            }
+            process.exit(1);
+          }
+          console.log(`OK: checked ${files.length} source file(s), all pure 7-bit ASCII.`);
+          EOF
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release
