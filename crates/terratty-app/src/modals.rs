@@ -10,7 +10,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
 };
 use terratty_core::{
-    AuthMethod, HostProfile, ImportedSshHost, Locale, SecretString, TagColor, ThemeMode,
+    AuthMethod, HostProfile, I18n, ImportedSshHost, Locale, SecretString, TagColor, ThemeMode,
 };
 use terratty_sftp::SftpClient;
 use terratty_ssh::{HostKeyDecision, HostKeyPromptRequest};
@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::assets::brand_logo_image;
-use crate::state::SshAuthPromptRequest;
+use crate::state::{SshAuthPromptRequest, UpdateStatus};
 use crate::theme::{
     RADIUS_LG, RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla,
 };
@@ -638,16 +638,16 @@ fn modal_shell(
     let (tile_bg, tile_fg) = palette.tag_pair_hsla(icon_color);
     div()
         .w(px(width))
-        .max_h(px(740.0))
+        .max_h(px(780.0))
         .rounded(px(RADIUS_MODAL))
         .bg(rgb_hsla(palette.bg_surface))
         .border_1()
         .border_color(rgba_hsla(palette.border_strong))
         .shadow(palette.modal_shadow())
-        .p(px(20.0))
+        .p(px(18.0))
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(
             div()
                 .flex()
@@ -1295,6 +1295,7 @@ fn render_settings(
     let state = workspace.app_state.read(cx);
     let i18n = state.i18n;
     let settings = state.settings.clone();
+    let update_status = state.update_status.clone();
 
     let title = i18n.t("settings.title").to_string();
     let theme_label = i18n.t("settings.theme").to_string();
@@ -1313,13 +1314,20 @@ fn render_settings(
     let about_desc = i18n.t("settings.about_desc").to_string();
     let rss_badge = state.rss_compact();
     let brand_logo = brand_logo_image(cx);
+    let updater_card = render_updater_card(
+        &update_status,
+        settings.auto_check_updates,
+        i18n,
+        palette,
+        cx,
+    );
 
     let mut body = div()
         .id("settings-scroll")
         .flex()
         .flex_col()
-        .gap(px(11.0))
-        .max_h(px(580.0))
+        .gap(px(9.0))
+        .max_h(px(640.0))
         .overflow_y_scroll()
         // About TerraTTY compact brand card
         .child(
@@ -1375,6 +1383,8 @@ fn render_settings(
                         .child(SharedString::from(rss_badge)),
                 ),
         )
+        // Cross-platform Ed25519 signed Software Updates card
+        .child(updater_card)
         // Theme segmented pills
         .child(
             div()
@@ -1580,14 +1590,14 @@ fn render_settings(
         // Encrypted Vault Export / Import (Argon2id + ChaCha20-Poly1305)
         .child(
             div()
-                .p(px(14.0))
+                .p(px(11.0))
                 .rounded(px(RADIUS_LG))
                 .bg(rgb_hsla(palette.bg_subtle))
                 .border_1()
                 .border_color(rgba_hsla(palette.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .child(
                     div()
                         .text_size(px(13.5))
@@ -2062,4 +2072,383 @@ fn modal_secondary_btn(
         .font_medium()
         .on_click(on_click)
         .child(SharedString::from(label))
+}
+
+fn render_updater_card(
+    status: &UpdateStatus,
+    auto_check: bool,
+    i18n: I18n,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let section_title = i18n.t("updater.section").to_string();
+    let verified_badge = i18n.t("updater.verified_badge").to_string();
+    let auto_check_label = i18n.t("updater.auto_check").to_string();
+    let releases_label = i18n.t("updater.release_notes").to_string();
+    let (sage_bg, sage_fg) = palette.tag_pair_hsla(TagColor::Sage);
+
+    let mut card = div()
+        .p(px(10.0))
+        .rounded(px(RADIUS_LG))
+        .bg(rgb_hsla(palette.bg_subtle))
+        .border_1()
+        .border_color(rgba_hsla(palette.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .text_color(rgb_hsla(palette.text_primary))
+                                .child(SharedString::from(section_title)),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(sage_bg)
+                                .text_color(sage_fg)
+                                .text_size(px(11.5))
+                                .font_medium()
+                                .child(SharedString::from(verified_badge)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("set-auto-check-updates")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |st, _| {
+                                st.settings.auto_check_updates = !st.settings.auto_check_updates;
+                                let _ = st.save_settings();
+                            });
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb_hsla(palette.text_secondary))
+                                .child(SharedString::from(auto_check_label)),
+                        )
+                        .child({
+                            let mut track = div()
+                                .w(px(32.0))
+                                .h(px(17.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(rgb_hsla(if auto_check {
+                                    palette.accent
+                                } else {
+                                    palette.sw_off
+                                }))
+                                .p(px(2.0))
+                                .flex()
+                                .items_center();
+                            track = if auto_check {
+                                track.justify_end()
+                            } else {
+                                track.justify_start()
+                            };
+                            track.child(div().w(px(13.0)).h(px(13.0)).rounded(px(RADIUS_PILL)).bg(
+                                rgb_hsla(if auto_check {
+                                    palette.on_accent
+                                } else {
+                                    palette.bg_surface
+                                }),
+                            ))
+                        }),
+                ),
+        );
+
+    match status {
+        UpdateStatus::Idle => {
+            let check_label = i18n.t("updater.check_now").to_string();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb_hsla(palette.text_muted))
+                            .child(format!(
+                                "v{}  ({})",
+                                env!("CARGO_PKG_VERSION"),
+                                terratty_core::current_platform_key()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(modal_secondary_btn(
+                                "updater-open-releases",
+                                releases_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_update_release_page(cx);
+                                }),
+                            ))
+                            .child(modal_secondary_btn(
+                                "updater-check-now",
+                                check_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.check_for_updates(false, cx);
+                                }),
+                            )),
+                    ),
+            );
+        }
+        UpdateStatus::Checking => {
+            let checking_label = i18n.t("updater.checking").to_string();
+            card = card.child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb_hsla(palette.text_secondary))
+                    .child(SharedString::from(checking_label)),
+            );
+        }
+        UpdateStatus::UpToDate { latest_version } => {
+            let up_to_date = format!("{} (v{latest_version})", i18n.t("updater.up_to_date"));
+            let check_label = i18n.t("updater.check_now").to_string();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_medium()
+                            .text_color(rgb_hsla(palette.ok))
+                            .child(SharedString::from(up_to_date)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(modal_secondary_btn(
+                                "updater-open-releases",
+                                releases_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_update_release_page(cx);
+                                }),
+                            ))
+                            .child(modal_secondary_btn(
+                                "updater-recheck",
+                                check_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.check_for_updates(false, cx);
+                                }),
+                            )),
+                    ),
+            );
+        }
+        UpdateStatus::Available(avail) => {
+            let headline = format!(
+                "{}: v{} -> v{}",
+                i18n.t("updater.available"),
+                avail.current_version,
+                avail.latest_version
+            );
+            let dl_label = i18n.t("updater.download_verify").to_string();
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_semibold()
+                            .text_color(rgb_hsla(palette.accent_text))
+                            .child(SharedString::from(headline)),
+                    )
+                    .children((!avail.notes.trim().is_empty()).then(|| {
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb_hsla(palette.text_secondary))
+                            .max_h(px(48.0))
+                            .overflow_hidden()
+                            .child(SharedString::from(avail.notes.clone()))
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(modal_secondary_btn(
+                                "updater-open-notes",
+                                releases_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_update_release_page(cx);
+                                }),
+                            ))
+                            .child(modal_primary_btn(
+                                "updater-download-now",
+                                dl_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.download_available_update(cx);
+                                }),
+                            )),
+                    ),
+            );
+        }
+        UpdateStatus::Downloading {
+            update,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let frac = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| (*downloaded_bytes as f32 / t as f32).clamp(0.02, 1.0))
+                .unwrap_or(0.25);
+            let progress_text = match total_bytes {
+                Some(total) if *total > 0 => format!(
+                    "{} v{} ({:.0}% - {} / {})",
+                    i18n.t("updater.downloading"),
+                    update.latest_version,
+                    frac * 100.0,
+                    format_update_bytes(*downloaded_bytes),
+                    format_update_bytes(*total),
+                ),
+                _ => format!(
+                    "{} v{} ({})",
+                    i18n.t("updater.downloading"),
+                    update.latest_version,
+                    format_update_bytes(*downloaded_bytes),
+                ),
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb_hsla(palette.text_secondary))
+                            .child(SharedString::from(progress_text)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(rgba_hsla(palette.border_subtle))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(frac))
+                                    .bg(rgb_hsla(palette.accent)),
+                            ),
+                    ),
+            );
+        }
+        UpdateStatus::ReadyToInstall(staged) => {
+            let ready_text = format!("{} (v{})", i18n.t("updater.ready_title"), staged.version);
+            let restart_label = i18n.t("updater.restart_install").to_string();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.0))
+                            .font_medium()
+                            .text_color(rgb_hsla(palette.ok))
+                            .child(SharedString::from(ready_text)),
+                    )
+                    .child(modal_primary_btn(
+                        "updater-restart-install",
+                        restart_label,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.install_staged_update(cx);
+                        }),
+                    )),
+            );
+        }
+        UpdateStatus::Error(err) => {
+            let retry_label = i18n.t("updater.retry").to_string();
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(palette.danger_soft))
+                            .text_size(px(12.5))
+                            .text_color(rgb_hsla(palette.danger))
+                            .child(SharedString::from(err.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(modal_secondary_btn(
+                                "updater-error-releases",
+                                releases_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_update_release_page(cx);
+                                }),
+                            ))
+                            .child(modal_secondary_btn(
+                                "updater-retry-check",
+                                retry_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.check_for_updates(false, cx);
+                                }),
+                            )),
+                    ),
+            );
+        }
+    }
+
+    card
+}
+
+fn format_update_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }

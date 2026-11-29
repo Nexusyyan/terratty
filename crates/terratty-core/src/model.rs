@@ -455,6 +455,10 @@ impl Locale {
     }
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 /// User-configurable application settings persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -466,6 +470,8 @@ pub struct AppSettings {
     pub scrollback_lines: u32,
     pub default_keepalive_secs: u32,
     pub sidebar_collapsed: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -479,6 +485,7 @@ impl Default for AppSettings {
             scrollback_lines: 5_000,
             default_keepalive_secs: 30,
             sidebar_collapsed: false,
+            auto_check_updates: true,
         }
     }
 }

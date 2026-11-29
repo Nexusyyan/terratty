@@ -1078,6 +1078,7 @@ mod tests {
             scrollback_lines: 10_000,
             default_keepalive_secs: 45,
             sidebar_collapsed: true,
+            auto_check_updates: true,
         };
         vault.save_settings(&settings).unwrap();
         assert_eq!(vault.load_settings().unwrap(), settings);

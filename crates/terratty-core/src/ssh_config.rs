@@ -532,7 +532,7 @@ Match host *.corp.example exec "test -f /tmp/proxy"
     User fallback-proxy
     Port 2222
 
-Host oracle-amd
+Host cloud-node-01
     HostName 198.51.100.10
     User ubuntu
 
@@ -547,7 +547,7 @@ Match canonical host r3s
         let hosts = parse_ssh_config_str(fixture, Some(Path::new("/Users/tester"))).unwrap();
         assert_eq!(hosts.len(), 2);
 
-        assert_eq!(hosts[0].alias, "oracle-amd");
+        assert_eq!(hosts[0].alias, "cloud-node-01");
         assert_eq!(hosts[0].profile.hostname, "198.51.100.10");
         assert_eq!(hosts[0].profile.username, "ubuntu");
         assert_eq!(hosts[0].profile.port, 22);

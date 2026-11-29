@@ -10,7 +10,11 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
     Window, div, px,
 };
-use terratty_core::{HostProfile, Locale, SecretString, SharedRuntime, TagColor, ThemeMode};
+use terratty_core::{
+    DEFAULT_RELEASES_PAGE_URL, HostProfile, Locale, SecretString, SharedRuntime, TagColor,
+    ThemeMode, UpdateCheckOutcome, UpdaterConfig, UpdaterError, apply_staged_update_and_relaunch,
+    check_for_update, download_and_stage_update, open_url_in_browser,
+};
 use terratty_ssh::HostKeyDecision;
 use uuid::Uuid;
 
@@ -23,7 +27,9 @@ use crate::modals::{
 use crate::monitor_view::MonitorPanel;
 use crate::scripts_view::{ScriptDispatchEvent, ScriptsPanel};
 use crate::sftp_view::{SftpPanel, SftpPanelEvent};
-use crate::state::{AppState, KnownHostRecord, SshUiPrompt, StartupPanel, parse_quick_connect_ssh};
+use crate::state::{
+    AppState, KnownHostRecord, SshUiPrompt, StartupPanel, UpdateStatus, parse_quick_connect_ssh,
+};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme::{RADIUS_MD, RADIUS_PILL, WarmPalette, apply_warm_theme, rgb_hsla, rgba_hsla};
 use crate::vaults_view::render_vaults_view;
@@ -85,6 +91,7 @@ pub struct WorkspaceView {
     pub scripts_panel: Entity<ScriptsPanel>,
     pub monitor_panel: Entity<MonitorPanel>,
     _rss_task: Task<()>,
+    _updater_task: Option<Task<()>>,
     _prompt_tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -251,10 +258,14 @@ impl WorkspaceView {
             }
         });
 
-        let (demo_workspace, startup_panel) = {
+        let (demo_workspace, startup_panel, should_auto_check) = {
             app_state.update(cx, |st, _| st.refresh_memory());
             let st = app_state.read(cx);
-            (st.demo_workspace, st.startup_panel)
+            (
+                st.demo_workspace,
+                st.startup_panel,
+                !st.audit_mode && st.settings.auto_check_updates,
+            )
         };
 
         let mut view = Self {
@@ -276,6 +287,7 @@ impl WorkspaceView {
             scripts_panel,
             monitor_panel,
             _rss_task: rss_task,
+            _updater_task: None,
             _prompt_tasks: prompt_tasks,
             _subscriptions: vec![
                 host_search_sub,
@@ -293,6 +305,9 @@ impl WorkspaceView {
         }
         if let Some(panel) = startup_panel {
             view.open_startup_panel(panel, window, cx);
+        }
+        if should_auto_check {
+            view.schedule_startup_update_check(cx);
         }
 
         view
@@ -839,6 +854,195 @@ impl WorkspaceView {
             }
         }
         cx.notify();
+    }
+
+    fn schedule_startup_update_check(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.check_for_updates(true, cx);
+            });
+        });
+        self._updater_task = Some(task);
+    }
+
+    /// Check GitHub Releases (`latest.json` + Ed25519 signature) for a newer build.
+    pub fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.app_state.read(cx).update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        ) {
+            return;
+        }
+        if !silent {
+            self.app_state.update(cx, |st, _| {
+                st.update_status = UpdateStatus::Checking;
+            });
+            cx.notify();
+        }
+
+        let cfg = UpdaterConfig::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        SharedRuntime::global().spawn(async move {
+            let outcome = check_for_update(&cfg).await;
+            let _ = tx.send(outcome);
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.app_state.update(cx, |st, _| match result {
+                    Ok(UpdateCheckOutcome::UpToDate { latest_version, .. }) => {
+                        if !silent {
+                            st.update_status = UpdateStatus::UpToDate { latest_version };
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(avail)) => {
+                        st.update_status = UpdateStatus::Available(avail);
+                    }
+                    Err(err) => {
+                        if !silent {
+                            let msg = match err {
+                                UpdaterError::NotPublished(_) => {
+                                    st.i18n.t("updater.not_published").to_string()
+                                }
+                                other => other.to_string(),
+                            };
+                            st.update_status = UpdateStatus::Error(msg);
+                        }
+                    }
+                });
+                cx.notify();
+            });
+        });
+        self._updater_task = Some(task);
+    }
+
+    /// Stream-download the detected release asset and verify its Ed25519-signed SHA-256 digest.
+    pub fn download_available_update(&mut self, cx: &mut Context<Self>) {
+        let available = match &self.app_state.read(cx).update_status {
+            UpdateStatus::Available(avail) => avail.clone(),
+            _ => return,
+        };
+
+        let total_hint = (available.asset.size > 0).then_some(available.asset.size);
+        self.app_state.update(cx, |st, _| {
+            st.update_status = UpdateStatus::Downloading {
+                update: available.clone(),
+                downloaded_bytes: 0,
+                total_bytes: total_hint,
+            };
+        });
+        cx.notify();
+
+        let cfg = UpdaterConfig::default();
+        let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, total_hint));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let avail_for_dl = available.clone();
+
+        SharedRuntime::global().spawn(async move {
+            let res = download_and_stage_update(&avail_for_dl, &cfg, |p| {
+                let _ = prog_tx.send_replace((p.downloaded_bytes, p.total_bytes));
+            })
+            .await;
+            let _ = done_tx.send(res);
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            let avail_for_ui = available.clone();
+            let mut done_rx = done_rx;
+            loop {
+                tokio::select! {
+                    changed = prog_rx.changed() => {
+                        if changed.is_ok() {
+                            let (downloaded, total) = *prog_rx.borrow();
+                            let ok = this.update(cx, |view, cx| {
+                                view.app_state.update(cx, |st, _| {
+                                    st.update_status = UpdateStatus::Downloading {
+                                        update: avail_for_ui.clone(),
+                                        downloaded_bytes: downloaded,
+                                        total_bytes: total,
+                                    };
+                                });
+                                cx.notify();
+                            }).is_ok();
+                            if !ok {
+                                return;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    res = &mut done_rx => {
+                        if let Ok(result) = res {
+                            let _ = this.update(cx, |view, cx| {
+                                view.app_state.update(cx, |st, _| match result {
+                                    Ok(staged) => {
+                                        st.update_status = UpdateStatus::ReadyToInstall(staged);
+                                    }
+                                    Err(err) => {
+                                        st.update_status = UpdateStatus::Error(err.to_string());
+                                    }
+                                });
+                                cx.notify();
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Ok(result) = done_rx.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.app_state.update(cx, |st, _| match result {
+                        Ok(staged) => {
+                            st.update_status = UpdateStatus::ReadyToInstall(staged);
+                        }
+                        Err(err) => {
+                            st.update_status = UpdateStatus::Error(err.to_string());
+                        }
+                    });
+                    cx.notify();
+                });
+            }
+        });
+        self._updater_task = Some(task);
+    }
+
+    /// Atomically install a verified staged update and quit so the new version launches.
+    pub fn install_staged_update(&mut self, cx: &mut Context<Self>) {
+        let staged = match &self.app_state.read(cx).update_status {
+            UpdateStatus::ReadyToInstall(staged) => staged.clone(),
+            _ => return,
+        };
+
+        match apply_staged_update_and_relaunch(&staged) {
+            Ok(()) => {
+                self.monitor_panel.update(cx, |m, _| m.stop_session());
+                self.app_state.read(cx).stop_all_forwards_blocking();
+                cx.quit();
+            }
+            Err(err) => {
+                self.app_state.update(cx, |st, _| {
+                    st.update_status = UpdateStatus::Error(err.to_string());
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Open the GitHub Releases page in the user's default browser.
+    pub fn open_update_release_page(&mut self, cx: &mut Context<Self>) {
+        let url = match &self.app_state.read(cx).update_status {
+            UpdateStatus::Available(u) | UpdateStatus::Downloading { update: u, .. } => {
+                u.release_url.clone()
+            }
+            _ => DEFAULT_RELEASES_PAGE_URL.to_string(),
+        };
+        if let Err(err) = open_url_in_browser(&url) {
+            self.show_toast(err.to_string(), cx);
+        }
     }
 
     fn enqueue_ssh_prompt(

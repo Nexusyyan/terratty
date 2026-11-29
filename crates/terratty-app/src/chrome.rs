@@ -7,6 +7,7 @@ use gpui_kit::{
 };
 use terratty_core::Locale;
 
+use crate::state::UpdateStatus;
 use crate::theme::{
     FONT_SM, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, WarmPalette, rgb_hsla, rgba_hsla,
 };
@@ -29,6 +30,13 @@ pub fn render_titlebar(
     let is_dark = palette.is_dark;
     let locale = state.settings.locale;
     let rss_text = state.rss_compact();
+    let update_pill: Option<String> = match &state.update_status {
+        UpdateStatus::Available(u) => Some(format!("v{}", u.latest_version)),
+        UpdateStatus::ReadyToInstall(s) => {
+            Some(format!("v{} {}", s.version, i18n.t("updater.badge_ready")))
+        }
+        _ => None,
+    };
     let locale_badge = match locale {
         Locale::En => "EN",
         Locale::ZhCn => "ZH",
@@ -312,6 +320,29 @@ pub fn render_titlebar(
                 )
                 .child(SharedString::from(rss_text)),
         )
+        .children(update_pill.map(|label| {
+            div()
+                .id("chrome-update-pill")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(rgba_hsla(palette.accent_soft))
+                .border_1()
+                .border_color(rgba_hsla(palette.accent_border))
+                .text_size(px(12.5))
+                .font_semibold()
+                .text_color(rgb_hsla(palette.accent_text))
+                .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_settings_modal(window, cx);
+                }))
+                .child(Icon::new(IconName::ArrowUp).w(px(12.0)).h(px(12.0)))
+                .child(SharedString::from(label))
+        }))
         .child(chrome_icon_button(
             "chrome-settings",
             IconName::Settings,
