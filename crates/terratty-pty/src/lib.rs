@@ -367,17 +367,25 @@ mod tests {
     use super::*;
 
     fn collect_until_contains(
+        pty: &LocalPty,
         rx: &mut mpsc::Receiver<PtyEvent>,
         needle: &str,
         timeout: Duration,
     ) -> String {
         let deadline = Instant::now() + timeout;
         let mut collected = String::new();
+        let mut dsr_cursor = 0usize;
         while Instant::now() < deadline {
             match rx.try_recv() {
                 Ok(PtyEvent::Output(bytes)) => {
                     collected.push_str(&String::from_utf8_lossy(&bytes));
-                    if collected.contains(needle) {
+                    // Windows ConPTY emits DSR cursor position query (`ESC [ 6 n`) on startup
+                    // and blocks child output until the terminal replies with `ESC [ 1 ; 1 R`.
+                    while let Some(rel) = collected[dsr_cursor..].find("\x1b[6n") {
+                        dsr_cursor += rel + 4;
+                        let _ = pty.write(b"\x1b[1;1R");
+                    }
+                    if collected.contains(needle) || strip_ansi_csi(&collected).contains(needle) {
                         return collected;
                     }
                 }
@@ -390,6 +398,28 @@ mod tests {
             }
         }
         collected
+    }
+
+    fn strip_ansi_csi(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
     }
 
     #[test]
@@ -420,12 +450,20 @@ mod tests {
         assert!(pty.process_id().is_some());
         assert_eq!(pty.size(), (80, 24));
 
+        // Answer any initial Windows ConPTY DSR handshake before sending shell commands.
+        let _ = collect_until_contains(&pty, &mut rx, "TT_INIT_WAIT", Duration::from_millis(250));
+
         pty.write(b"echo TT_PTY_ECHO_OK_98765\r\n")
             .expect("write echo command");
-        let output =
-            collect_until_contains(&mut rx, "TT_PTY_ECHO_OK_98765", Duration::from_secs(5));
+        let output = collect_until_contains(
+            &pty,
+            &mut rx,
+            "TT_PTY_ECHO_OK_98765",
+            Duration::from_secs(10),
+        );
         assert!(
-            output.contains("TT_PTY_ECHO_OK_98765"),
+            output.contains("TT_PTY_ECHO_OK_98765")
+                || strip_ansi_csi(&output).contains("TT_PTY_ECHO_OK_98765"),
             "expected echo marker in PTY output, got: {output:?}"
         );
 
@@ -434,10 +472,15 @@ mod tests {
 
         pty.write(b"echo TT_PTY_AFTER_RESIZE_54321\r\n")
             .expect("write post-resize echo");
-        let after =
-            collect_until_contains(&mut rx, "TT_PTY_AFTER_RESIZE_54321", Duration::from_secs(5));
+        let after = collect_until_contains(
+            &pty,
+            &mut rx,
+            "TT_PTY_AFTER_RESIZE_54321",
+            Duration::from_secs(10),
+        );
         assert!(
-            after.contains("TT_PTY_AFTER_RESIZE_54321"),
+            after.contains("TT_PTY_AFTER_RESIZE_54321")
+                || strip_ansi_csi(&after).contains("TT_PTY_AFTER_RESIZE_54321"),
             "expected post-resize marker, got: {after:?}"
         );
 
