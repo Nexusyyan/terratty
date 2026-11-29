@@ -1035,6 +1035,12 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        #[cfg(target_os = "macos")]
+        if cmd && ks.key.eq_ignore_ascii_case("q") {
+            cx.stop_propagation();
+            window.dispatch_action(Box::new(crate::Quit), cx);
+            return;
+        }
         if cmd && ks.key.eq_ignore_ascii_case("k") {
             self.open_command_palette(window, cx);
             cx.stop_propagation();
