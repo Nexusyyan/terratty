@@ -103,12 +103,14 @@ pub fn parse_ssh_config_str(
     content: &str,
     home_dir: Option<&Path>,
 ) -> CoreResult<Vec<ImportedSshHost>> {
+    let sanitized = strip_match_blocks(content);
+
     let mut builder = SshConfig::default();
     if let Some(home) = home_dir {
         builder = builder.home_dir(home);
     }
 
-    let mut reader = BufReader::new(content.as_bytes());
+    let mut reader = BufReader::new(sanitized.as_bytes());
     let config = builder
         .parse(
             &mut reader,
@@ -116,7 +118,7 @@ pub fn parse_ssh_config_str(
         )
         .map_err(|err| CoreError::SshConfig(err.to_string()))?;
 
-    let extra_forwards_by_alias = collect_multi_forwards_from_raw(content);
+    let extra_forwards_by_alias = collect_multi_forwards_from_raw(&sanitized);
 
     let mut seen_aliases = HashSet::new();
     let mut concrete_aliases = Vec::new();
@@ -203,6 +205,37 @@ pub fn parse_ssh_config_str(
     }
 
     Ok(imported)
+}
+
+/// Strip conditional OpenSSH `Match` sections before handing config text to `ssh2-config`.
+///
+/// `ssh2-config` ignores the `Match` keyword when `ALLOW_UNSUPPORTED_FIELDS` is enabled,
+/// attaching directives inside conditional `Match` sections to the preceding `Host` block
+/// (often `Host *` or the implicit top-level block) and poisoning every subsequent host.
+fn strip_match_blocks(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut in_match_block = false;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.split('#').next().unwrap_or("").trim();
+        if !trimmed.is_empty() {
+            let parts = split_keyword_and_args(trimmed);
+            if let Some(keyword) = parts.first() {
+                if keyword.eq_ignore_ascii_case("match") {
+                    in_match_block = true;
+                    continue;
+                } else if keyword.eq_ignore_ascii_case("host") {
+                    in_match_block = false;
+                }
+            }
+        }
+        if !in_match_block {
+            out.push_str(raw_line);
+            out.push('\n');
+        }
+    }
+
+    out
 }
 
 fn is_wildcard_pattern(pattern: &str) -> bool {
@@ -486,5 +519,44 @@ Host *
             target_host: None,
             target_port: None,
         }));
+    }
+
+    #[test]
+    fn strips_match_blocks_so_host_star_never_poisons_concrete_hosts() {
+        let fixture = r#"
+Host *
+    ServerAliveInterval 30
+
+Match host *.corp.example exec "test -f /tmp/proxy"
+    HostName 198.51.100.99
+    User fallback-proxy
+    Port 2222
+
+Host edge-node-01
+    HostName 198.51.100.10
+    User ubuntu
+
+Host router-gw-01
+    HostName 198.51.100.11
+    User root
+
+Match canonical host router-gw-01
+    HostName 203.0.113.55
+"#;
+
+        let hosts = parse_ssh_config_str(fixture, Some(Path::new("/Users/tester"))).unwrap();
+        assert_eq!(hosts.len(), 2);
+
+        assert_eq!(hosts[0].alias, "edge-node-01");
+        assert_eq!(hosts[0].profile.hostname, "198.51.100.10");
+        assert_eq!(hosts[0].profile.username, "ubuntu");
+        assert_eq!(hosts[0].profile.port, 22);
+        assert_eq!(hosts[0].profile.keepalive_secs, Some(30));
+
+        assert_eq!(hosts[1].alias, "router-gw-01");
+        assert_eq!(hosts[1].profile.hostname, "198.51.100.11");
+        assert_eq!(hosts[1].profile.username, "root");
+        assert_eq!(hosts[1].profile.port, 22);
+        assert_eq!(hosts[1].profile.keepalive_secs, Some(30));
     }
 }
