@@ -1,5 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MonitorError, MonitorResult};
@@ -18,12 +21,43 @@ pub const MARKER_VMSTAT: &str = "===TT_VMSTAT===";
 pub const MARKER_TOP_CPU: &str = "===TT_TOP_CPU===";
 pub const MARKER_NETSTAT: &str = "===TT_NETSTAT===";
 
+pub const MARKER_WIN_CPU: &str = "===TT_WIN_CPU===";
+pub const MARKER_WIN_MEM: &str = "===TT_WIN_MEM===";
+pub const MARKER_WIN_UPTIME: &str = "===TT_WIN_UPTIME===";
+pub const MARKER_WIN_NET: &str = "===TT_WIN_NET===";
+pub const MARKER_WIN_DISK: &str = "===TT_WIN_DISK===";
+
 /// Single lightweight POSIX shell command capturing Linux `/proc` telemetry and
 /// POSIX `df -Pk` in one multiplexed SSH exec channel.
 pub const MONITOR_CMD_LINUX: &str = "printf '===TT_STAT===\\n'; head -n 1 /proc/stat 2>/dev/null; printf '===TT_MEMINFO===\\n'; cat /proc/meminfo 2>/dev/null; printf '===TT_LOADAVG===\\n'; cat /proc/loadavg 2>/dev/null; printf '===TT_UPTIME===\\n'; cat /proc/uptime 2>/dev/null; printf '===TT_NETDEV===\\n'; cat /proc/net/dev 2>/dev/null; printf '===TT_DF===\\n'; df -Pk 2>/dev/null";
 
 /// Single lightweight fallback probe command for macOS and BSD targets.
 pub const MONITOR_CMD_MACOS: &str = "printf '===TT_SYSCTL===\\n'; sysctl vm.loadavg hw.memsize kern.boottime vm.swapusage 2>/dev/null; printf '===TT_VMSTAT===\\n'; vm_stat 2>/dev/null; printf '===TT_TOP_CPU===\\n'; top -l 1 -n 0 -s 0 2>/dev/null | grep -i 'CPU usage' || true; printf '===TT_NETSTAT===\\n'; netstat -ibn 2>/dev/null; printf '===TT_DF===\\n'; df -Pk 2>/dev/null";
+
+/// Single zero-double-quote PowerShell probe command compatible with both
+/// Windows PowerShell 5.1 and PowerShell 7 (`pwsh`).
+///
+/// Uses locale-independent CIM raw counters (`Win32_PerfRawData_PerfOS_Processor`
+/// for cumulative 100ns CPU deltas, `Win32_OperatingSystem` for memory/pagefile/boot
+/// time) plus direct .NET `NetworkInterface` (filtered to adapters with unicast
+/// addresses to exclude NDIS lightweight filter duplicates) and `DriveInfo`.
+pub const MONITOR_CMD_WINDOWS_PS: &str = "$ProgressPreference='SilentlyContinue';$ErrorActionPreference='SilentlyContinue';$os=Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory,SizeStoredInPagingFiles,FreeSpaceInPagingFiles,LastBootUpTime;$c=Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter 'Name=''_Total''' -Property PercentProcessorTime,Timestamp_Sys100NS;$q=Get-CimInstance Win32_PerfRawData_PerfOS_System -Property ProcessorQueueLength;$up=if($os.LastBootUpTime){[long]((Get-Date)-$os.LastBootUpTime).TotalSeconds}else{0};$rx=[long]0;$tx=[long]0;foreach($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){if($n.OperationalStatus -eq 'Up' -and $n.NetworkInterfaceType -ne 'Loopback' -and $n.GetIPProperties().UnicastAddresses.Count -gt 0){$s=$n.GetIPStatistics();$rx+=$s.BytesReceived;$tx+=$s.BytesSent}};Write-Output '===TT_WIN_CPU===';Write-Output (@([uint64]$c.Timestamp_Sys100NS,[uint64]$c.PercentProcessorTime,[uint64]$q.ProcessorQueueLength) -join ' ');Write-Output '===TT_WIN_MEM===';Write-Output (@([uint64]$os.TotalVisibleMemorySize,[uint64]$os.FreePhysicalMemory,[uint64]$os.SizeStoredInPagingFiles,[uint64]$os.FreeSpaceInPagingFiles) -join ' ');Write-Output '===TT_WIN_UPTIME===';Write-Output $up;Write-Output '===TT_WIN_NET===';Write-Output (@($rx,$tx) -join ' ');Write-Output '===TT_WIN_DISK===';foreach($d in [IO.DriveInfo]::GetDrives()){if($d.DriveType -eq 'Fixed' -and $d.IsReady){Write-Output (@($d.TotalSize,$d.TotalFreeSpace,$d.DriveFormat,$d.Name) -join [char]9)}}";
+
+/// Shell-agnostic Windows probe wrapper using `-EncodedCommand` (UTF-16LE Base64)
+/// so it executes cleanly under stock Windows OpenSSH `cmd.exe` as well as PowerShell.
+pub fn monitor_cmd_windows_cmd() -> &'static str {
+    static ENCODED: OnceLock<String> = OnceLock::new();
+    ENCODED.get_or_init(|| {
+        let mut utf16le = Vec::with_capacity(MONITOR_CMD_WINDOWS_PS.len() * 2);
+        for unit in MONITOR_CMD_WINDOWS_PS.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let b64 = BASE64.encode(&utf16le);
+        format!(
+            "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand {b64}"
+        )
+    })
+}
 
 /// Previous raw cumulative counters retained between consecutive probes to
 /// compute CPU utilization and network throughput deltas.
@@ -206,6 +240,153 @@ pub fn parse_macos_probe(
     };
 
     Ok((sample, next_counters))
+}
+
+/// Parse the output of [`MONITOR_CMD_WINDOWS_PS`] or [`monitor_cmd_windows_cmd`]
+/// into a [`HostTelemetrySample`] and updated [`PrevRawCounters`].
+pub fn parse_windows_probe(
+    output: &str,
+    now_ms: u64,
+    prev: Option<PrevRawCounters>,
+) -> MonitorResult<(HostTelemetrySample, PrevRawCounters)> {
+    let sections = split_sections(output);
+
+    let cpu_str = sections
+        .get(MARKER_WIN_CPU)
+        .map(String::as_str)
+        .unwrap_or("");
+    let mem_str = sections
+        .get(MARKER_WIN_MEM)
+        .map(String::as_str)
+        .unwrap_or("");
+    let uptime_str = sections
+        .get(MARKER_WIN_UPTIME)
+        .map(String::as_str)
+        .unwrap_or("");
+    let net_str = sections
+        .get(MARKER_WIN_NET)
+        .map(String::as_str)
+        .unwrap_or("");
+    let disk_str = sections
+        .get(MARKER_WIN_DISK)
+        .map(String::as_str)
+        .unwrap_or("");
+
+    let win_cpu = parse_windows_cpu(cpu_str);
+    let mem = parse_windows_mem(mem_str);
+
+    if win_cpu.is_none() && mem.mem_total_bytes == 0 {
+        return Err(MonitorError::ParseError(
+            "windows CIM CPU and memory sections are both empty".to_string(),
+        ));
+    }
+
+    let (cpu_total, cpu_idle, queue_len) = win_cpu.unwrap_or((0, 0, 0));
+    let cpu_pct = compute_cpu_pct(cpu_total, cpu_idle, prev);
+    let uptime_secs = parse_windows_uptime(uptime_str);
+    let (net_rx_total, net_tx_total) = parse_windows_net(net_str);
+    let (net_rx_bps, net_tx_bps) = compute_net_bps(net_rx_total, net_tx_total, now_ms, prev);
+    let disks = parse_windows_disks(disk_str);
+
+    let next_counters = PrevRawCounters {
+        timestamp_ms: now_ms,
+        cpu_total_jiffies: cpu_total,
+        cpu_idle_jiffies: cpu_idle,
+        net_rx_bytes: net_rx_total,
+        net_tx_bytes: net_tx_total,
+    };
+
+    let sample = HostTelemetrySample {
+        timestamp_unix: now_ms / 1000,
+        cpu_pct,
+        load_1m: queue_len as f32,
+        load_5m: 0.0,
+        load_15m: 0.0,
+        mem_used_bytes: mem.mem_used_bytes,
+        mem_total_bytes: mem.mem_total_bytes,
+        swap_used_bytes: mem.swap_used_bytes,
+        swap_total_bytes: mem.swap_total_bytes,
+        uptime_secs,
+        net_rx_bps,
+        net_tx_bps,
+        disks,
+    };
+
+    Ok((sample, next_counters))
+}
+
+/// Strip ANSI escape sequences and condense noisy remote stderr output into a
+/// short, readable diagnostic summary suitable for UI display.
+pub fn sanitize_probe_stderr(raw: &str) -> String {
+    let stripped = strip_ansi_escapes(raw);
+    let mut lines: Vec<&str> = Vec::new();
+    for line in stripped.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if lines.last().copied() == Some(trimmed) {
+            continue;
+        }
+        lines.push(trimmed);
+        if lines.len() >= 3 {
+            break;
+        }
+    }
+    let joined = lines.join(" | ");
+    const MAX_CHARS: usize = 260;
+    if joined.chars().count() > MAX_CHARS {
+        let mut out: String = joined.chars().take(MAX_CHARS).collect();
+        out.push_str("...");
+        out
+    } else {
+        joined
+    }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                // CSI sequence: ESC [ <params/intermediates> <final byte 0x40..=0x7E>
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                // OSC sequence terminated by BEL (0x07) or ST (ESC \).
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        let len = ch.len_utf8();
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+        i += len;
+    }
+    out
 }
 
 /// Compute aggregate CPU utilization percentage from `/proc/stat` jiffies deltas.
@@ -798,6 +979,130 @@ fn parse_macos_netstat_ibn(section: &str) -> (u64, u64) {
     (rx, tx)
 }
 
+/// Parse `===TT_WIN_CPU===`: `<Timestamp_Sys100NS> <PercentProcessorTime_idle> [ProcessorQueueLength]`.
+///
+/// In WMI `Win32_PerfRawData_PerfOS_Processor` (`PERF_100NSEC_TIMER_INV`),
+/// `PercentProcessorTime` tracks cumulative idle ticks in 100ns units while
+/// `Timestamp_Sys100NS` tracks cumulative wall ticks in 100ns units.
+fn parse_windows_cpu(section: &str) -> Option<(u64, u64, u64)> {
+    for line in section.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(ts_str) = parts.next() else {
+            continue;
+        };
+        let Some(idle_str) = parts.next() else {
+            continue;
+        };
+        let Ok(ts) = ts_str.parse::<u64>() else {
+            continue;
+        };
+        let Ok(idle) = idle_str.parse::<u64>() else {
+            continue;
+        };
+        if ts == 0 {
+            continue;
+        }
+        let queue = parts
+            .next()
+            .and_then(|tok| tok.parse::<u64>().ok())
+            .unwrap_or(0);
+        return Some((ts, idle, queue));
+    }
+    None
+}
+
+/// Parse `===TT_WIN_MEM===`: `<TotalVisibleKiB> <FreePhysicalKiB> <PageTotalKiB> <PageFreeKiB>`.
+fn parse_windows_mem(section: &str) -> MemBreakdown {
+    for line in section.lines() {
+        let cols: Vec<u64> = line
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<u64>().ok())
+            .collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let mem_total = cols[0].saturating_mul(1024);
+        let mem_free = cols[1].saturating_mul(1024);
+        let mem_used = mem_total.saturating_sub(mem_free);
+        let swap_total = cols.get(2).copied().unwrap_or(0).saturating_mul(1024);
+        let swap_free = cols.get(3).copied().unwrap_or(0).saturating_mul(1024);
+        let swap_used = swap_total.saturating_sub(swap_free);
+        return MemBreakdown {
+            mem_total_bytes: mem_total,
+            mem_used_bytes: mem_used.min(mem_total),
+            swap_total_bytes: swap_total,
+            swap_used_bytes: swap_used.min(swap_total),
+        };
+    }
+    MemBreakdown::default()
+}
+
+fn parse_windows_uptime(section: &str) -> u64 {
+    section
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_windows_net(section: &str) -> (u64, u64) {
+    for line in section.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(rx_s) = parts.next() else {
+            continue;
+        };
+        let Some(tx_s) = parts.next() else {
+            continue;
+        };
+        if let (Ok(rx), Ok(tx)) = (rx_s.parse::<u64>(), tx_s.parse::<u64>()) {
+            return (rx, tx);
+        }
+    }
+    (0, 0)
+}
+
+/// Parse `===TT_WIN_DISK===` tab-separated lines: `<TotalBytes>\t<FreeBytes>\t<DriveFormat>\t<DriveName>`.
+fn parse_windows_disks(section: &str) -> Vec<DiskUsage> {
+    let mut disks = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw_line in section.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let Ok(total_bytes) = parts[0].trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(free_bytes) = parts[1].trim().parse::<u64>() else {
+            continue;
+        };
+        if total_bytes == 0 {
+            continue;
+        }
+        let filesystem = parts[2].trim().to_string();
+        let mount = parts[3].trim().to_string();
+        if mount.is_empty() || !seen.insert(mount.clone()) {
+            continue;
+        }
+        let used_bytes = total_bytes.saturating_sub(free_bytes);
+        let usage_pct = ((used_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        disks.push(DiskUsage {
+            mount,
+            filesystem,
+            used_bytes,
+            total_bytes,
+            usage_pct,
+        });
+    }
+
+    disks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +1297,86 @@ map auto_home           0          0         0     100%  /System/Volumes/Data/ho
         let (s2, _) = parse_macos_probe(&fixture_t2, 1_700_000_002_000, Some(prev1)).unwrap();
         assert!((s2.net_rx_bps - 1_000_000.0).abs() < 0.01);
         assert!((s2.net_tx_bps - 500_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn windows_probe_parses_cpu_deltas_mem_pagefile_net_and_disks() {
+        let win_t1 = "\
+===TT_WIN_CPU===
+134404421376930000 307988525000 2
+===TT_WIN_MEM===
+49446472 27812724 58720256 58502836
+===TT_WIN_UPTIME===
+40807
+===TT_WIN_NET===
+4427344258 3280008922
+===TT_WIN_DISK===
+536873005056\t167035236352\tNTFS\tC:\\
+1463192457216\t485268762624\tNTFS\tD:\\
+";
+        // 2 seconds later: delta_ts = 20_000_000 (2s), delta_idle = 15_000_000 -> 25% CPU busy.
+        let win_t2 = "\
+===TT_WIN_CPU===
+134404421396930000 308003525000 1
+===TT_WIN_MEM===
+49446472 24723236 58720256 58502836
+===TT_WIN_UPTIME===
+40809
+===TT_WIN_NET===
+4429344258 3281008922
+===TT_WIN_DISK===
+536873005056\t167035236352\tNTFS\tC:\\
+";
+
+        let (s1, prev1) = parse_windows_probe(win_t1, 1_700_000_000_000, None).unwrap();
+        assert_eq!(s1.cpu_pct, 0.0);
+        assert!((s1.load_1m - 2.0).abs() < 0.01);
+        assert_eq!(s1.uptime_secs, 40_807);
+        assert_eq!(s1.mem_total_bytes, 49_446_472 * 1024);
+        assert_eq!(s1.mem_used_bytes, (49_446_472 - 27_812_724) * 1024);
+        assert_eq!(s1.swap_total_bytes, 58_720_256 * 1024);
+        assert_eq!(s1.swap_used_bytes, (58_720_256 - 58_502_836) * 1024);
+        assert_eq!(s1.disks.len(), 2);
+        assert_eq!(s1.disks[0].mount, "C:\\");
+        assert_eq!(s1.disks[0].filesystem, "NTFS");
+        assert_eq!(s1.disks[1].mount, "D:\\");
+
+        let (s2, _) = parse_windows_probe(win_t2, 1_700_000_002_000, Some(prev1)).unwrap();
+        assert!((s2.cpu_pct - 25.0).abs() < 0.01, "cpu={}", s2.cpu_pct);
+        assert!((s2.load_1m - 1.0).abs() < 0.01);
+        assert!((s2.mem_usage_pct() - 50.0).abs() < 0.01);
+        assert!((s2.net_rx_bps - 1_000_000.0).abs() < 0.01);
+        assert!((s2.net_tx_bps - 500_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn windows_cmd_encoding_roundtrips_cleanly_and_avoids_double_quotes() {
+        assert!(!MONITOR_CMD_WINDOWS_PS.contains('"'));
+        let wrapped = monitor_cmd_windows_cmd();
+        assert!(wrapped.starts_with("powershell.exe -NoProfile -NonInteractive"));
+        let b64 = wrapped.rsplit(' ').next().unwrap();
+        let bytes = BASE64.decode(b64).unwrap();
+        assert_eq!(bytes.len() % 2, 0);
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let decoded = String::from_utf16(&units).unwrap();
+        assert_eq!(decoded, MONITOR_CMD_WINDOWS_PS);
+    }
+
+    #[test]
+    fn sanitize_probe_stderr_strips_ansi_and_caps_noise() {
+        let noisy = "\x1b[31;1mprintf: \x1b[31;1mThe term 'printf' is not recognized.\x1b[0m\n\
+                     \x1b[31;1mCheck the spelling of the name.\x1b[0m\n\
+                     \x1b[31;1mOut-File: Could not find a part of the path 'C:\\dev\\null'.\x1b[0m\n\
+                     \x1b[31;1mLine 4 should be dropped.\x1b[0m\n";
+        let clean = sanitize_probe_stderr(noisy);
+        assert!(!clean.contains("\x1b"));
+        assert!(!clean.contains("[31;1m"));
+        assert!(!clean.contains("Line 4"));
+        assert!(clean.contains("The term 'printf' is not recognized."));
     }
 }

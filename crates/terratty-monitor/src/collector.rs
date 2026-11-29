@@ -12,7 +12,9 @@ use tracing::{debug, warn};
 use crate::error::{MonitorError, MonitorResult};
 use crate::model::{HostTelemetrySample, MonitorPlatform};
 use crate::parser::{
-    MONITOR_CMD_LINUX, MONITOR_CMD_MACOS, PrevRawCounters, parse_linux_probe, parse_macos_probe,
+    MARKER_STAT, MONITOR_CMD_LINUX, MONITOR_CMD_MACOS, MONITOR_CMD_WINDOWS_PS, PrevRawCounters,
+    monitor_cmd_windows_cmd, parse_linux_probe, parse_macos_probe, parse_windows_probe,
+    sanitize_probe_stderr,
 };
 use crate::ring::{DEFAULT_RING_CAPACITY, TelemetryRing};
 
@@ -23,7 +25,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Default timeout for a single remote telemetry probe command.
-pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Sized at 8 seconds so cold Windows WMI performance provider initialization
+/// completes cleanly on the first probe without spurious timeouts.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Result of executing a lightweight remote telemetry probe command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,11 +139,13 @@ pub struct HostMonitorSession {
     executor: Arc<dyn CommandExecutor>,
     command_timeout: Duration,
     platform: Arc<RwLock<MonitorPlatform>>,
+    windows_use_cmd: Arc<RwLock<bool>>,
     prev_counters: Arc<RwLock<Option<PrevRawCounters>>>,
     ring: Arc<RwLock<TelemetryRing<DEFAULT_RING_CAPACITY>>>,
     last_error: Arc<RwLock<Option<String>>>,
     lifecycle_tx: watch::Sender<LifecycleState>,
     sample_tx: watch::Sender<Option<HostTelemetrySample>>,
+    update_tx: watch::Sender<u64>,
     poll_count: Arc<AtomicU64>,
     task: Option<JoinHandle<()>>,
 }
@@ -160,8 +167,10 @@ impl HostMonitorSession {
 
         let (lifecycle_tx, lifecycle_rx) = watch::channel(initial_state);
         let (sample_tx, _sample_rx) = watch::channel(None);
+        let (update_tx, _update_rx) = watch::channel(0u64);
 
         let platform = Arc::new(RwLock::new(config.platform));
+        let windows_use_cmd = Arc::new(RwLock::new(false));
         let prev_counters = Arc::new(RwLock::new(None));
         let ring = Arc::new(RwLock::new(TelemetryRing::new()));
         let last_error = Arc::new(RwLock::new(None));
@@ -169,10 +178,12 @@ impl HostMonitorSession {
 
         let task_executor = Arc::clone(&executor);
         let task_platform = Arc::clone(&platform);
+        let task_win_cmd = Arc::clone(&windows_use_cmd);
         let task_prev = Arc::clone(&prev_counters);
         let task_ring = Arc::clone(&ring);
         let task_err = Arc::clone(&last_error);
         let task_sample_tx = sample_tx.clone();
+        let task_update_tx = update_tx.clone();
         let task_poll_count = Arc::clone(&poll_count);
         let command_timeout = config.command_timeout;
 
@@ -181,11 +192,13 @@ impl HostMonitorSession {
                 task_executor,
                 command_timeout,
                 task_platform,
+                task_win_cmd,
                 task_prev,
                 task_ring,
                 task_err,
                 lifecycle_rx,
                 task_sample_tx,
+                task_update_tx,
                 task_poll_count,
             )
             .await;
@@ -195,11 +208,13 @@ impl HostMonitorSession {
             executor,
             command_timeout,
             platform,
+            windows_use_cmd,
             prev_counters,
             ring,
             last_error,
             lifecycle_tx,
             sample_tx,
+            update_tx,
             poll_count,
             task: Some(task),
         }
@@ -256,6 +271,16 @@ impl HostMonitorSession {
         self.sample_tx.subscribe()
     }
 
+    /// Subscribe to all monitor UI state updates (both new samples and probe errors).
+    pub fn subscribe_updates(&self) -> watch::Receiver<u64> {
+        self.update_tx.subscribe()
+    }
+
+    /// Return the currently active or auto-detected target platform.
+    pub fn detected_platform(&self) -> MonitorPlatform {
+        *self.platform.read().expect("platform lock poisoned")
+    }
+
     /// Return the most recent telemetry sample, if any.
     pub fn latest(&self) -> Option<HostTelemetrySample> {
         self.ring
@@ -291,12 +316,26 @@ impl HostMonitorSession {
     /// Trigger a single immediate on-demand probe outside the background timer.
     pub async fn poll_now(&self) -> MonitorResult<HostTelemetrySample> {
         let mut platform = *self.platform.read().expect("platform lock poisoned");
+        let mut win_cmd = *self
+            .windows_use_cmd
+            .read()
+            .expect("windows_use_cmd lock poisoned");
         let prev = *self.prev_counters.read().expect("counters lock poisoned");
         self.poll_count.fetch_add(1, Ordering::Relaxed);
-        let (sample, next_prev) =
-            execute_probe(&self.executor, &mut platform, prev, self.command_timeout).await?;
+        let (sample, next_prev) = execute_probe(
+            &self.executor,
+            &mut platform,
+            &mut win_cmd,
+            prev,
+            self.command_timeout,
+        )
+        .await?;
 
         *self.platform.write().expect("platform lock poisoned") = platform;
+        *self
+            .windows_use_cmd
+            .write()
+            .expect("windows_use_cmd lock poisoned") = win_cmd;
         *self.prev_counters.write().expect("counters lock poisoned") = Some(next_prev);
         self.ring
             .write()
@@ -304,6 +343,7 @@ impl HostMonitorSession {
             .push(sample.clone());
         *self.last_error.write().expect("last_error lock poisoned") = None;
         let _ = self.sample_tx.send_replace(Some(sample.clone()));
+        self.update_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
         Ok(sample)
     }
 
@@ -338,11 +378,13 @@ async fn collector_loop(
     executor: Arc<dyn CommandExecutor>,
     command_timeout: Duration,
     platform_lock: Arc<RwLock<MonitorPlatform>>,
+    win_cmd_lock: Arc<RwLock<bool>>,
     prev_lock: Arc<RwLock<Option<PrevRawCounters>>>,
     ring_lock: Arc<RwLock<TelemetryRing<DEFAULT_RING_CAPACITY>>>,
     err_lock: Arc<RwLock<Option<String>>>,
     mut lifecycle_rx: watch::Receiver<LifecycleState>,
     sample_tx: watch::Sender<Option<HostTelemetrySample>>,
+    update_tx: watch::Sender<u64>,
     poll_count: Arc<AtomicU64>,
 ) {
     loop {
@@ -361,11 +403,12 @@ async fn collector_loop(
         }
 
         let mut platform = *platform_lock.read().expect("platform lock poisoned");
+        let mut win_cmd = *win_cmd_lock.read().expect("windows_use_cmd lock poisoned");
         let prev = *prev_lock.read().expect("counters lock poisoned");
         poll_count.fetch_add(1, Ordering::Relaxed);
 
         let probe_outcome = tokio::select! {
-            res = execute_probe(&executor, &mut platform, prev, command_timeout) => Some(res),
+            res = execute_probe(&executor, &mut platform, &mut win_cmd, prev, command_timeout) => Some(res),
             changed = lifecycle_rx.changed() => {
                 if changed.is_err() || lifecycle_rx.borrow().stopped {
                     return;
@@ -378,6 +421,7 @@ async fn collector_loop(
             match outcome {
                 Ok((sample, next_prev)) => {
                     *platform_lock.write().expect("platform lock poisoned") = platform;
+                    *win_cmd_lock.write().expect("windows_use_cmd lock poisoned") = win_cmd;
                     *prev_lock.write().expect("counters lock poisoned") = Some(next_prev);
                     ring_lock
                         .write()
@@ -385,10 +429,12 @@ async fn collector_loop(
                         .push(sample.clone());
                     *err_lock.write().expect("last_error lock poisoned") = None;
                     let _ = sample_tx.send_replace(Some(sample));
+                    update_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
                 }
                 Err(err) => {
                     warn!(error = %err, "host telemetry probe failed");
                     *err_lock.write().expect("last_error lock poisoned") = Some(err.to_string());
+                    update_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
                 }
             }
         } else {
@@ -419,6 +465,7 @@ async fn collector_loop(
 async fn execute_probe(
     executor: &Arc<dyn CommandExecutor>,
     platform: &mut MonitorPlatform,
+    windows_use_cmd: &mut bool,
     prev: Option<PrevRawCounters>,
     timeout: Duration,
 ) -> MonitorResult<(HostTelemetrySample, PrevRawCounters)> {
@@ -433,21 +480,94 @@ async fn execute_probe(
             let res = run_checked(executor, MONITOR_CMD_MACOS, timeout).await?;
             parse_macos_probe(&res.stdout, now_ms, prev)
         }
+        MonitorPlatform::Windows => {
+            execute_windows_probe(executor, windows_use_cmd, now_ms, prev, timeout).await
+        }
         MonitorPlatform::Auto => {
-            let res = run_checked(executor, MONITOR_CMD_LINUX, timeout).await?;
-            match parse_linux_probe(&res.stdout, now_ms, prev) {
-                Ok(parsed) => {
-                    *platform = MonitorPlatform::Linux;
-                    Ok(parsed)
-                }
-                Err(linux_err) => {
-                    debug!(error = %linux_err, "linux /proc probe unavailable; falling back to macOS/BSD probe");
-                    let mac_res = run_checked(executor, MONITOR_CMD_MACOS, timeout).await?;
-                    let parsed = parse_macos_probe(&mac_res.stdout, now_ms, prev)?;
+            let linux_res = executor.exec(MONITOR_CMD_LINUX, timeout).await?;
+            if let Ok(parsed) = parse_linux_probe(&linux_res.stdout, now_ms, prev) {
+                *platform = MonitorPlatform::Linux;
+                return Ok(parsed);
+            }
+
+            let is_posix_shell = linux_res.stdout.contains(MARKER_STAT);
+            if is_posix_shell {
+                debug!("linux /proc probe unavailable on POSIX host; falling back to macOS/BSD");
+                let mac_res = executor.exec(MONITOR_CMD_MACOS, timeout).await?;
+                if let Ok(parsed) = parse_macos_probe(&mac_res.stdout, now_ms, prev) {
                     *platform = MonitorPlatform::MacOs;
-                    Ok(parsed)
+                    return Ok(parsed);
                 }
             }
+
+            debug!("trying Windows PowerShell/CMD telemetry probe");
+            match execute_windows_probe(executor, windows_use_cmd, now_ms, prev, timeout).await {
+                Ok(parsed) => {
+                    *platform = MonitorPlatform::Windows;
+                    Ok(parsed)
+                }
+                Err(MonitorError::Ssh(e)) => Err(MonitorError::Ssh(e)),
+                Err(MonitorError::Timeout) => Err(MonitorError::Timeout),
+                Err(win_err) => {
+                    debug!(error = %win_err, "windows probe did not match target host");
+                    if !is_posix_shell {
+                        let mac_res = executor.exec(MONITOR_CMD_MACOS, timeout).await?;
+                        if let Ok(parsed) = parse_macos_probe(&mac_res.stdout, now_ms, prev) {
+                            *platform = MonitorPlatform::MacOs;
+                            return Ok(parsed);
+                        }
+                    }
+                    Err(win_err)
+                }
+            }
+        }
+    }
+}
+
+async fn execute_windows_probe(
+    executor: &Arc<dyn CommandExecutor>,
+    windows_use_cmd: &mut bool,
+    now_ms: u64,
+    prev: Option<PrevRawCounters>,
+    timeout: Duration,
+) -> MonitorResult<(HostTelemetrySample, PrevRawCounters)> {
+    let primary_cmd = if *windows_use_cmd {
+        monitor_cmd_windows_cmd()
+    } else {
+        MONITOR_CMD_WINDOWS_PS
+    };
+
+    let primary_res = executor.exec(primary_cmd, timeout).await?;
+    if let Ok(parsed) = parse_windows_probe(&primary_res.stdout, now_ms, prev) {
+        return Ok(parsed);
+    }
+
+    // Fall back between inline PowerShell (pwsh/powershell default shell) and
+    // EncodedCommand wrapper (stock Windows OpenSSH cmd.exe default shell).
+    let fallback_use_cmd = !*windows_use_cmd;
+    let fallback_cmd = if fallback_use_cmd {
+        monitor_cmd_windows_cmd()
+    } else {
+        MONITOR_CMD_WINDOWS_PS
+    };
+    let fallback_res = executor.exec(fallback_cmd, timeout).await?;
+    match parse_windows_probe(&fallback_res.stdout, now_ms, prev) {
+        Ok(parsed) => {
+            *windows_use_cmd = fallback_use_cmd;
+            Ok(parsed)
+        }
+        Err(parse_err) => {
+            if fallback_res.stdout.trim().is_empty()
+                && let Some(code) = fallback_res.exit_status
+                && code != 0
+            {
+                return Err(MonitorError::CommandFailed {
+                    command: "windows-probe".to_string(),
+                    exit_status: Some(code),
+                    stderr: sanitize_probe_stderr(&fallback_res.stderr),
+                });
+            }
+            Err(parse_err)
         }
     }
 }
@@ -465,7 +585,7 @@ async fn run_checked(
         return Err(MonitorError::CommandFailed {
             command: command.to_string(),
             exit_status: Some(code),
-            stderr: res.stderr,
+            stderr: sanitize_probe_stderr(&res.stderr),
         });
     }
     Ok(res)
@@ -777,5 +897,138 @@ mod tests {
 
         monitor.stop().await;
         ssh_session.disconnect().await.unwrap();
+    }
+
+    struct WindowsMockExecutor {
+        exec_calls: AtomicU64,
+        step: AtomicU64,
+        cmd_only: bool,
+    }
+
+    impl WindowsMockExecutor {
+        fn new(cmd_only: bool) -> Self {
+            Self {
+                exec_calls: AtomicU64::new(0),
+                step: AtomicU64::new(0),
+                cmd_only,
+            }
+        }
+
+        fn calls(&self) -> u64 {
+            self.exec_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CommandExecutor for WindowsMockExecutor {
+        fn exec<'a>(
+            &'a self,
+            command: &'a str,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, MonitorResult<ExecResult>> {
+            self.exec_calls.fetch_add(1, Ordering::SeqCst);
+            let cmd = command.to_string();
+            let cmd_only = self.cmd_only;
+            let n = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+
+            Box::pin(async move {
+                if cmd.contains("/proc/stat") {
+                    return Ok(ExecResult {
+                        stdout: String::new(),
+                        stderr: "\x1b[31;1mprintf: The term 'printf' is not recognized.\x1b[0m"
+                            .to_string(),
+                        exit_status: Some(1),
+                    });
+                }
+
+                let is_encoded = cmd.starts_with("powershell.exe -NoProfile");
+                if cmd_only && !is_encoded {
+                    return Ok(ExecResult {
+                        stdout: String::new(),
+                        stderr: "'$ProgressPreference' is not recognized.".to_string(),
+                        exit_status: Some(1),
+                    });
+                }
+
+                let ts = 100_000_000 + n * 20_000_000;
+                let idle = 50_000_000 + n * 16_000_000; // 20% busy
+                let stdout = format!(
+                    "===TT_WIN_CPU===\n\
+                     {ts} {idle} 1\n\
+                     ===TT_WIN_MEM===\n\
+                     33554432 16777216 4194304 4096000\n\
+                     ===TT_WIN_UPTIME===\n\
+                     7200\n\
+                     ===TT_WIN_NET===\n\
+                     {} {}\n\
+                     ===TT_WIN_DISK===\n\
+                     536870912000\t268435456000\tNTFS\tC:\\\n",
+                    n * 20_000,
+                    n * 10_000
+                );
+                Ok(ExecResult {
+                    stdout,
+                    stderr: String::new(),
+                    exit_status: Some(0),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_platform_falls_back_cleanly_to_windows_powershell() {
+        let executor = Arc::new(WindowsMockExecutor::new(false));
+        let session = HostMonitorSession::start(
+            Arc::clone(&executor) as Arc<dyn CommandExecutor>,
+            MonitorConfig {
+                poll_interval: Duration::from_secs(10),
+                command_timeout: Duration::from_secs(2),
+                platform: MonitorPlatform::Auto,
+                initial_visible: false,
+                initial_focused: true,
+            },
+        );
+
+        let s1 = session.poll_now().await.unwrap();
+        assert_eq!(session.detected_platform(), MonitorPlatform::Windows);
+        assert_eq!(s1.mem_total_bytes, 33_554_432 * 1024);
+        assert_eq!(s1.disks.len(), 1);
+        assert_eq!(s1.disks[0].mount, "C:\\");
+        // First poll: Linux failed (1) + inline PowerShell succeeded (2).
+        assert_eq!(executor.calls(), 2);
+
+        // Second poll goes straight to cached inline PowerShell = only 1 call!
+        let s2 = session.poll_now().await.unwrap();
+        assert!((s2.cpu_pct - 20.0).abs() < 0.1, "cpu={}", s2.cpu_pct);
+        assert_eq!(executor.calls(), 3);
+
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn auto_platform_falls_back_cleanly_to_windows_cmd_encoded() {
+        let executor = Arc::new(WindowsMockExecutor::new(true));
+        let session = HostMonitorSession::start(
+            Arc::clone(&executor) as Arc<dyn CommandExecutor>,
+            MonitorConfig {
+                poll_interval: Duration::from_secs(10),
+                command_timeout: Duration::from_secs(2),
+                platform: MonitorPlatform::Auto,
+                initial_visible: false,
+                initial_focused: true,
+            },
+        );
+
+        let s1 = session.poll_now().await.unwrap();
+        assert_eq!(session.detected_platform(), MonitorPlatform::Windows);
+        assert_eq!(s1.uptime_secs, 7200);
+        // First poll: Linux failed (1) + inline PS failed (2) + EncodedCommand succeeded (3).
+        assert_eq!(executor.calls(), 3);
+
+        // Second poll goes straight to cached EncodedCommand = only 1 call!
+        let s2 = session.poll_now().await.unwrap();
+        assert!((s2.cpu_pct - 20.0).abs() < 0.1, "cpu={}", s2.cpu_pct);
+        assert_eq!(executor.calls(), 4);
+
+        session.stop().await;
     }
 }

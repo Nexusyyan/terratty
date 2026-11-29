@@ -7,7 +7,9 @@ use gpui_kit::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use terratty_core::{SharedRuntime, TagColor};
-use terratty_monitor::{HostMonitorSession, HostTelemetrySample, MonitorConfig};
+use terratty_monitor::{
+    HostMonitorSession, HostTelemetrySample, MonitorConfig, MonitorPlatform, sanitize_probe_stderr,
+};
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -92,9 +94,9 @@ impl MonitorPanel {
                     let _guard = SharedRuntime::global().handle().enter();
                     HostMonitorSession::from_ssh(session.clone(), cfg)
                 };
-                let mut sample_rx = monitor.subscribe();
+                let mut update_rx = monitor.subscribe_updates();
                 let task = cx.spawn(async move |this, cx| {
-                    while sample_rx.changed().await.is_ok() {
+                    while update_rx.changed().await.is_ok() {
                         let ok = this.update(cx, |_panel, cx| cx.notify()).is_ok();
                         if !ok {
                             break;
@@ -176,18 +178,40 @@ impl Render for MonitorPanel {
         let i18n = state.i18n;
         let demo = state.demo_workspace;
 
+        let detected_platform = self
+            .monitor
+            .as_ref()
+            .map(HostMonitorSession::detected_platform)
+            .unwrap_or(MonitorPlatform::Auto);
+        let is_windows_target = detected_platform == MonitorPlatform::Windows;
+
         let title = match &self.attached_host_name {
             Some(name) => format!("{} - {name}", i18n.t("monitor.title")),
             None => i18n.t("monitor.title").to_string(),
         };
         let cpu_label = i18n.t("monitor.cpu").to_string();
         let mem_label = i18n.t("monitor.memory").to_string();
-        let swap_label = i18n.t("monitor.swap").to_string();
+        let swap_label = if is_windows_target {
+            i18n.t("monitor.pagefile").to_string()
+        } else {
+            i18n.t("monitor.swap").to_string()
+        };
         let disk_label = i18n.t("monitor.disk").to_string();
         let net_label = i18n.t("monitor.network").to_string();
-        let load_label = i18n.t("monitor.load").to_string();
+        let load_label = if is_windows_target {
+            i18n.t("monitor.proc_queue").to_string()
+        } else {
+            i18n.t("monitor.load").to_string()
+        };
         let uptime_label = i18n.t("monitor.uptime").to_string();
         let hint = i18n.t("monitor.connect_hint").to_string();
+
+        let platform_badge = match detected_platform {
+            MonitorPlatform::Linux => Some(("Linux", TagColor::Sand)),
+            MonitorPlatform::MacOs => Some(("macOS", TagColor::Lilac)),
+            MonitorPlatform::Windows => Some(("Windows", TagColor::Sky)),
+            MonitorPlatform::Auto => None,
+        };
 
         let (status_badge, status_color) = match &self.monitor {
             Some(mon) if mon.is_polling() => {
@@ -269,7 +293,11 @@ impl Render for MonitorPanel {
                 } else {
                     "0 / 0".to_string()
                 };
-                let load_s = format!("{:.2}  {:.2}  {:.2}", s.load_1m, s.load_5m, s.load_15m);
+                let load_s = if is_windows_target {
+                    format!("{}", s.load_1m.max(0.0).round() as u32)
+                } else {
+                    format!("{:.2}  {:.2}  {:.2}", s.load_1m, s.load_5m, s.load_15m)
+                };
                 let up_s = format_uptime(s.uptime_secs);
                 let net_s = format!(
                     "RX {}/s  TX {}/s",
@@ -430,27 +458,67 @@ impl Render for MonitorPanel {
                     )
                     .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
                             .flex_shrink_0()
-                            .rounded(px(RADIUS_PILL))
-                            .bg(badge_bg)
-                            .text_color(badge_fg)
-                            .text_size(px(13.0))
-                            .font_medium()
-                            .child(SharedString::from(status_badge)),
+                            .children(platform_badge.map(|(label, color)| {
+                                let (p_bg, p_fg) = palette.tag_pair_hsla(color);
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(p_bg)
+                                    .text_color(p_fg)
+                                    .text_size(px(12.5))
+                                    .font_medium()
+                                    .child(SharedString::from(label))
+                            }))
+                            .child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(4.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(badge_bg)
+                                    .text_color(badge_fg)
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .child(SharedString::from(status_badge)),
+                            ),
                     ),
             );
 
         if let Some(err) = last_error {
+            let clean_err = sanitize_probe_stderr(&err);
             root = root.child(
                 div()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_SM))
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(RADIUS_LG))
                     .bg(rgb_hsla(palette.danger_soft))
-                    .text_size(px(13.5))
-                    .text_color(rgb_hsla(palette.danger))
-                    .child(SharedString::from(err)),
+                    .border_1()
+                    .border_color(rgba_hsla(palette.border_subtle))
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .pt(px(2.0))
+                            .flex_shrink_0()
+                            .text_color(rgb_hsla(palette.danger))
+                            .child(Icon::new(IconName::TriangleAlert).w(px(16.0)).h(px(16.0))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(88.0))
+                            .overflow_hidden()
+                            .text_size(px(13.0))
+                            .text_color(rgb_hsla(palette.danger))
+                            .child(SharedString::from(clean_err)),
+                    ),
             );
         }
 
