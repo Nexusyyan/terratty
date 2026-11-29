@@ -24,6 +24,9 @@ dependencies**, including the GPU UI stack (`gpui-kit` / `gpui-component` /
 | `keyring` | `4.2.0` | `MIT OR Apache-2.0` | https://github.com/open-source-cooperative/keyring-rs |
 | `rusqlite` | `0.32.1` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring |
+| `reqwest` | `0.12.28` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/reqwest |
+| `sha2` | `0.10.9` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
+| `semver` | `1.0.28` | `MIT OR Apache-2.0` | https://github.com/dtolnay/semver |
 | `argon2` | `0.6.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/password-hashes |
 | `chacha20poly1305` | `0.11.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/AEADs |
 | `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
