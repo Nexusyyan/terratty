@@ -373,6 +373,7 @@ async fn sftp_crud_chmod_and_recursive_remove() {
         .await
         .unwrap();
     let after_chmod = sftp.stat("/workspace/beta.txt").await.unwrap();
+    assert_eq!(after_chmod.name, "beta.txt");
     #[cfg(unix)]
     assert_eq!(after_chmod.permissions, Some(0o750));
     #[cfg(unix)]
