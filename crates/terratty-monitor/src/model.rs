@@ -25,6 +25,7 @@ pub enum MonitorPlatform {
     Auto,
     Linux,
     MacOs,
+    Windows,
 }
 
 /// Point-in-time system telemetry snapshot for a monitored remote host.
