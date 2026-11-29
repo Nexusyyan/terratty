@@ -1,0 +1,2057 @@
+use std::collections::HashSet;
+
+use chrono::Utc;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::{
+    App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
+};
+use terratty_core::{
+    AuthMethod, HostProfile, ImportedSshHost, Locale, SecretString, TagColor, ThemeMode,
+};
+use terratty_sftp::SftpClient;
+use terratty_ssh::{HostKeyDecision, HostKeyPromptRequest};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::assets::brand_logo_image;
+use crate::state::SshAuthPromptRequest;
+use crate::theme::{
+    RADIUS_LG, RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla,
+};
+use crate::workspace::WorkspaceView;
+
+/// Authentication mode picker inside the Host Add/Edit modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKindSelection {
+    Agent,
+    PrivateKey,
+    Password,
+    KeyboardInteractive,
+}
+
+pub struct HostEditorModal {
+    pub editing_id: Option<Uuid>,
+    pub name_input: Entity<InputState>,
+    pub hostname_input: Entity<InputState>,
+    pub port_input: Entity<InputState>,
+    pub username_input: Entity<InputState>,
+    pub group_input: Entity<InputState>,
+    pub key_path_input: Entity<InputState>,
+    pub secret_input: Entity<InputState>,
+    pub proxy_jump_input: Entity<InputState>,
+    pub notes_input: Entity<InputState>,
+    pub tag_color: TagColor,
+    pub auth_kind: AuthKindSelection,
+    pub forward_agent: bool,
+}
+
+pub struct SshImportModal {
+    pub entries: Vec<ImportedSshHost>,
+    pub selected: HashSet<String>,
+    pub error: Option<String>,
+}
+
+pub struct CommandPaletteModal {
+    pub query_input: Entity<InputState>,
+}
+
+pub struct SettingsModal {
+    pub font_family_input: Entity<InputState>,
+    pub font_size_input: Entity<InputState>,
+    pub scrollback_input: Entity<InputState>,
+    pub keepalive_input: Entity<InputState>,
+    pub vault_passphrase_input: Entity<InputState>,
+    pub vault_json_input: Entity<InputState>,
+    pub status_message: Option<String>,
+}
+
+pub struct HostKeyVerifyModal {
+    pub host_pattern: String,
+    pub key_type: String,
+    pub fingerprint_sha256: String,
+    pub mismatch_previous: Option<String>,
+    pub responder: Option<oneshot::Sender<HostKeyDecision>>,
+}
+
+impl HostKeyVerifyModal {
+    pub fn from_request(req: HostKeyPromptRequest) -> Self {
+        Self {
+            host_pattern: req.challenge.host_pattern,
+            key_type: req.challenge.key_type,
+            fingerprint_sha256: req.challenge.fingerprint_sha256,
+            mismatch_previous: req.challenge.mismatch_previous,
+            responder: Some(req.responder),
+        }
+    }
+
+    pub fn respond(&mut self, decision: HostKeyDecision) {
+        if let Some(tx) = self.responder.take() {
+            let _ = tx.send(decision);
+        }
+    }
+}
+
+impl Drop for HostKeyVerifyModal {
+    fn drop(&mut self) {
+        // Default-deny: dismissing or closing the modal never auto-accepts an untrusted host key.
+        if let Some(tx) = self.responder.take() {
+            let _ = tx.send(HostKeyDecision::Reject);
+        }
+    }
+}
+
+pub enum AuthPromptKind {
+    SingleSecret {
+        prompt: String,
+        input: Entity<InputState>,
+        responder: Option<oneshot::Sender<Option<SecretString>>>,
+    },
+    KeyboardInteractive {
+        name: String,
+        instructions: String,
+        fields: Vec<(String, Entity<InputState>)>,
+        responder: Option<oneshot::Sender<Option<Vec<SecretString>>>>,
+    },
+}
+
+pub struct PassphraseModal {
+    pub kind: AuthPromptKind,
+}
+
+impl PassphraseModal {
+    pub fn from_request(
+        req: SshAuthPromptRequest,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceView>,
+    ) -> Self {
+        match req {
+            SshAuthPromptRequest::Passphrase {
+                key_path,
+                responder,
+            } => {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Private key passphrase")
+                        .masked(true)
+                });
+                let focus = input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                Self {
+                    kind: AuthPromptKind::SingleSecret {
+                        prompt: format!("Enter passphrase for key {}", key_path.display()),
+                        input,
+                        responder: Some(responder),
+                    },
+                }
+            }
+            SshAuthPromptRequest::Password {
+                username,
+                host,
+                responder,
+            } => {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("SSH password")
+                        .masked(true)
+                });
+                let focus = input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                Self {
+                    kind: AuthPromptKind::SingleSecret {
+                        prompt: format!("Enter password for {username}@{host}"),
+                        input,
+                        responder: Some(responder),
+                    },
+                }
+            }
+            SshAuthPromptRequest::KeyboardInteractive {
+                challenge,
+                responder,
+            } => {
+                let mut fields = Vec::with_capacity(challenge.prompts.len());
+                for p in challenge.prompts {
+                    let ph = p.prompt.trim().to_string();
+                    let masked = !p.echo;
+                    let input = cx.new(|cx| {
+                        let st = InputState::new(window, cx).placeholder(ph.clone());
+                        if masked { st.masked(true) } else { st }
+                    });
+                    fields.push((p.prompt, input));
+                }
+                if let Some((_, first)) = fields.first() {
+                    let focus = first.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                Self {
+                    kind: AuthPromptKind::KeyboardInteractive {
+                        name: challenge.name,
+                        instructions: challenge.instructions,
+                        fields,
+                        responder: Some(responder),
+                    },
+                }
+            }
+        }
+    }
+
+    pub fn submit(&mut self, cx: &App) {
+        match &mut self.kind {
+            AuthPromptKind::SingleSecret {
+                input, responder, ..
+            } => {
+                let secret = SecretString::new(input.read(cx).value().to_string());
+                if let Some(tx) = responder.take() {
+                    let _ = tx.send(Some(secret));
+                }
+            }
+            AuthPromptKind::KeyboardInteractive {
+                fields, responder, ..
+            } => {
+                let answers: Vec<SecretString> = fields
+                    .iter()
+                    .map(|(_, input)| SecretString::new(input.read(cx).value().to_string()))
+                    .collect();
+                if let Some(tx) = responder.take() {
+                    let _ = tx.send(Some(answers));
+                }
+            }
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        match &mut self.kind {
+            AuthPromptKind::SingleSecret { responder, .. } => {
+                if let Some(tx) = responder.take() {
+                    let _ = tx.send(None);
+                }
+            }
+            AuthPromptKind::KeyboardInteractive { responder, .. } => {
+                if let Some(tx) = responder.take() {
+                    let _ = tx.send(None);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PassphraseModal {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub struct RemoteQuickEditModal {
+    pub remote_path: String,
+    pub client: SftpClient,
+    pub original_content: String,
+    pub editor: Entity<TextareaState>,
+    pub saving: bool,
+    pub error: Option<String>,
+    pub status_message: Option<String>,
+}
+
+impl RemoteQuickEditModal {
+    pub fn new(
+        remote_path: String,
+        client: SftpClient,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceView>,
+    ) -> Self {
+        let initial = content.clone();
+        let editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(initial)
+                .rows(18)
+                .soft_wrap(false)
+        });
+        Self {
+            remote_path,
+            client,
+            original_content: content,
+            editor,
+            saving: false,
+            error: None,
+            status_message: None,
+        }
+    }
+
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.editor.read(cx).value().as_ref() != self.original_content.as_str()
+    }
+}
+
+/// Active modal dialog displayed above the workspace (`20px` rounded `04-notion-arc-warm`).
+pub enum ActiveModal {
+    HostEditor(HostEditorModal),
+    SshConfigImport(SshImportModal),
+    CommandPalette(CommandPaletteModal),
+    Settings(SettingsModal),
+    HostKeyVerify(HostKeyVerifyModal),
+    Passphrase(PassphraseModal),
+    RemoteQuickEdit(RemoteQuickEditModal),
+}
+
+impl HostEditorModal {
+    pub fn new(
+        existing: Option<HostProfile>,
+        app_state: &Entity<crate::state::AppState>,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceView>,
+    ) -> Self {
+        let i18n = app_state.read(cx).i18n;
+        let (
+            editing_id,
+            name,
+            hostname,
+            port,
+            username,
+            group,
+            tag_color,
+            auth_kind,
+            key_path,
+            proxy,
+            forward_agent,
+            notes,
+        ) = match existing {
+            Some(h) => {
+                let (auth_kind, key_path) = match &h.auth {
+                    AuthMethod::Agent => (AuthKindSelection::Agent, String::new()),
+                    AuthMethod::PrivateKey { key_path, .. } => {
+                        (AuthKindSelection::PrivateKey, key_path.clone())
+                    }
+                    AuthMethod::Password { .. } => (AuthKindSelection::Password, String::new()),
+                    AuthMethod::KeyboardInteractive => {
+                        (AuthKindSelection::KeyboardInteractive, String::new())
+                    }
+                };
+                (
+                    Some(h.id),
+                    h.name,
+                    h.hostname,
+                    h.port.to_string(),
+                    h.username,
+                    h.group_name.unwrap_or_default(),
+                    h.tag_color,
+                    auth_kind,
+                    key_path,
+                    h.proxy_jump.join(", "),
+                    h.forward_agent,
+                    h.notes,
+                )
+            }
+            None => (
+                None,
+                String::new(),
+                String::new(),
+                "22".to_string(),
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "root".to_string()),
+                String::new(),
+                TagColor::Sage,
+                AuthKindSelection::Agent,
+                "~/.ssh/id_ed25519".to_string(),
+                String::new(),
+                false,
+                String::new(),
+            ),
+        };
+
+        let name_ph = i18n.t("host.field.name").to_string();
+        let host_ph = i18n.t("host.field.hostname").to_string();
+        let port_ph = i18n.t("host.field.port").to_string();
+        let user_ph = i18n.t("host.field.username").to_string();
+        let group_ph = i18n.t("host.field.group").to_string();
+        let key_ph = i18n.t("host.field.private_key").to_string();
+        let pass_ph = i18n.t("host.field.password").to_string();
+        let proxy_ph = i18n.t("host.field.proxy_jump").to_string();
+        let notes_ph = i18n.t("host.field.notes").to_string();
+
+        Self {
+            editing_id,
+            name_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(name_ph)
+                    .default_value(name)
+            }),
+            hostname_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(host_ph)
+                    .default_value(hostname)
+            }),
+            port_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(port_ph)
+                    .default_value(port)
+            }),
+            username_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(user_ph)
+                    .default_value(username)
+            }),
+            group_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(group_ph)
+                    .default_value(group)
+            }),
+            key_path_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(key_ph)
+                    .default_value(key_path)
+            }),
+            secret_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(pass_ph)
+                    .masked(true)
+            }),
+            proxy_jump_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(proxy_ph)
+                    .default_value(proxy)
+            }),
+            notes_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(notes_ph)
+                    .default_value(notes)
+            }),
+            tag_color,
+            auth_kind,
+            forward_agent,
+        }
+    }
+
+    pub fn build_profile_and_secret(
+        &self,
+        cx: &App,
+    ) -> Option<(HostProfile, Option<(String, SecretString)>)> {
+        let hostname = self.hostname_input.read(cx).value().trim().to_string();
+        if hostname.is_empty() {
+            return None;
+        }
+        let name = self.name_input.read(cx).value().trim().to_string();
+        let name = if name.is_empty() {
+            hostname.clone()
+        } else {
+            name
+        };
+        let port = self
+            .port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(22);
+        let username = self.username_input.read(cx).value().trim().to_string();
+        let username = if username.is_empty() {
+            "root".to_string()
+        } else {
+            username
+        };
+        let group_raw = self.group_input.read(cx).value().trim().to_string();
+        let proxy_jump: Vec<String> = self
+            .proxy_jump_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let secret_val = self.secret_input.read(cx).value().to_string();
+        let key_path = self.key_path_input.read(cx).value().trim().to_string();
+        let notes = self.notes_input.read(cx).value().to_string();
+
+        let id = self.editing_id.unwrap_or_else(Uuid::new_v4);
+        let now = Utc::now();
+        let mut profile = HostProfile {
+            id,
+            name,
+            hostname,
+            port,
+            username,
+            group_id: None,
+            group_name: (!group_raw.is_empty()).then_some(group_raw),
+            tag_color: self.tag_color,
+            tags: vec![self.tag_color.default_category().to_string()],
+            auth: AuthMethod::Agent,
+            proxy_jump,
+            forward_agent: self.forward_agent,
+            keepalive_secs: Some(30),
+            notes,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let mut secret_to_store = None;
+        profile.auth = match self.auth_kind {
+            AuthKindSelection::Agent => AuthMethod::Agent,
+            AuthKindSelection::PrivateKey => {
+                let passphrase_key = if !secret_val.is_empty() {
+                    let k = profile.passphrase_secret_key();
+                    secret_to_store = Some((k.clone(), SecretString::new(secret_val)));
+                    Some(k)
+                } else {
+                    None
+                };
+                AuthMethod::PrivateKey {
+                    key_path,
+                    passphrase_secret_key: passphrase_key,
+                }
+            }
+            AuthKindSelection::Password => {
+                let k = profile.password_secret_key();
+                if !secret_val.is_empty() {
+                    secret_to_store = Some((k.clone(), SecretString::new(secret_val)));
+                }
+                AuthMethod::Password { secret_key: k }
+            }
+            AuthKindSelection::KeyboardInteractive => AuthMethod::KeyboardInteractive,
+        };
+
+        Some((profile, secret_to_store))
+    }
+}
+
+impl SshImportModal {
+    pub fn load_default() -> Self {
+        match terratty_core::parse_default_ssh_config() {
+            Ok(entries) => {
+                let selected = entries.iter().map(|e| e.alias.clone()).collect();
+                Self {
+                    entries,
+                    selected,
+                    error: None,
+                }
+            }
+            Err(err) => Self {
+                entries: Vec::new(),
+                selected: HashSet::new(),
+                error: Some(err.to_string()),
+            },
+        }
+    }
+}
+
+impl SettingsModal {
+    pub fn new(
+        app_state: &Entity<crate::state::AppState>,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceView>,
+    ) -> Self {
+        let state = app_state.read(cx);
+        let settings = state.settings.clone();
+        let i18n = state.i18n;
+        let pass_ph = i18n.t("settings.vault_passphrase").to_string();
+        let json_ph = i18n.t("settings.vault_json_placeholder").to_string();
+
+        Self {
+            font_family_input: cx
+                .new(|cx| InputState::new(window, cx).default_value(settings.terminal_font_family)),
+            font_size_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(format!("{:.1}", settings.terminal_font_size))
+            }),
+            scrollback_input: cx.new(|cx| {
+                InputState::new(window, cx).default_value(settings.scrollback_lines.to_string())
+            }),
+            keepalive_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(settings.default_keepalive_secs.to_string())
+            }),
+            vault_passphrase_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(pass_ph)
+                    .masked(true)
+            }),
+            vault_json_input: cx.new(|cx| InputState::new(window, cx).placeholder(json_ph)),
+            status_message: None,
+        }
+    }
+}
+
+/// Render whichever modal is currently active above the workspace scrim.
+pub fn render_active_modal(
+    workspace: &WorkspaceView,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<impl IntoElement> {
+    let modal = workspace.active_modal.as_ref()?;
+    let content = match modal {
+        ActiveModal::HostEditor(m) => {
+            render_host_editor(workspace, m, palette, cx).into_any_element()
+        }
+        ActiveModal::SshConfigImport(m) => {
+            render_ssh_import(workspace, m, palette, cx).into_any_element()
+        }
+        ActiveModal::CommandPalette(m) => {
+            render_command_palette(workspace, m, palette, cx).into_any_element()
+        }
+        ActiveModal::Settings(m) => render_settings(workspace, m, palette, cx).into_any_element(),
+        ActiveModal::HostKeyVerify(m) => {
+            render_host_key_verify(workspace, m, palette, cx).into_any_element()
+        }
+        ActiveModal::Passphrase(m) => {
+            render_passphrase(workspace, m, palette, cx).into_any_element()
+        }
+        ActiveModal::RemoteQuickEdit(m) => {
+            render_remote_quick_edit(workspace, m, palette, cx).into_any_element()
+        }
+    };
+
+    Some(
+        div()
+            .id("modal-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba_hsla(palette.scrim))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.dismiss_active_modal(window, cx);
+            }))
+            .child(
+                div()
+                    .id("modal-dialog-surface")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(content),
+            ),
+    )
+}
+
+fn modal_shell(
+    title: String,
+    icon: IconName,
+    icon_color: TagColor,
+    width: f32,
+    palette: WarmPalette,
+    on_close: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui_kit::Div {
+    let (tile_bg, tile_fg) = palette.tag_pair_hsla(icon_color);
+    div()
+        .w(px(width))
+        .max_h(px(640.0))
+        .rounded(px(RADIUS_MODAL))
+        .bg(rgb_hsla(palette.bg_surface))
+        .border_1()
+        .border_color(rgba_hsla(palette.border_strong))
+        .shadow(palette.modal_shadow())
+        .p(px(20.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .rounded(px(RADIUS_MD))
+                                .bg(tile_bg)
+                                .text_color(tile_fg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(icon)),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .text_color(rgb_hsla(palette.text_primary))
+                                .child(SharedString::from(title)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("modal-close-x")
+                        .cursor_pointer()
+                        .p(px(6.0))
+                        .rounded(px(RADIUS_SM))
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                        .on_click(on_close)
+                        .child(Icon::new(IconName::Close)),
+                ),
+        )
+}
+
+fn render_host_editor(
+    workspace: &WorkspaceView,
+    modal: &HostEditorModal,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let i18n = workspace.app_state.read(cx).i18n;
+    let title = if modal.editing_id.is_some() {
+        i18n.t("host.modal.edit_title").to_string()
+    } else {
+        i18n.t("host.modal.add_title").to_string()
+    };
+    let save_label = i18n.t("common.save").to_string();
+    let cancel_label = i18n.t("common.cancel").to_string();
+    let tag_label = i18n.t("host.field.tag_color").to_string();
+    let auth_label = i18n.t("host.field.auth_method").to_string();
+
+    let mut swatches = div().flex().flex_wrap().gap(px(6.0));
+    for color in TagColor::ALL {
+        let (bg, fg) = palette.tag_pair_hsla(color);
+        let active = modal.tag_color == color;
+        let key = format!("host.tag.{}", color.default_category());
+        let label = i18n.t(&key).to_string();
+        swatches = swatches.child(
+            div()
+                .id(("host-tag-swatch", color as usize))
+                .cursor_pointer()
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(bg)
+                .text_color(fg)
+                .border_1()
+                .border_color(if active {
+                    rgb_hsla(palette.accent)
+                } else {
+                    rgba_hsla(palette.border_subtle)
+                })
+                .text_xs()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(ActiveModal::HostEditor(m)) = this.active_modal.as_mut() {
+                        m.tag_color = color;
+                        cx.notify();
+                    }
+                }))
+                .child(SharedString::from(label)),
+        );
+    }
+
+    let auth_options = [
+        (AuthKindSelection::Agent, i18n.t("host.auth.agent")),
+        (
+            AuthKindSelection::PrivateKey,
+            i18n.t("host.auth.private_key"),
+        ),
+        (AuthKindSelection::Password, i18n.t("host.auth.password")),
+        (
+            AuthKindSelection::KeyboardInteractive,
+            i18n.t("host.auth.keyboard_interactive"),
+        ),
+    ];
+    let mut auth_strip = div().flex().flex_wrap().gap(px(6.0));
+    for (kind, label) in auth_options {
+        let active = modal.auth_kind == kind;
+        auth_strip = auth_strip.child(
+            div()
+                .id(("host-auth-kind", kind as usize))
+                .cursor_pointer()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(if active {
+                    rgb_hsla(palette.bg_selected)
+                } else {
+                    rgb_hsla(palette.bg_subtle)
+                })
+                .border_1()
+                .border_color(if active {
+                    rgba_hsla(palette.accent_border)
+                } else {
+                    rgba_hsla(palette.border_subtle)
+                })
+                .text_xs()
+                .text_color(if active {
+                    rgb_hsla(palette.accent_text)
+                } else {
+                    rgb_hsla(palette.text_secondary)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(ActiveModal::HostEditor(m)) = this.active_modal.as_mut() {
+                        m.auth_kind = kind;
+                        cx.notify();
+                    }
+                }))
+                .child(SharedString::from(label.to_string())),
+        );
+    }
+
+    let mut form = div()
+        .id("host-editor-scroll")
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .overflow_y_scroll()
+        .child(Input::new(&modal.name_input))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(div().flex_1().child(Input::new(&modal.hostname_input)))
+                .child(div().w(px(90.0)).child(Input::new(&modal.port_input))),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(div().flex_1().child(Input::new(&modal.username_input)))
+                .child(div().flex_1().child(Input::new(&modal.group_input))),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(tag_label)),
+        )
+        .child(swatches)
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(auth_label)),
+        )
+        .child(auth_strip);
+
+    if modal.auth_kind == AuthKindSelection::PrivateKey {
+        form = form.child(Input::new(&modal.key_path_input));
+    }
+    if matches!(
+        modal.auth_kind,
+        AuthKindSelection::PrivateKey | AuthKindSelection::Password
+    ) {
+        form = form.child(Input::new(&modal.secret_input));
+    }
+    form = form
+        .child(Input::new(&modal.proxy_jump_input))
+        .child(Input::new(&modal.notes_input));
+
+    modal_shell(
+        title,
+        IconName::Server,
+        modal.tag_color,
+        520.0,
+        palette,
+        cx.listener(|this, _, _, cx| {
+            this.active_modal = None;
+            cx.notify();
+        }),
+    )
+    .child(form)
+    .child(
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(modal_secondary_btn(
+                "host-modal-cancel",
+                cancel_label,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.active_modal = None;
+                    cx.notify();
+                }),
+            ))
+            .child(modal_primary_btn(
+                "host-modal-save",
+                save_label,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.save_host_editor_modal(cx);
+                }),
+            )),
+    )
+}
+
+fn render_ssh_import(
+    workspace: &WorkspaceView,
+    modal: &SshImportModal,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let i18n = workspace.app_state.read(cx).i18n;
+    let title = i18n.t("ssh_import.title").to_string();
+    let subtitle = i18n.t("ssh_import.subtitle").to_string();
+    let empty_msg = i18n.t("ssh_import.empty").to_string();
+    let select_all_label = i18n.t("ssh_import.select_all").to_string();
+    let import_label = format!(
+        "{} ({})",
+        i18n.t("ssh_import.import_selected"),
+        modal.selected.len()
+    );
+    let cancel_label = i18n.t("common.cancel").to_string();
+
+    let mut list = div()
+        .id("ssh-import-list")
+        .flex()
+        .flex_col()
+        .max_h(px(320.0))
+        .overflow_y_scroll()
+        .gap(px(6.0));
+
+    if let Some(ref err) = modal.error {
+        list = list.child(
+            div()
+                .p(px(10.0))
+                .rounded(px(RADIUS_MD))
+                .bg(rgb_hsla(palette.danger_soft))
+                .text_xs()
+                .text_color(rgb_hsla(palette.danger))
+                .child(SharedString::from(err.clone())),
+        );
+    } else if modal.entries.is_empty() {
+        list = list.child(
+            div()
+                .p(px(14.0))
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(empty_msg)),
+        );
+    } else {
+        for (idx, entry) in modal.entries.iter().enumerate() {
+            let checked = modal.selected.contains(&entry.alias);
+            let alias = entry.alias.clone();
+            let detail = format!(
+                "{}  |  {} forwards",
+                entry.profile.endpoint_display(),
+                entry.forwards.len()
+            );
+            list = list.child(
+                div()
+                    .id(("ssh-import-row", idx))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(if checked {
+                        rgb_hsla(palette.bg_selected)
+                    } else {
+                        rgb_hsla(palette.bg_subtle)
+                    })
+                    .border_1()
+                    .border_color(if checked {
+                        rgba_hsla(palette.accent_border)
+                    } else {
+                        rgba_hsla(palette.border_subtle)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ActiveModal::SshConfigImport(m)) = this.active_modal.as_mut() {
+                            if !m.selected.remove(&alias) {
+                                m.selected.insert(alias.clone());
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb_hsla(palette.text_primary))
+                                    .child(SharedString::from(entry.alias.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .child(SharedString::from(detail)),
+                            ),
+                    )
+                    .child(Icon::new(if checked {
+                        IconName::CircleCheck
+                    } else {
+                        IconName::Square
+                    })),
+            );
+        }
+    }
+
+    modal_shell(
+        title,
+        IconName::Download,
+        TagColor::Sky,
+        540.0,
+        palette,
+        cx.listener(|this, _, _, cx| {
+            this.active_modal = None;
+            cx.notify();
+        }),
+    )
+    .child(
+        div()
+            .text_xs()
+            .text_color(rgb_hsla(palette.text_secondary))
+            .child(SharedString::from(subtitle)),
+    )
+    .child(list)
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(modal_secondary_btn(
+                "ssh-import-select-all",
+                select_all_label,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(ActiveModal::SshConfigImport(m)) = this.active_modal.as_mut() {
+                        m.selected = m.entries.iter().map(|e| e.alias.clone()).collect();
+                        cx.notify();
+                    }
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(modal_secondary_btn(
+                        "ssh-import-cancel",
+                        cancel_label,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_modal = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(modal_primary_btn(
+                        "ssh-import-confirm",
+                        import_label,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_ssh_import_modal(cx);
+                        }),
+                    )),
+            ),
+    )
+}
+
+fn render_command_palette(
+    workspace: &WorkspaceView,
+    modal: &CommandPaletteModal,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let state = workspace.app_state.read(cx);
+    let i18n = state.i18n;
+    let query = modal
+        .query_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+
+    let title = i18n.t("palette.title").to_string();
+    let hosts_sec = i18n.t("palette.hosts_section").to_string();
+    let actions_sec = i18n.t("palette.actions_section").to_string();
+    let new_local_label = i18n.t("chrome.new_local_tab").to_string();
+    let settings_label = i18n.t("chrome.settings").to_string();
+    let import_label = i18n.t("sidebar.import_ssh_config").to_string();
+
+    let matching_hosts: Vec<HostProfile> = state
+        .hosts
+        .iter()
+        .filter(|h| {
+            query.is_empty()
+                || h.name.to_ascii_lowercase().contains(&query)
+                || h.hostname.to_ascii_lowercase().contains(&query)
+                || h.username.to_ascii_lowercase().contains(&query)
+        })
+        .take(8)
+        .cloned()
+        .collect();
+
+    let mut items = div()
+        .id("palette-items-scroll")
+        .flex()
+        .flex_col()
+        .max_h(px(340.0))
+        .overflow_y_scroll()
+        .gap(px(4.0));
+
+    // Direct `user@host` quick-connect row if the user typed an `@` address.
+    if let Some((u, h)) = query.split_once('@')
+        && !u.is_empty()
+        && !h.is_empty()
+    {
+        let quick_profile = HostProfile::new(h, h, u);
+        let label = format!("Connect {u}@{h}");
+        items = items.child(palette_row(
+            "palette-direct-ssh",
+            IconName::Zap,
+            TagColor::Peach,
+            label,
+            "SSH Quick Connect".to_string(),
+            palette,
+            cx.listener(move |this, _, window, cx| {
+                this.active_modal = None;
+                this.connect_host(quick_profile.clone(), window, cx);
+            }),
+        ));
+    }
+
+    if !matching_hosts.is_empty() {
+        items = items.child(
+            div()
+                .mt(px(4.0))
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(hosts_sec)),
+        );
+        for host in matching_hosts {
+            let h_id = host.id;
+            let ep = host.endpoint_display();
+            let color = host.tag_color;
+            let h_clone = host.clone();
+            items = items.child(palette_row(
+                ("palette-host", h_id.as_u128() as usize),
+                IconName::Server,
+                color,
+                host.name,
+                ep,
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    this.active_modal = None;
+                    this.connect_host(h_clone.clone(), window, cx);
+                }),
+            ));
+        }
+    }
+
+    let footer_hint = i18n.t("palette.footer_hint").to_string();
+    let sftp_label = i18n.t("sftp.title").to_string();
+    let monitor_label = i18n.t("monitor.title").to_string();
+
+    items = items
+        .child(
+            div()
+                .mt(px(6.0))
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(actions_sec)),
+        )
+        .child(palette_row(
+            "palette-new-local",
+            IconName::SquareTerminal,
+            TagColor::Sand,
+            new_local_label,
+            "Cmd+T".to_string(),
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.active_modal = None;
+                this.open_local_terminal(window, cx);
+            }),
+        ))
+        .child(palette_row(
+            "palette-toggle-sftp",
+            IconName::Folder,
+            TagColor::Sky,
+            sftp_label,
+            "SFTP".to_string(),
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.active_modal = None;
+                this.toggle_sftp_panel(window, cx);
+            }),
+        ))
+        .child(palette_row(
+            "palette-toggle-monitor",
+            IconName::Activity,
+            TagColor::Sage,
+            monitor_label,
+            "Monitor".to_string(),
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.active_modal = None;
+                this.toggle_monitor_panel(window, cx);
+            }),
+        ))
+        .child(palette_row(
+            "palette-import-ssh",
+            IconName::Download,
+            TagColor::Lilac,
+            import_label,
+            "~/.ssh/config".to_string(),
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.open_ssh_import_modal(window, cx);
+            }),
+        ))
+        .child(palette_row(
+            "palette-settings",
+            IconName::Settings,
+            TagColor::Gray,
+            settings_label,
+            "Cmd+,".to_string(),
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.open_settings_modal(window, cx);
+            }),
+        ));
+
+    modal_shell(
+        title,
+        IconName::Command,
+        TagColor::Peach,
+        540.0,
+        palette,
+        cx.listener(|this, _, _, cx| {
+            this.active_modal = None;
+            cx.notify();
+        }),
+    )
+    .child(Input::new(&modal.query_input))
+    .child(items)
+    .child(
+        div()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(rgba_hsla(palette.border_subtle))
+            .text_xs()
+            .text_color(rgb_hsla(palette.text_muted))
+            .child(SharedString::from(footer_hint)),
+    )
+}
+
+fn palette_row(
+    id: impl Into<gpui_kit::ElementId>,
+    icon: IconName,
+    color: TagColor,
+    primary: String,
+    secondary: String,
+    palette: WarmPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (bg, fg) = palette.tag_pair_hsla(color);
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(RADIUS_MD))
+        .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(RADIUS_SM))
+                        .bg(bg)
+                        .text_color(fg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(icon)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_primary))
+                        .child(SharedString::from(primary)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(secondary)),
+        )
+}
+
+fn render_settings(
+    workspace: &WorkspaceView,
+    modal: &SettingsModal,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let state = workspace.app_state.read(cx);
+    let i18n = state.i18n;
+    let settings = state.settings.clone();
+
+    let title = i18n.t("settings.title").to_string();
+    let theme_label = i18n.t("settings.theme").to_string();
+    let locale_label = i18n.t("settings.locale").to_string();
+    let dark_canvas_label = i18n.t("settings.dark_terminal_canvas").to_string();
+    let font_label = i18n.t("settings.font_family").to_string();
+    let size_label = i18n.t("settings.font_size").to_string();
+    let scrollback_label = i18n.t("settings.scrollback_lines").to_string();
+    let keepalive_label = i18n.t("settings.keepalive_secs").to_string();
+    let vault_section = i18n.t("settings.vault").to_string();
+    let export_label = i18n.t("settings.export_vault").to_string();
+    let import_label = i18n.t("settings.import_vault").to_string();
+    let save_label = i18n.t("common.save").to_string();
+    let close_label = i18n.t("common.close").to_string();
+
+    let about_desc = i18n.t("settings.about_desc").to_string();
+    let rss_badge = state.rss_compact();
+    let brand_logo = brand_logo_image(cx);
+
+    let mut body = div()
+        .id("settings-scroll")
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .max_h(px(450.0))
+        .overflow_y_scroll()
+        // About TerraTTY compact brand card
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(RADIUS_LG))
+                .bg(rgb_hsla(palette.bg_subtle))
+                .border_1()
+                .border_color(rgba_hsla(palette.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .min_w_0()
+                        .children(brand_logo.map(|logo| img(logo).w(px(36.0)).h(px(36.0))))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(rgb_hsla(palette.text_primary))
+                                        .child(format!("TerraTTY v{}", env!("CARGO_PKG_VERSION"))),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb_hsla(palette.text_muted))
+                                        .truncate()
+                                        .child(SharedString::from(about_desc)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(rgb_hsla(palette.ok_soft))
+                        .text_color(rgb_hsla(palette.ok))
+                        .text_xs()
+                        .font_medium()
+                        .child(SharedString::from(rss_badge)),
+                ),
+        )
+        // Theme segmented pills
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .child(SharedString::from(theme_label)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(5.0))
+                        .child(setting_pill(
+                            "set-theme-sys",
+                            i18n.t("chrome.theme_system").to_string(),
+                            settings.theme == ThemeMode::System,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_theme_mode(ThemeMode::System, window, cx);
+                            }),
+                        ))
+                        .child(setting_pill(
+                            "set-theme-light",
+                            i18n.t("chrome.theme_light").to_string(),
+                            settings.theme == ThemeMode::Light,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_theme_mode(ThemeMode::Light, window, cx);
+                            }),
+                        ))
+                        .child(setting_pill(
+                            "set-theme-dark",
+                            i18n.t("chrome.theme_dark").to_string(),
+                            settings.theme == ThemeMode::Dark,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_theme_mode(ThemeMode::Dark, window, cx);
+                            }),
+                        )),
+                ),
+        )
+        // Always dark terminal canvas toggle
+        .child(
+            div()
+                .id("set-always-dark-term")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(RADIUS_MD))
+                .bg(rgb_hsla(palette.bg_subtle))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.app_state.update(cx, |st, _| {
+                        st.settings.always_dark_terminal = !st.settings.always_dark_terminal;
+                        let _ = st.save_settings();
+                    });
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_primary))
+                        .child(SharedString::from(dark_canvas_label)),
+                )
+                .child({
+                    let mut track = div()
+                        .w(px(34.0))
+                        .h(px(18.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(rgb_hsla(if settings.always_dark_terminal {
+                            palette.accent
+                        } else {
+                            palette.sw_off
+                        }))
+                        .p(px(2.0))
+                        .flex()
+                        .items_center();
+                    track = if settings.always_dark_terminal {
+                        track.justify_end()
+                    } else {
+                        track.justify_start()
+                    };
+                    track.child(div().w(px(14.0)).h(px(14.0)).rounded(px(RADIUS_PILL)).bg(
+                        rgb_hsla(if settings.always_dark_terminal {
+                            palette.on_accent
+                        } else {
+                            palette.bg_surface
+                        }),
+                    ))
+                }),
+        )
+        // Language selector
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .child(SharedString::from(locale_label)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(5.0))
+                        .child(setting_pill(
+                            "set-locale-en",
+                            "English".to_string(),
+                            settings.locale == Locale::En,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.set_locale(Locale::En, cx);
+                            }),
+                        ))
+                        .child(setting_pill(
+                            "set-locale-zh",
+                            "ZH-CN".to_string(),
+                            settings.locale == Locale::ZhCn,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.set_locale(Locale::ZhCn, cx);
+                            }),
+                        )),
+                ),
+        )
+        // Terminal typography & scrollback settings
+        .child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .child(SharedString::from(font_label)),
+                        )
+                        .child(Input::new(&modal.font_family_input)),
+                )
+                .child(
+                    div()
+                        .w(px(100.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .child(SharedString::from(size_label)),
+                        )
+                        .child(Input::new(&modal.font_size_input)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .child(SharedString::from(scrollback_label)),
+                        )
+                        .child(Input::new(&modal.scrollback_input)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .child(SharedString::from(keepalive_label)),
+                        )
+                        .child(Input::new(&modal.keepalive_input)),
+                ),
+        )
+        // Encrypted Vault Export / Import (Argon2id + ChaCha20-Poly1305)
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(px(RADIUS_LG))
+                .bg(rgb_hsla(palette.bg_subtle))
+                .border_1()
+                .border_color(rgba_hsla(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_primary))
+                        .child(SharedString::from(vault_section)),
+                )
+                .child(Input::new(&modal.vault_passphrase_input))
+                .child(Input::new(&modal.vault_json_input))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(modal_secondary_btn(
+                            "settings-export-vault",
+                            export_label,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.export_encrypted_vault_from_modal(window, cx);
+                            }),
+                        ))
+                        .child(modal_secondary_btn(
+                            "settings-import-vault",
+                            import_label,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.import_encrypted_vault_from_modal(cx);
+                            }),
+                        )),
+                ),
+        );
+
+    if let Some(ref msg) = modal.status_message {
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.ok))
+                .child(SharedString::from(msg.clone())),
+        );
+    }
+
+    modal_shell(
+        title,
+        IconName::Settings,
+        TagColor::Sand,
+        540.0,
+        palette,
+        cx.listener(|this, _, _, cx| {
+            this.active_modal = None;
+            cx.notify();
+        }),
+    )
+    .child(body)
+    .child(
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(modal_secondary_btn(
+                "settings-close",
+                close_label,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.active_modal = None;
+                    cx.notify();
+                }),
+            ))
+            .child(modal_primary_btn(
+                "settings-save",
+                save_label,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.save_settings_modal(cx);
+                }),
+            )),
+    )
+}
+
+fn render_host_key_verify(
+    workspace: &WorkspaceView,
+    modal: &HostKeyVerifyModal,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let i18n = workspace.app_state.read(cx).i18n;
+    let mismatch = modal.mismatch_previous.is_some();
+    let title = i18n.t("host_key.title").to_string();
+    let msg = if mismatch {
+        i18n.t("host_key.mismatch_warning").to_string()
+    } else {
+        i18n.t("host_key.first_connect").to_string()
+    };
+    let prev_label = i18n.t("host_key.previous_fingerprint").to_string();
+    let accept_once_label = i18n.t("host_key.accept_once").to_string();
+    let trust_label = i18n.t("host_key.trust_and_connect").to_string();
+    let reject_label = i18n.t("host_key.reject").to_string();
+
+    let mut details = div()
+        .p(px(10.0))
+        .rounded(px(RADIUS_MD))
+        .bg(rgb_hsla(palette.bg_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_primary))
+                .child(SharedString::from(format!(
+                    "{} ({})",
+                    modal.host_pattern, modal.key_type
+                ))),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_secondary))
+                .child(SharedString::from(modal.fingerprint_sha256.clone())),
+        );
+
+    if let Some(ref previous) = modal.mismatch_previous {
+        details = details.child(
+            div()
+                .mt(px(4.0))
+                .text_xs()
+                .text_color(rgb_hsla(palette.danger))
+                .child(SharedString::from(format!("{prev_label}: {previous}"))),
+        );
+    }
+
+    modal_shell(
+        title,
+        IconName::ShieldCheck,
+        if mismatch {
+            TagColor::Rose
+        } else {
+            TagColor::Butter
+        },
+        520.0,
+        palette,
+        cx.listener(|this, _, window, cx| {
+            this.resolve_host_key_modal(HostKeyDecision::Reject, window, cx);
+        }),
+    )
+    .child(
+        div()
+            .p(px(10.0))
+            .rounded(px(RADIUS_MD))
+            .bg(rgb_hsla(if mismatch {
+                palette.danger_soft
+            } else {
+                palette.warn_soft
+            }))
+            .text_xs()
+            .text_color(rgb_hsla(if mismatch {
+                palette.danger
+            } else {
+                palette.warn
+            }))
+            .child(SharedString::from(msg)),
+    )
+    .child(details)
+    .child(
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(modal_secondary_btn(
+                "hostkey-reject",
+                reject_label,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.resolve_host_key_modal(HostKeyDecision::Reject, window, cx);
+                }),
+            ))
+            .child(modal_secondary_btn(
+                "hostkey-accept-once",
+                accept_once_label,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.resolve_host_key_modal(HostKeyDecision::AcceptOnce, window, cx);
+                }),
+            ))
+            .child(modal_primary_btn(
+                "hostkey-trust",
+                trust_label,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.resolve_host_key_modal(HostKeyDecision::TrustAndSave, window, cx);
+                }),
+            )),
+    )
+}
+
+fn render_passphrase(
+    workspace: &WorkspaceView,
+    modal: &PassphraseModal,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let i18n = workspace.app_state.read(cx).i18n;
+    let title = i18n.t("passphrase.title").to_string();
+    let submit = i18n.t("passphrase.submit").to_string();
+    let cancel = i18n.t("common.cancel").to_string();
+
+    let mut body = div().flex().flex_col().gap(px(8.0));
+    match &modal.kind {
+        AuthPromptKind::SingleSecret { prompt, input, .. } => {
+            body = body
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .child(SharedString::from(prompt.clone())),
+                )
+                .child(Input::new(input));
+        }
+        AuthPromptKind::KeyboardInteractive {
+            name,
+            instructions,
+            fields,
+            ..
+        } => {
+            if !name.trim().is_empty() {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_primary))
+                        .child(SharedString::from(name.clone())),
+                );
+            }
+            if !instructions.trim().is_empty() {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .child(SharedString::from(instructions.clone())),
+                );
+            }
+            for (label, input) in fields {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .child(SharedString::from(label.clone())),
+                        )
+                        .child(Input::new(input)),
+                );
+            }
+        }
+    }
+
+    modal_shell(
+        title,
+        IconName::KeyRound,
+        TagColor::Lilac,
+        460.0,
+        palette,
+        cx.listener(|this, _, window, cx| {
+            this.cancel_auth_modal(window, cx);
+        }),
+    )
+    .child(body)
+    .child(
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(modal_secondary_btn(
+                "passphrase-cancel",
+                cancel,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.cancel_auth_modal(window, cx);
+                }),
+            ))
+            .child(modal_primary_btn(
+                "passphrase-submit",
+                submit,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.submit_auth_modal(window, cx);
+                }),
+            )),
+    )
+}
+
+fn render_remote_quick_edit(
+    workspace: &WorkspaceView,
+    modal: &RemoteQuickEditModal,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let i18n = workspace.app_state.read(cx).i18n;
+    let title = i18n.t("sftp.quick_edit_title").to_string();
+    let unsaved = i18n.t("sftp.quick_edit_unsaved").to_string();
+    let save_label = if modal.saving {
+        i18n.t("sftp.quick_edit_saving").to_string()
+    } else {
+        i18n.t("common.save").to_string()
+    };
+    let close_label = i18n.t("common.close").to_string();
+    let dirty = modal.is_dirty(cx);
+    let (dirty_bg, dirty_fg) = palette.tag_pair_hsla(TagColor::Butter);
+
+    let mut shell = modal_shell(
+        title,
+        IconName::FileText,
+        TagColor::Sky,
+        720.0,
+        palette,
+        cx.listener(|this, _, window, cx| {
+            this.dismiss_active_modal(window, cx);
+        }),
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb_hsla(palette.text_secondary))
+                    .truncate()
+                    .child(SharedString::from(modal.remote_path.clone())),
+            )
+            .children(dirty.then(|| {
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(dirty_bg)
+                    .text_color(dirty_fg)
+                    .text_xs()
+                    .child(SharedString::from(unsaved))
+            })),
+    )
+    .child(
+        div()
+            .w_full()
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(rgba_hsla(palette.border_control))
+            .overflow_hidden()
+            .child(Textarea::new(&modal.editor).h(px(360.0))),
+    );
+
+    if let Some(ref err) = modal.error {
+        shell = shell.child(
+            div()
+                .p(px(8.0))
+                .rounded(px(RADIUS_SM))
+                .bg(rgb_hsla(palette.danger_soft))
+                .text_xs()
+                .text_color(rgb_hsla(palette.danger))
+                .child(SharedString::from(err.clone())),
+        );
+    } else if let Some(ref status) = modal.status_message {
+        shell = shell.child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.ok))
+                .child(SharedString::from(status.clone())),
+        );
+    }
+
+    shell.child(
+        div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(modal_secondary_btn(
+                "quick-edit-close",
+                close_label,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_active_modal(window, cx);
+                }),
+            ))
+            .child(modal_primary_btn(
+                "quick-edit-save",
+                save_label,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.save_remote_quick_edit_modal(window, cx);
+                }),
+            )),
+    )
+}
+
+fn setting_pill(
+    id: &'static str,
+    label: String,
+    active: bool,
+    palette: WarmPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(RADIUS_PILL))
+        .bg(if active {
+            rgb_hsla(palette.bg_selected)
+        } else {
+            rgb_hsla(palette.bg_subtle)
+        })
+        .border_1()
+        .border_color(if active {
+            rgba_hsla(palette.accent_border)
+        } else {
+            rgba_hsla(palette.border_subtle)
+        })
+        .text_xs()
+        .text_color(if active {
+            rgb_hsla(palette.accent_text)
+        } else {
+            rgb_hsla(palette.text_secondary)
+        })
+        .on_click(on_click)
+        .child(SharedString::from(label))
+}
+
+fn modal_primary_btn(
+    id: &'static str,
+    label: String,
+    palette: WarmPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(14.0))
+        .py(px(7.0))
+        .rounded(px(RADIUS_MD))
+        .bg(rgb_hsla(palette.accent))
+        .hover(|s| s.bg(rgb_hsla(palette.accent_hover)))
+        .text_color(rgb_hsla(palette.on_accent))
+        .text_xs()
+        .on_click(on_click)
+        .child(SharedString::from(label))
+}
+
+fn modal_secondary_btn(
+    id: &'static str,
+    label: String,
+    palette: WarmPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(RADIUS_MD))
+        .bg(rgb_hsla(palette.bg_subtle))
+        .border_1()
+        .border_color(rgba_hsla(palette.border_control))
+        .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+        .text_color(rgb_hsla(palette.text_primary))
+        .text_xs()
+        .on_click(on_click)
+        .child(SharedString::from(label))
+}

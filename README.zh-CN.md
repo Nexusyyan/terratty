@@ -1,8 +1,12 @@
-# terminal_tool
+# TerraTTY（`terratty`）
+
+![TerraTTY](assets/social-preview.png)
 
 [English](README.md) | 简体中文
 
-> **状态说明**：`terminal_tool` 为当前工作项目名，最终品牌名称与 Logo 定稿待 Stage 3 选定后统一同步。
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-cf4529.svg)](LICENSE-MIT)
+[![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2b2926.svg)](.github/workflows/ci.yml)
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-35653a.svg)](Cargo.toml)
 
 一款跨平台（macOS 与 Windows）、纯 Rust、GPU 加速的 SSH / SFTP / 本地终端一体化桌面工作区，基于 `gpui-kit`、`alacritty_terminal`、`russh`、`russh-sftp` 与 `portable-pty` 构建。
 
@@ -12,7 +16,7 @@
 
 传统跨平台 SSH 客户端通常内嵌 Chromium/Electron 或重型 Web 运行时，空闲常驻内存往往高达 300-600 MB，在高吞吐日志输出或轮询服务器监控时容易出现界面掉帧与电池消耗过快。
 
-`terminal_tool` 编译为单一原生可执行文件，并从架构层落实严格的内存与零空闲唤醒约束：
+`terratty` 编译为单一原生可执行文件，并从架构层落实严格的内存与零空闲唤醒约束：
 
 | 子系统 | 工程与资源约束 |
 | --- | --- |
@@ -21,28 +25,28 @@
 | 本地配置库 | SQLite WAL 模式并强制 `PRAGMA cache_size = -2000`（2 MB 缓存上限） |
 | SFTP 传输 | 固定 `128 KiB` 流式分块读写（不将大文件整块加载入内存）、默认最大并发 `3`、远程快速编辑默认 `2 MiB` 安全上限 |
 | 主机监控 | 零 Agent 复用 SSH Exec 采集、固定 `60` 采样环形缓冲区、抽屉关闭或窗口失焦时彻底暂停定时器（零唤醒、零命令） |
-| 内存目标 | 冷启动空闲 RSS `<= 45 MB`，5 路活跃会话 + SFTP + 监控场景 `<= 75 MB` |
+| 实测占用（macOS 2x Retina） | 冷启动空闲 `phys_footprint` 约 `50 MB`（纯 Rust/SQLite 堆仅 `16 MB`），活跃工作区约 `89 MB`，空闲 CPU `0.0%`（零 WebView/Electron） |
 
 ## 核心特性
 
-- **SSH 2.0 客户端（`tt-ssh`）**：
+- **SSH 2.0 客户端（`terratty-ssh`）**：
   - 支持多级 `ProxyJump` 跳板链路（例如 `ops@bastion.example.com` -> `app@198.51.100.10`）。
   - 完整认证管线：本机 SSH Agent（`SSH_AUTH_SOCK` / Windows OpenSSH Agent）、OpenSSH 私钥（`ed25519`、`rsa`、`ecdsa`）、系统钥匙串密码、以及 2FA/PAM 交互式键盘认证。
   - 严格 `~/.ssh/known_hosts` 校验（兼容 OpenSSH `|1|` 哈希主机项与 SHA-256 指纹确认弹窗，绝不静默信任未知或变更主机密钥）。
   - 支持一键解析并导入 `~/.ssh/config` 主机与端口转发规则。
-- **双栏 SFTP 与远程快速编辑（`tt-sftp`）**：
+- **双栏 SFTP 与远程快速编辑（`terratty-sftp`）**：
   - 复用现有 SSH 会话的 SFTP v3 客户端，提供本地/远程双栏文件浏览与基础操作。
   - 固定 `128 KiB` 流式上传下载、目录递归传输、限频进度更新及随时安全取消。
   - 远程文本快速编辑内置 `2 MiB` 体积保护与二进制 `NUL` 字节检测。
-- **原生本地终端（`tt-pty` + `tt-term`）**：
+- **原生本地终端（`terratty-pty` + `terratty-term`）**：
   - 跨平台本地 Shell 启动（macOS `/bin/zsh` / `$SHELL`，Windows `pwsh` / `powershell` / `cmd`）。
   - 完整 ANSI 16/256/TrueColor 色彩、CJK 双宽字符与中文输入法（IME）合成、括号粘贴安全转义、SGR 1006 鼠标上报、回滚搜索及 OSC-8 / URL 识别。
-- **端口转发与 SOCKS5 代理（`tt-forward`）**：
+- **端口转发与 SOCKS5 代理（`terratty-forward`）**：
   - 原生支持本地转发（`-L`）、远程转发（`-R`）及纯 Rust RFC 1928 动态 SOCKS5（`-D`，支持 IPv4 / IPv6 / 域名）。
   - 实时原子 TX/RX 流量与活跃连接计数、停止即刻释放端口、以及指数退避自动重连（`1s -> 2s -> 4s -> ... -> 30s`）。
 - **快捷脚本与广播执行**：
   - 支持 `{{param}}` 参数化命令模板、仅插入终端或直接执行模式，以及带醒目安全确认条的多窗格广播开关。
-- **零 Agent 主机监控（`tt-monitor`）**：
+- **零 Agent 主机监控（`terratty-monitor`）**：
   - 单条轻量命令采集 Linux `/proc` 与 `df -Pk` 指标，并在 macOS/BSD 目标上自动回退至 `sysctl` / `vm_stat` / `df -Pk`。
   - 展示 CPU 利用率、Load Average、内存/Swap、网络收发速率及自动过滤伪文件系统后的磁盘容量。
 - **温润视觉与中英双语**：
@@ -52,16 +56,16 @@
 ## 工作区架构
 
 ```text
-terminal_tool/
+terratty/
 ├── crates/
-│   ├── tt-core/     # 领域模型、SQLite WAL 数据库、加密导出、钥匙串、ssh_config 导入、i18n、运行时与 RSS 监测
-│   ├── tt-pty/      # 跨平台本地 PTY 启动器（portable-pty）
-│   ├── tt-ssh/      # 异步 SSH 2.0 客户端（russh 0.65，ring+rsa+flate2）、ProxyJump、严格 known_hosts
-│   ├── tt-sftp/     # 复用 SFTP v3 客户端与有界流式传输队列（russh-sftp 4.0）
-│   ├── tt-forward/  # 本地（-L）、远程（-R）、动态 SOCKS5（-D）转发管理与自动重连
-│   ├── tt-monitor/  # 零 Agent /proc 与 sysctl 采集器 + 60 采样定长环形缓冲区
-│   ├── tt-term/     # 无头终端引擎（alacritty_terminal + vte）、暖色 ANSI 调色板与帧合并器
-│   └── tt-app/      # 原生 GPU 桌面工作区（gpui-kit 0.11）
+│   ├── terratty-core/     # 领域模型、SQLite WAL 数据库、加密导出、钥匙串、ssh_config 导入、i18n、运行时与 RSS 监测
+│   ├── terratty-pty/      # 跨平台本地 PTY 启动器（portable-pty）
+│   ├── terratty-ssh/      # 异步 SSH 2.0 客户端（russh 0.65，ring+rsa+flate2）、ProxyJump、严格 known_hosts
+│   ├── terratty-sftp/     # 复用 SFTP v3 客户端与有界流式传输队列（russh-sftp 4.0）
+│   ├── terratty-forward/  # 本地（-L）、远程（-R）、动态 SOCKS5（-D）转发管理与自动重连
+│   ├── terratty-monitor/  # 零 Agent /proc 与 sysctl 采集器 + 60 采样定长环形缓冲区
+│   ├── terratty-term/     # 无头终端引擎（alacritty_terminal + vte）、暖色 ANSI 调色板与帧合并器
+│   └── terratty-app/      # 原生 GPU 桌面工作区（gpui-kit 0.11）
 ├── assets/
 │   ├── locales/     # 内嵌 en.json 与 zh-CN.json 国际化词条
 │   └── bundle/      # macOS Info.plist 打包元数据
@@ -98,7 +102,7 @@ cargo build --release
 
 ```bash
 ./scripts/build-macos-app.sh
-codesign --verify --deep --strict dist/TerminalTool.app
+codesign --verify --deep --strict dist/TerraTTY.app
 ```
 
 ### `~/.ssh/config` 导入示例

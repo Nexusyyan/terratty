@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="TerraTTY Logo">
+  <title>TerraTTY</title>
+  <defs>
+    <linearGradient id="terratty-l-bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fdfcfa" />
+      <stop offset="100%" stop-color="#f1ebe1" />
+    </linearGradient>
+    <linearGradient id="terratty-l-bar" x1="544" y1="616" x2="760" y2="712" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e55c3e" />
+      <stop offset="100%" stop-color="#c63d21" />
+    </linearGradient>
+    <linearGradient id="terratty-l-dot" x1="618" y1="354" x2="704" y2="454" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f38b6f" />
+      <stop offset="100%" stop-color="#d64a2c" />
+    </linearGradient>
+  </defs>
+  <path d="M 512 100 C 736 100 824 112 868 156 C 912 200 924 288 924 512 C 924 736 912 824 868 868 C 824 912 736 924 512 924 C 288 924 200 912 156 868 C 112 824 100 736 100 512 C 100 288 112 200 156 156 C 200 112 288 100 512 100 Z" fill="url(#terratty-l-bg)" stroke="#ded5c8" stroke-width="10" />
+  <path d="M 272 362 L 468 530 L 272 698" fill="none" stroke="#e4dbd0" stroke-width="96" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M 304 336 L 508 512 L 304 688" fill="none" stroke="#2b2926" stroke-width="98" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="544" y="616" width="216" height="96" rx="48" fill="url(#terratty-l-bar)" />
+  <circle cx="660" cy="404" r="56" fill="url(#terratty-l-dot)" />
+</svg>

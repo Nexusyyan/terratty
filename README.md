@@ -1,9 +1,12 @@
-# terminal_tool
+# TerraTTY (`terratty`)
+
+![TerraTTY](assets/social-preview.png)
 
 English | [简体中文](README.zh-CN.md)
 
-> **Status Note**: `terminal_tool` is the working project name while final brand
-> naming and logo lock are pending Stage 3 selection.
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-cf4529.svg)](LICENSE-MIT)
+[![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2b2926.svg)](.github/workflows/ci.yml)
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-35653a.svg)](Cargo.toml)
 
 A cross-platform (macOS & Windows), pure-Rust, GPU-accelerated SSH, SFTP, and
 Local Terminal desktop workspace built on `gpui-kit`, `alacritty_terminal`,
@@ -19,7 +22,7 @@ Traditional cross-platform SSH clients bundle Chromium/Electron or heavy web
 runtimes, commonly consuming 300-600 MB of RSS at idle and spiking CPU during
 continuous terminal output or host polling.
 
-`terminal_tool` compiles to a single native binary with strict memory and
+`terratty` compiles to a single native binary with strict memory and
 zero-idle-wakeup guardrails:
 
 | Subsystem | Design Guardrail |
@@ -29,28 +32,28 @@ zero-idle-wakeup guardrails:
 | Local Vault | SQLite WAL mode with `PRAGMA cache_size = -2000` (2 MB page cache cap) |
 | SFTP Transfers | Streaming fixed `128 KiB` chunk buffers (never loading multi-GB files into RAM), concurrency cap of `3`, `2 MiB` default guard on remote quick-edit |
 | Host Monitor | Zero-agent multiplexed SSH exec, `60`-sample fixed inline ring buffer, and strict zero-idle-wakeup lifecycle (zero timers and zero SSH commands whenever hidden or unfocused) |
-| Target Footprint | `<= 45 MB` cold idle RSS, `<= 75 MB` with 5 active sessions + SFTP + Host Monitor |
+| Measured Footprint (macOS 2x Retina) | `~50 MB` cold idle `phys_footprint` (`16 MB` Rust/SQLite heap), `~89 MB` active workspace, `0.0%` idle CPU (zero WebView/Electron) |
 
 ## Key Features
 
-- **SSH 2.0 Client (`tt-ssh`)**:
+- **SSH 2.0 Client (`terratty-ssh`)**:
   - Multi-hop `ProxyJump` chaining (e.g. `ops@bastion.example.com` -> `app@198.51.100.10`) over `direct-tcpip`.
   - Full authentication pipeline: SSH Agent (`SSH_AUTH_SOCK` / Windows OpenSSH agent), OpenSSH private keys (`ed25519`, `rsa`, `ecdsa`), OS Keychain passwords, and 2FA/PAM Keyboard-Interactive prompts.
   - Strict `~/.ssh/known_hosts` verification (including hashed `|1|` entries and SHA-256 fingerprint trust prompts — never silently auto-accepting unknown or mismatched host keys).
   - One-click `~/.ssh/config` host & port-forward importer.
-- **Dual-Pane SFTP & Remote Quick Editor (`tt-sftp`)**:
+- **Dual-Pane SFTP & Remote Quick Editor (`terratty-sftp`)**:
   - Multiplexed SFTP v3 over existing SSH sessions with local/remote dual-pane parity.
   - Bounded streaming uploads/downloads (`128 KiB` chunks), directory recursion, progress throttling, and clean mid-flight cancellation.
   - Built-in remote text quick-edit with a `2 MiB` safety cap and binary NUL detection.
-- **Native Local Terminal (`tt-pty` + `tt-term`)**:
+- **Native Local Terminal (`terratty-pty` + `terratty-term`)**:
   - Cross-platform PTY shell launcher (`/bin/zsh` / `$SHELL` on macOS, `pwsh` / `powershell` / `cmd` on Windows).
   - Full xterm/256-color/TrueColor ANSI emulation, CJK double-width & IME support, bracketed paste sanitization, SGR 1006 mouse reporting, scrollback search, and OSC-8 / URL detection.
-- **Port Forwarding & SOCKS5 (`tt-forward`)**:
+- **Port Forwarding & SOCKS5 (`terratty-forward`)**:
   - Local (`-L`), Remote (`-R`), and pure-Rust RFC 1928 Dynamic SOCKS5 (`-D`, IPv4/IPv6/Domain) tunnels.
   - Live atomic TX/RX byte and active connection counters, clean port release on stop, and bounded exponential backoff auto-reconnect (`1s -> 2s -> 4s -> ... -> 30s`).
 - **Quick Scripts & Broadcast**:
   - Reusable command snippets with `{{param}}` parameter templates, insert vs. execute actions, and optional broadcast mode gated behind an explicit safety banner.
-- **Zero-Agent Host Monitor (`tt-monitor`)**:
+- **Zero-Agent Host Monitor (`terratty-monitor`)**:
   - Single-command Linux `/proc` + `df -Pk` telemetry probe with automatic macOS/BSD (`sysctl`, `vm_stat`, `df -Pk`) fallback.
   - CPU, load average, memory/swap, network throughput deltas, and pseudo-fs-filtered disk capacity charts.
 - **Warm Design & Bilingual UI**:
@@ -60,16 +63,16 @@ zero-idle-wakeup guardrails:
 ## Workspace Architecture
 
 ```text
-terminal_tool/
+terratty/
 ├── crates/
-│   ├── tt-core/     # Domain models, SQLite WAL vault, encrypted export, Keychain, ssh_config, i18n, runtime, RSS
-│   ├── tt-pty/      # Cross-platform local PTY launcher (portable-pty)
-│   ├── tt-ssh/      # Async SSH 2.0 client (russh 0.65, ring+rsa+flate2), ProxyJump, strict known_hosts
-│   ├── tt-sftp/     # Multiplexed SFTP v3 client & streaming transfer queue (russh-sftp 4.0)
-│   ├── tt-forward/  # Local (-L), Remote (-R), Dynamic SOCKS5 (-D) manager & auto-reconnect
-│   ├── tt-monitor/  # Zero-agent /proc & sysctl telemetry collector + 60-sample fixed ring
-│   ├── tt-term/     # Headless terminal engine (alacritty_terminal + vte), warm ANSI palette, coalescer
-│   └── tt-app/      # Native GPU desktop workspace (gpui-kit 0.11)
+│   ├── terratty-core/     # Domain models, SQLite WAL vault, encrypted export, Keychain, ssh_config, i18n, runtime, RSS
+│   ├── terratty-pty/      # Cross-platform local PTY launcher (portable-pty)
+│   ├── terratty-ssh/      # Async SSH 2.0 client (russh 0.65, ring+rsa+flate2), ProxyJump, strict known_hosts
+│   ├── terratty-sftp/     # Multiplexed SFTP v3 client & streaming transfer queue (russh-sftp 4.0)
+│   ├── terratty-forward/  # Local (-L), Remote (-R), Dynamic SOCKS5 (-D) manager & auto-reconnect
+│   ├── terratty-monitor/  # Zero-agent /proc & sysctl telemetry collector + 60-sample fixed ring
+│   ├── terratty-term/     # Headless terminal engine (alacritty_terminal + vte), warm ANSI palette, coalescer
+│   └── terratty-app/      # Native GPU desktop workspace (gpui-kit 0.11)
 ├── assets/
 │   ├── locales/     # Embedded en.json & zh-CN.json copy
 │   └── bundle/      # macOS Info.plist bundle metadata
@@ -107,7 +110,7 @@ cargo build --release
 
 ```bash
 ./scripts/build-macos-app.sh
-codesign --verify --deep --strict dist/TerminalTool.app
+codesign --verify --deep --strict dist/TerraTTY.app
 ```
 
 ### Example `~/.ssh/config` Snippet Supported by Importer
