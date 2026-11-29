@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -68,11 +69,11 @@ impl FsTableDelegate {
     ) -> Self {
         Self {
             columns: vec![
-                Column::new("name", name_col).width(px(210.0)),
-                Column::new("size", size_col).width(px(74.0)).text_right(),
-                Column::new("perms", perms_col).width(px(62.0)).text_right(),
+                Column::new("name", name_col).width(px(280.0)),
+                Column::new("size", size_col).width(px(88.0)).text_right(),
+                Column::new("perms", perms_col).width(px(74.0)).text_right(),
                 Column::new("modified", modified_col)
-                    .width(px(136.0))
+                    .width(px(154.0))
                     .text_right(),
             ],
             rows,
@@ -105,13 +106,17 @@ impl TableDelegate for FsTableDelegate {
             0 => div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .text_xs()
-                .child(Icon::new(if row.is_dir {
-                    IconName::Folder
-                } else {
-                    IconName::FileText
-                }))
+                .gap(px(8.0))
+                .text_size(px(13.5))
+                .child(
+                    Icon::new(if row.is_dir {
+                        IconName::Folder
+                    } else {
+                        IconName::FileText
+                    })
+                    .w(px(15.0))
+                    .h(px(15.0)),
+                )
                 .child(SharedString::from(row.name.clone())),
             1 => {
                 let size_text = if row.is_dir {
@@ -119,13 +124,15 @@ impl TableDelegate for FsTableDelegate {
                 } else {
                     format_bytes(row.size)
                 };
-                div().text_xs().child(SharedString::from(size_text))
+                div()
+                    .text_size(px(13.0))
+                    .child(SharedString::from(size_text))
             }
             2 => div()
-                .text_xs()
+                .text_size(px(13.0))
                 .child(SharedString::from(row.permissions_octal())),
             _ => div()
-                .text_xs()
+                .text_size(px(13.0))
                 .child(SharedString::from(format_modified(row.modified_unix))),
         }
     }
@@ -1033,20 +1040,20 @@ impl Render for SftpPanel {
                 )
                 .into_any_element()
         } else {
-            let mut host_chips = div().flex().flex_wrap().justify_center().gap(px(6.0));
-            for host in hosts.iter().take(6) {
+            let mut host_chips = div().flex().flex_wrap().justify_center().gap(px(8.0));
+            for host in hosts.iter().take(8) {
                 let h_id = host.id;
                 let (h_bg, h_fg) = palette.tag_pair_hsla(host.tag_color);
                 host_chips = host_chips.child(
                     div()
                         .id(("sftp-pick-host", h_id.as_u128() as usize))
                         .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(4.0))
+                        .px(px(14.0))
+                        .py(px(6.0))
                         .rounded(px(RADIUS_PILL))
                         .bg(h_bg)
                         .text_color(h_fg)
-                        .text_xs()
+                        .text_size(px(13.5))
                         .hover(|s| s.opacity(0.85))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.connect_host(h_id, window, cx);
@@ -1060,23 +1067,23 @@ impl Render for SftpPanel {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .p(px(20.0))
-                .gap(px(10.0))
+                .p(px(28.0))
+                .gap(px(14.0))
                 .child(
                     div()
-                        .w(px(36.0))
-                        .h(px(36.0))
+                        .w(px(46.0))
+                        .h(px(46.0))
                         .rounded(px(RADIUS_MD))
                         .bg(remote_tile_bg)
                         .text_color(remote_tile_fg)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Icon::new(IconName::Folder)),
+                        .child(Icon::new(IconName::Folder).w(px(22.0)).h(px(22.0))),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(14.0))
                         .text_color(rgb_hsla(palette.text_muted))
                         .child(SharedString::from(connect_hint)),
                 )
@@ -1122,7 +1129,8 @@ impl Render for SftpPanel {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .text_xs()
+                            .text_size(px(13.0))
+                            .font_medium()
                             .text_color(rgb_hsla(palette.text_primary))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.transfers_expanded = !this.transfers_expanded;
@@ -1137,7 +1145,7 @@ impl Render for SftpPanel {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(13.0))
                             .text_color(rgb_hsla(palette.text_muted))
                             .child(SharedString::from(summary_text)),
                     ),
@@ -1262,8 +1270,8 @@ impl Render for SftpPanel {
             .flex_col()
             .size_full()
             .bg(rgb_hsla(palette.bg_canvas))
-            .p(px(12.0))
-            .gap(px(8.0));
+            .p(px(18.0))
+            .gap(px(12.0));
 
         if let Some(ref err) = self.error_message {
             root = root.child(
@@ -1346,39 +1354,44 @@ impl Render for SftpPanel {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
                                 .bg(rgb_hsla(palette.bg_subtle))
                                 .border_b_1()
                                 .border_color(rgba_hsla(palette.border_subtle))
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(8.0))
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .w(px(22.0))
-                                                .h(px(22.0))
+                                                .w(px(28.0))
+                                                .h(px(28.0))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(local_tile_bg)
                                                 .text_color(local_tile_fg)
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(Icon::new(IconName::FolderOpen)),
+                                                .child(
+                                                    Icon::new(IconName::FolderOpen)
+                                                        .w(px(15.0))
+                                                        .h(px(15.0)),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(14.0))
+                                                .font_semibold()
                                                 .text_color(rgb_hsla(palette.text_primary))
                                                 .child(SharedString::from(local_label)),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(13.0))
                                                 .text_color(rgb_hsla(palette.text_muted))
                                                 .truncate()
                                                 .child(SharedString::from(local_path_text)),
@@ -1486,33 +1499,38 @@ impl Render for SftpPanel {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
                                 .bg(rgb_hsla(palette.bg_subtle))
                                 .border_b_1()
                                 .border_color(rgba_hsla(palette.border_subtle))
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(8.0))
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .w(px(22.0))
-                                                .h(px(22.0))
+                                                .w(px(28.0))
+                                                .h(px(28.0))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(remote_tile_bg)
                                                 .text_color(remote_tile_fg)
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(Icon::new(IconName::Server)),
+                                                .child(
+                                                    Icon::new(IconName::Server)
+                                                        .w(px(15.0))
+                                                        .h(px(15.0)),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(14.0))
+                                                .font_semibold()
                                                 .text_color(rgb_hsla(palette.text_primary))
                                                 .truncate()
                                                 .child(SharedString::from(remote_label)),
@@ -1645,20 +1663,20 @@ fn sftp_action_btn(
     let mut btn = div()
         .id(id)
         .cursor_pointer()
-        .px(px(6.0))
-        .py(px(3.0))
+        .h(px(28.0))
+        .px(px(8.0))
         .rounded(px(RADIUS_SM))
         .bg(rgb_hsla(palette.bg_surface))
         .border_1()
         .border_color(rgba_hsla(palette.border_subtle))
         .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
-        .text_xs()
+        .text_size(px(13.0))
         .text_color(rgb_hsla(palette.text_secondary))
         .flex()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(5.0))
         .on_click(on_click)
-        .child(Icon::new(icon));
+        .child(Icon::new(icon).w(px(14.0)).h(px(14.0)));
 
     if !label.is_empty() {
         btn = btn.child(SharedString::from(label));

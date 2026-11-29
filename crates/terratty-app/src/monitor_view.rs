@@ -306,27 +306,29 @@ impl Render for MonitorPanel {
             };
 
         let mut disks_card = div()
-            .flex_shrink_0()
-            .p(px(10.0))
+            .flex_1()
+            .p(px(16.0))
             .rounded(px(RADIUS_LG))
             .bg(rgb_hsla(palette.bg_surface))
             .border_1()
             .border_color(rgba_hsla(palette.border_subtle))
+            .shadow(palette.card_shadow())
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(10.0))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb_hsla(palette.text_muted))
+                    .text_size(px(13.5))
+                    .font_medium()
+                    .text_color(rgb_hsla(palette.text_secondary))
                     .child(SharedString::from(disk_label)),
             );
 
         if disks.is_empty() {
             disks_card = disks_card.child(
                 div()
-                    .text_xs()
-                    .text_color(rgb_hsla(palette.text_secondary))
+                    .text_size(px(14.0))
+                    .text_color(rgb_hsla(palette.text_muted))
                     .child("--"),
             );
         } else {
@@ -343,15 +345,16 @@ impl Render for MonitorPanel {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(5.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .text_xs()
+                                .text_size(px(13.5))
                                 .child(
                                     div()
+                                        .font_medium()
                                         .text_color(rgb_hsla(palette.text_primary))
                                         .truncate()
                                         .child(SharedString::from(disk.mount.clone())),
@@ -367,7 +370,7 @@ impl Render for MonitorPanel {
                         .child(
                             div()
                                 .w_full()
-                                .h(px(5.0))
+                                .h(px(7.0))
                                 .rounded(px(RADIUS_PILL))
                                 .bg(rgba_hsla(palette.border_subtle))
                                 .overflow_hidden()
@@ -389,36 +392,37 @@ impl Render for MonitorPanel {
             .size_full()
             .overflow_y_scroll()
             .bg(rgb_hsla(palette.bg_canvas))
-            .p(px(14.0))
-            .gap(px(10.0))
+            .p(px(24.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(12.0))
                             .min_w_0()
                             .child(
                                 div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
+                                    .w(px(38.0))
+                                    .h(px(38.0))
                                     .flex_shrink_0()
-                                    .rounded(px(RADIUS_SM))
+                                    .rounded(px(RADIUS_SM + 1.0))
                                     .bg(icon_bg)
                                     .text_color(icon_fg)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(IconName::Activity)),
+                                    .child(Icon::new(IconName::Activity).w(px(19.0)).h(px(19.0))),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(17.0))
+                                    .font_semibold()
                                     .text_color(rgb_hsla(palette.text_primary))
                                     .truncate()
                                     .child(SharedString::from(title)),
@@ -426,13 +430,14 @@ impl Render for MonitorPanel {
                     )
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(2.0))
+                            .px(px(12.0))
+                            .py(px(4.0))
                             .flex_shrink_0()
                             .rounded(px(RADIUS_PILL))
                             .bg(badge_bg)
                             .text_color(badge_fg)
-                            .text_xs()
+                            .text_size(px(13.0))
+                            .font_medium()
                             .child(SharedString::from(status_badge)),
                     ),
             );
@@ -440,58 +445,75 @@ impl Render for MonitorPanel {
         if let Some(err) = last_error {
             root = root.child(
                 div()
-                    .p(px(8.0))
+                    .p(px(12.0))
                     .rounded(px(RADIUS_SM))
                     .bg(rgb_hsla(palette.danger_soft))
-                    .text_xs()
+                    .text_size(px(13.5))
                     .text_color(rgb_hsla(palette.danger))
                     .child(SharedString::from(err)),
             );
         }
 
-        root.child(kpi_card(
-            cpu_label,
-            cpu_val,
-            TagColor::Rose,
-            &cpu_series,
-            palette,
-        ))
-        .child(kpi_card(
-            mem_label,
-            mem_val,
-            TagColor::Sage,
-            &mem_series,
-            palette,
-        ))
-        .child(kpi_card(
-            net_label,
-            net_val,
-            TagColor::Sky,
-            &net_series,
-            palette,
-        ))
+        // Full-canvas 2-column KPI grid
+        root.child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .gap(px(14.0))
+                .child(div().flex_1().min_w_0().child(kpi_card(
+                    cpu_label,
+                    cpu_val,
+                    TagColor::Rose,
+                    &cpu_series,
+                    palette,
+                )))
+                .child(div().flex_1().min_w_0().child(kpi_card(
+                    mem_label,
+                    mem_val,
+                    TagColor::Sage,
+                    &mem_series,
+                    palette,
+                ))),
+        )
         .child(
             div()
                 .flex()
                 .flex_shrink_0()
-                .gap(px(8.0))
+                .gap(px(14.0))
+                .child(div().flex_1().min_w_0().child(kpi_card(
+                    net_label,
+                    net_val,
+                    TagColor::Sky,
+                    &net_series,
+                    palette,
+                )))
+                .child(disks_card),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .gap(px(14.0))
                 .child(
                     div()
                         .flex_1()
                         .child(compact_metric_card(swap_label, swap_val, palette)),
                 )
-                .child(div().flex_1().child(compact_metric_card(
-                    uptime_label,
-                    uptime_val,
-                    palette,
-                ))),
+                .child(
+                    div()
+                        .flex_1()
+                        .child(compact_metric_card(uptime_label, uptime_val, palette)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(compact_metric_card(load_label, load_val, palette)),
+                ),
         )
-        .child(compact_metric_card(load_label, load_val, palette))
-        .child(disks_card)
         .child(
             div()
-                .mt(px(2.0))
-                .text_xs()
+                .mt(px(4.0))
+                .text_size(px(13.0))
                 .text_color(rgb_hsla(palette.text_muted))
                 .child(SharedString::from(hint)),
         )
@@ -511,20 +533,20 @@ fn kpi_card(
     let mut spark = div()
         .flex()
         .items_end()
-        .gap(px(2.0))
-        .h(px(36.0))
-        .px(px(6.0))
-        .py(px(4.0))
+        .gap(px(3.0))
+        .h(px(52.0))
+        .px(px(8.0))
+        .py(px(6.0))
         .rounded(px(RADIUS_SM))
         .bg(rgba_hsla(palette.bg_inset));
     for (idx, &fraction) in display_bars.iter().enumerate() {
-        let h = (fraction.clamp(0.10, 1.0) * 28.0).round();
-        let alpha = if idx == last_idx { 1.0 } else { 0.62 };
+        let h = (fraction.clamp(0.10, 1.0) * 40.0).round();
+        let alpha = if idx == last_idx { 1.0 } else { 0.65 };
         spark = spark.child(
             div()
                 .flex_1()
                 .h(px(h))
-                .rounded(px(2.0))
+                .rounded(px(3.0))
                 .bg(bar_fg)
                 .opacity(alpha),
         );
@@ -532,7 +554,7 @@ fn kpi_card(
 
     div()
         .flex_shrink_0()
-        .p(px(11.0))
+        .p(px(16.0))
         .rounded(px(RADIUS_LG))
         .bg(rgb_hsla(palette.bg_surface))
         .border_1()
@@ -540,27 +562,27 @@ fn kpi_card(
         .shadow(palette.card_shadow())
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(12.0))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(
                     div()
-                        .px(px(7.0))
-                        .py(px(2.0))
+                        .px(px(10.0))
+                        .py(px(3.0))
                         .rounded(px(RADIUS_PILL))
                         .bg(bar_bg)
                         .text_color(bar_fg)
-                        .text_xs()
-                        .font_medium()
+                        .text_size(px(13.0))
+                        .font_semibold()
                         .child(SharedString::from(label)),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(15.0))
                         .font_semibold()
                         .text_color(rgb_hsla(palette.text_primary))
                         .child(SharedString::from(value)),
@@ -572,7 +594,7 @@ fn kpi_card(
 fn compact_metric_card(label: String, value: String, palette: WarmPalette) -> impl IntoElement {
     div()
         .flex_shrink_0()
-        .p(px(10.0))
+        .p(px(16.0))
         .rounded(px(RADIUS_LG))
         .bg(rgb_hsla(palette.bg_surface))
         .border_1()
@@ -580,16 +602,16 @@ fn compact_metric_card(label: String, value: String, palette: WarmPalette) -> im
         .shadow(palette.card_shadow())
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(5.0))
         .child(
             div()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(rgb_hsla(palette.text_muted))
                 .child(SharedString::from(label)),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(15.0))
                 .font_semibold()
                 .text_color(rgb_hsla(palette.text_primary))
                 .child(SharedString::from(value)),

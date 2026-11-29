@@ -14,9 +14,17 @@ pub const RADIUS_XL: f32 = 18.0;
 pub const RADIUS_MODAL: f32 = 20.0;
 pub const RADIUS_PILL: f32 = 9999.0;
 
-pub const TITLEBAR_HEIGHT_MACOS: f32 = 44.0;
-pub const TITLEBAR_HEIGHT_WINDOWS: f32 = 48.0;
-pub const SIDEBAR_WIDTH: f32 = 240.0;
+pub const TITLEBAR_HEIGHT_MACOS: f32 = 42.0;
+pub const TITLEBAR_HEIGHT_WINDOWS: f32 = 44.0;
+pub const SIDEBAR_WIDTH: f32 = 216.0;
+
+/// Crisp readable desktop typography scale (replaces tiny 11-12px default text).
+#[allow(dead_code)]
+pub const FONT_XS: f32 = 12.0;
+pub const FONT_SM: f32 = 13.0;
+pub const FONT_BASE: f32 = 14.0;
+pub const FONT_MD: f32 = 15.0;
+pub const FONT_LG: f32 = 17.0;
 
 /// Helper for converting an opaque `TermRgb` to GPUI `Hsla`.
 pub fn rgb_hsla(rgb: TermRgb) -> Hsla {
@@ -359,8 +367,8 @@ pub fn apply_warm_theme(mode: ThemeMode, system_is_dark: bool, cx: &mut App) -> 
         theme.radius = px(RADIUS_MD);
         theme.radius_lg = px(RADIUS_CARD);
         theme.shadow = true;
-        theme.font_size = px(13.5);
-        theme.mono_font_size = px(13.0);
+        theme.font_size = px(14.0);
+        theme.mono_font_size = px(13.5);
 
         let c = &mut theme.colors;
         c.background = rgb_hsla(p.bg_canvas);

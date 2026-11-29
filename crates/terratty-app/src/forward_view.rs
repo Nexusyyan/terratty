@@ -367,8 +367,8 @@ impl Render for ForwardPanel {
             .flex_col()
             .size_full()
             .bg(rgb_hsla(palette.bg_canvas))
-            .p(px(14.0))
-            .gap(px(10.0))
+            .p(px(24.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
@@ -378,22 +378,25 @@ impl Render for ForwardPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(12.0))
                             .child(
                                 div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(px(RADIUS_SM))
+                                    .w(px(38.0))
+                                    .h(px(38.0))
+                                    .rounded(px(RADIUS_MD))
                                     .bg(icon_bg)
                                     .text_color(icon_fg)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(IconName::ArrowRightLeft)),
+                                    .child(
+                                        Icon::new(IconName::ArrowRightLeft).w(px(19.0)).h(px(19.0)),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(17.0))
+                                    .font_semibold()
                                     .text_color(rgb_hsla(palette.text_primary))
                                     .child(SharedString::from(title)),
                             ),
@@ -402,20 +405,22 @@ impl Render for ForwardPanel {
                         div()
                             .id("forward-add-btn")
                             .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .h(px(36.0))
+                            .px(px(15.0))
                             .rounded(px(RADIUS_MD))
                             .bg(rgb_hsla(palette.accent))
                             .hover(|s| s.bg(rgb_hsla(palette.accent_hover)))
+                            .shadow(palette.card_shadow())
                             .text_color(rgb_hsla(palette.on_accent))
-                            .text_xs()
+                            .text_size(px(14.0))
+                            .font_semibold()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(6.0))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_draft(window, cx);
                             }))
-                            .child(Icon::new(IconName::Plus))
+                            .child(Icon::new(IconName::Plus).w(px(15.0)).h(px(15.0)))
                             .child(SharedString::from(add_label)),
                     ),
             );
@@ -565,8 +570,8 @@ impl Render for ForwardPanel {
         if forwards.is_empty() {
             list = list.child(
                 div()
-                    .p(px(24.0))
-                    .text_xs()
+                    .p(px(28.0))
+                    .text_size(px(14.0))
                     .text_color(rgb_hsla(palette.text_muted))
                     .child(SharedString::from(empty_hint)),
             );
@@ -633,9 +638,9 @@ impl Render for ForwardPanel {
                     .group(group.clone())
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .gap(px(6.0))
+                    .px(px(18.0))
+                    .py(px(14.0))
                     .border_b_1()
                     .border_color(rgba_hsla(palette.border_subtle))
                     .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
@@ -645,30 +650,31 @@ impl Render for ForwardPanel {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(8.0))
                                     .min_w_0()
                                     .flex_1()
                                     .child(
                                         div()
-                                            .px(px(6.0))
+                                            .px(px(8.0))
                                             .py(px(2.0))
                                             .flex_shrink_0()
                                             .rounded(px(RADIUS_PILL))
                                             .bg(k_bg)
                                             .text_color(k_fg)
-                                            .text_xs()
+                                            .text_size(px(12.5))
+                                            .font_semibold()
                                             .child(SharedString::from(kind_tag)),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
+                                            .text_size(px(14.5))
                                             .font_semibold()
                                             .text_color(rgb_hsla(palette.text_primary))
                                             .truncate()
@@ -679,24 +685,25 @@ impl Render for ForwardPanel {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(px(8.0))
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
+                                            .px(px(9.0))
+                                            .py(px(3.0))
                                             .rounded(px(RADIUS_PILL))
                                             .bg(p_bg)
                                             .text_color(p_fg)
-                                            .text_xs()
+                                            .text_size(px(12.5))
+                                            .font_medium()
                                             .child(SharedString::from(pill_text)),
                                     )
                                     .child(
                                         div()
                                             .id(("fwd-toggle", rule_id.as_u128() as usize))
                                             .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
+                                            .px(px(12.0))
+                                            .py(px(4.0))
                                             .rounded(px(RADIUS_SM))
                                             .bg(if is_running {
                                                 rgb_hsla(palette.danger_soft)
@@ -708,7 +715,8 @@ impl Render for ForwardPanel {
                                             } else {
                                                 rgb_hsla(palette.ok)
                                             })
-                                            .text_xs()
+                                            .text_size(px(13.0))
+                                            .font_medium()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if is_running {
                                                     this.stop_rule(rule_id, cx);
@@ -730,12 +738,12 @@ impl Render for ForwardPanel {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
+                                    .text_size(px(13.0))
                                     .text_color(rgb_hsla(palette.text_secondary))
                                     .truncate()
                                     .child(SharedString::from(mapping)),
@@ -744,15 +752,15 @@ impl Render for ForwardPanel {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(px(8.0))
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
                                             .rounded(px(RADIUS_SM))
                                             .bg(rgb_hsla(palette.bg_subtle))
-                                            .text_xs()
+                                            .text_size(px(12.5))
                                             .text_color(rgb_hsla(palette.text_muted))
                                             .child(SharedString::from(host_label)),
                                     )
@@ -760,7 +768,7 @@ impl Render for ForwardPanel {
                                         div()
                                             .id(("fwd-del", rule_id.as_u128() as usize))
                                             .cursor_pointer()
-                                            .p(px(2.0))
+                                            .p(px(4.0))
                                             .rounded(px(RADIUS_SM))
                                             .opacity(0.0)
                                             .group_hover(group, |s| s.opacity(1.0))
@@ -773,7 +781,9 @@ impl Render for ForwardPanel {
                                                 this.sync_refresh_timer(cx);
                                                 cx.notify();
                                             }))
-                                            .child(Icon::new(IconName::Delete)),
+                                            .child(
+                                                Icon::new(IconName::Delete).w(px(15.0)).h(px(15.0)),
+                                            ),
                                     ),
                             ),
                     );
@@ -781,7 +791,7 @@ impl Render for ForwardPanel {
                 if let Some(m_line) = metrics_text {
                     card = card.child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.5))
                             .text_color(rgb_hsla(palette.text_muted))
                             .child(SharedString::from(m_line)),
                     );
@@ -789,7 +799,7 @@ impl Render for ForwardPanel {
                 if let Some(err) = err_detail {
                     card = card.child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.5))
                             .text_color(rgb_hsla(palette.danger))
                             .truncate()
                             .child(SharedString::from(err)),

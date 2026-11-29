@@ -638,7 +638,7 @@ fn modal_shell(
     let (tile_bg, tile_fg) = palette.tag_pair_hsla(icon_color);
     div()
         .w(px(width))
-        .max_h(px(640.0))
+        .max_h(px(740.0))
         .rounded(px(RADIUS_MODAL))
         .bg(rgb_hsla(palette.bg_surface))
         .border_1()
@@ -672,7 +672,7 @@ fn modal_shell(
                         )
                         .child(
                             div()
-                                .text_base()
+                                .text_size(px(17.0))
                                 .font_semibold()
                                 .text_color(rgb_hsla(palette.text_primary))
                                 .child(SharedString::from(title)),
@@ -965,13 +965,14 @@ fn render_ssh_import(
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(14.0))
+                                    .font_semibold()
                                     .text_color(rgb_hsla(palette.text_primary))
                                     .child(SharedString::from(entry.alias.clone())),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.5))
                                     .text_color(rgb_hsla(palette.text_muted))
                                     .child(SharedString::from(detail)),
                             ),
@@ -1244,8 +1245,8 @@ fn palette_row(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(10.0))
-        .py(px(7.0))
+        .px(px(12.0))
+        .py(px(9.0))
         .rounded(px(RADIUS_MD))
         .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
         .flex()
@@ -1256,29 +1257,30 @@ fn palette_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(
                     div()
-                        .w(px(24.0))
-                        .h(px(24.0))
+                        .w(px(28.0))
+                        .h(px(28.0))
                         .rounded(px(RADIUS_SM))
                         .bg(bg)
                         .text_color(fg)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Icon::new(icon)),
+                        .child(Icon::new(icon).w(px(15.0)).h(px(15.0))),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(14.0))
+                        .font_medium()
                         .text_color(rgb_hsla(palette.text_primary))
                         .child(SharedString::from(primary)),
                 ),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(12.5))
                 .text_color(rgb_hsla(palette.text_muted))
                 .child(SharedString::from(secondary)),
         )
@@ -1316,8 +1318,8 @@ fn render_settings(
         .id("settings-scroll")
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .max_h(px(450.0))
+        .gap(px(11.0))
+        .max_h(px(580.0))
         .overflow_y_scroll()
         // About TerraTTY compact brand card
         .child(
@@ -1346,14 +1348,14 @@ fn render_settings(
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(14.5))
                                         .font_semibold()
                                         .text_color(rgb_hsla(palette.text_primary))
                                         .child(format!("TerraTTY v{}", env!("CARGO_PKG_VERSION"))),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(12.5))
                                         .text_color(rgb_hsla(palette.text_muted))
                                         .truncate()
                                         .child(SharedString::from(about_desc)),
@@ -1363,12 +1365,12 @@ fn render_settings(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(2.0))
+                        .px(px(10.0))
+                        .py(px(3.0))
                         .rounded(px(RADIUS_PILL))
                         .bg(rgb_hsla(palette.ok_soft))
                         .text_color(rgb_hsla(palette.ok))
-                        .text_xs()
+                        .text_size(px(12.5))
                         .font_medium()
                         .child(SharedString::from(rss_badge)),
                 ),
@@ -1381,7 +1383,8 @@ fn render_settings(
                 .justify_between()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(14.0))
+                        .font_medium()
                         .text_color(rgb_hsla(palette.text_secondary))
                         .child(SharedString::from(theme_label)),
                 )
@@ -1439,7 +1442,7 @@ fn render_settings(
                 }))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(14.0))
                         .text_color(rgb_hsla(palette.text_primary))
                         .child(SharedString::from(dark_canvas_label)),
                 )
@@ -1478,7 +1481,8 @@ fn render_settings(
                 .justify_between()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(14.0))
+                        .font_medium()
                         .text_color(rgb_hsla(palette.text_secondary))
                         .child(SharedString::from(locale_label)),
                 )
@@ -1519,7 +1523,7 @@ fn render_settings(
                         .gap(px(3.0))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .text_color(rgb_hsla(palette.text_muted))
                                 .child(SharedString::from(font_label)),
                         )
@@ -1527,13 +1531,13 @@ fn render_settings(
                 )
                 .child(
                     div()
-                        .w(px(100.0))
+                        .w(px(108.0))
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .text_color(rgb_hsla(palette.text_muted))
                                 .child(SharedString::from(size_label)),
                         )
@@ -1549,10 +1553,10 @@ fn render_settings(
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .text_color(rgb_hsla(palette.text_muted))
                                 .child(SharedString::from(scrollback_label)),
                         )
@@ -1563,10 +1567,10 @@ fn render_settings(
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .text_color(rgb_hsla(palette.text_muted))
                                 .child(SharedString::from(keepalive_label)),
                         )
@@ -1576,7 +1580,7 @@ fn render_settings(
         // Encrypted Vault Export / Import (Argon2id + ChaCha20-Poly1305)
         .child(
             div()
-                .p(px(12.0))
+                .p(px(14.0))
                 .rounded(px(RADIUS_LG))
                 .bg(rgb_hsla(palette.bg_subtle))
                 .border_1()
@@ -1586,7 +1590,8 @@ fn render_settings(
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(13.5))
+                        .font_semibold()
                         .text_color(rgb_hsla(palette.text_primary))
                         .child(SharedString::from(vault_section)),
                 )
@@ -1990,8 +1995,8 @@ fn setting_pill(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(10.0))
-        .py(px(4.0))
+        .px(px(12.0))
+        .py(px(5.0))
         .rounded(px(RADIUS_PILL))
         .bg(if active {
             rgb_hsla(palette.bg_selected)
@@ -2004,7 +2009,8 @@ fn setting_pill(
         } else {
             rgba_hsla(palette.border_subtle)
         })
-        .text_xs()
+        .text_size(px(13.0))
+        .font_medium()
         .text_color(if active {
             rgb_hsla(palette.accent_text)
         } else {
@@ -2023,13 +2029,14 @@ fn modal_primary_btn(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(14.0))
-        .py(px(7.0))
+        .px(px(16.0))
+        .py(px(8.0))
         .rounded(px(RADIUS_MD))
         .bg(rgb_hsla(palette.accent))
         .hover(|s| s.bg(rgb_hsla(palette.accent_hover)))
         .text_color(rgb_hsla(palette.on_accent))
-        .text_xs()
+        .text_size(px(13.5))
+        .font_semibold()
         .on_click(on_click)
         .child(SharedString::from(label))
 }
@@ -2043,15 +2050,16 @@ fn modal_secondary_btn(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(12.0))
-        .py(px(7.0))
+        .px(px(14.0))
+        .py(px(8.0))
         .rounded(px(RADIUS_MD))
         .bg(rgb_hsla(palette.bg_subtle))
         .border_1()
         .border_color(rgba_hsla(palette.border_control))
         .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
         .text_color(rgb_hsla(palette.text_primary))
-        .text_xs()
+        .text_size(px(13.5))
+        .font_medium()
         .on_click(on_click)
         .child(SharedString::from(label))
 }
