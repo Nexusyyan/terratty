@@ -1,5 +1,7 @@
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -460,6 +462,7 @@ mod tests {
         };
 
         let (pty, _rx) = LocalPty::spawn(config).expect("spawn sleeping shell");
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let pid = pty.process_id().expect("child pid should be present");
         assert!(pty.is_alive());
 

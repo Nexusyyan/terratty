@@ -66,14 +66,20 @@ jobs:
       - name: Run quality gate (fmt, clippy, test)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows portable package
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           cargo build --release -p terratty-app --bin terratty
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Copy-Item target\release\terratty.exe release-artifacts\terratty.exe
           Compress-Archive -Force -Path target\release\terratty.exe,LICENSE-MIT,LICENSE-APACHE,THIRD_PARTY_NOTICES.md -DestinationPath release-artifacts\TerraTTY-windows-x64-portable.zip

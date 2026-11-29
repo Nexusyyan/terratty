@@ -477,7 +477,10 @@ Host *
         assert_eq!(
             bastion.profile.auth,
             AuthMethod::PrivateKey {
-                key_path: "/Users/tester/.ssh/id_bastion".to_string(),
+                key_path: Path::new("/Users/tester")
+                    .join(".ssh/id_bastion")
+                    .to_string_lossy()
+                    .into_owned(),
                 passphrase_secret_key: None,
             }
         );
