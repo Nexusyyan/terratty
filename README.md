@@ -4,9 +4,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-cf4529.svg)](LICENSE-MIT)
-[![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2b2926.svg)](.github/workflows/ci.yml)
-[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-35653a.svg)](Cargo.toml)
+[![Latest Release](https://img.shields.io/github/v/release/Nexusyyan/terratty?style=flat-square&color=cf4529)](https://github.com/Nexusyyan/terratty/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Nexusyyan/terratty/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Nexusyyan/terratty/actions/workflows/ci.yml)
+[![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2b2926.svg?style=flat-square)](.github/workflows/ci.yml)
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-35653a.svg?style=flat-square)](Cargo.toml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-625c53.svg?style=flat-square)](LICENSE-MIT)
 
 A cross-platform (macOS & Windows), pure-Rust, GPU-accelerated SSH, SFTP, and
 Local Terminal desktop workspace built on `gpui-kit`, `alacritty_terminal`,
@@ -54,11 +56,22 @@ zero-idle-wakeup guardrails:
 - **Quick Scripts & Broadcast**:
   - Reusable command snippets with `{{param}}` parameter templates, insert vs. execute actions, and optional broadcast mode gated behind an explicit safety banner.
 - **Zero-Agent Host Monitor (`terratty-monitor`)**:
-  - Single-command Linux `/proc` + `df -Pk` telemetry probe with automatic macOS/BSD (`sysctl`, `vm_stat`, `df -Pk`) fallback.
-  - CPU, load average, memory/swap, network throughput deltas, and pseudo-fs-filtered disk capacity charts.
+  - Cross-platform automatic probe detection across **Linux** (`/proc` + `df -Pk`), **macOS / BSD** (`sysctl`, `vm_stat`, `df -Pk`), and **Windows** (direct PowerShell `pwsh`/`powershell` and stock OpenSSH `cmd.exe` via locale-independent CIM raw counters + .NET `DriveInfo`/`NetworkInterface`).
+  - CPU, load average / Windows processor queue, memory/swap (pagefile), network throughput deltas, and pseudo-fs-filtered disk capacity charts.
+- **Native Signed Auto-Updates (macOS & Windows)**:
+  - One-click in-app update checks and streaming downloads backed by GitHub Releases (`latest.json` + `latest.json.sig`).
+  - Mandatory **Ed25519 signature verification** + **SHA-256 payload verification** before atomic `.app` bundle (macOS) or `.exe` (Windows) swap and relaunch.
 - **Warm Design & Bilingual UI**:
   - Locked `04-notion-arc-warm` Light and Dark palettes (warm paper/charcoal canvases, zero pure `#000000`, 9 calibrated pastel server tag colors, optional Always-Dark Terminal Canvas).
   - Compile-time embedded `en` and `zh-CN` localization with system locale detection.
+
+## Downloads
+
+Download prebuilt binaries directly from [GitHub Releases](https://github.com/Nexusyyan/terratty/releases/latest):
+
+- **macOS (Apple Silicon)**: `TerraTTY-macos-arm64.zip` (unzip and move `TerraTTY.app` to `/Applications`)
+- **Windows (x64)**: `TerraTTY-windows-x64-portable.zip` (portable bundle) or standalone `terratty.exe`
+- **Integrity Verification**: Every release ships `SHA256SUMS.txt` alongside Ed25519-signed `latest.json` / `latest.json.sig` for in-app updates.
 
 ## Workspace Architecture
 

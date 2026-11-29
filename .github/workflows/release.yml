@@ -24,9 +24,17 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Run quality gate (fmt, clippy, test)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build and ad-hoc sign TerraTTY.app
         run: |
@@ -49,9 +57,18 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Run quality gate (fmt, clippy, test)
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build Windows portable package
         shell: pwsh
@@ -70,7 +87,7 @@ jobs:
             release-artifacts/terratty.exe
 
   publish:
-    name: Publish GitHub Release
+    name: Sign & Publish GitHub Release
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
@@ -80,21 +97,121 @@ jobs:
           path: release-files
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and Ed25519-signed latest.json
         working-directory: release-files
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GH_REPOSITORY: ${{ github.repository }}
+          TERRATTY_UPDATER_PRIVATE_KEY: ${{ secrets.TERRATTY_UPDATER_PRIVATE_KEY }}
+          EXPECTED_PUBLIC_KEY_B64: "bW5CncQHtWhSfYzsIfUW58E1QqkEf4BRpipy97dzh10="
         run: |
-          sha256sum * > SHA256SUMS.txt
+          set -euo pipefail
+          sha256sum TerraTTY-macos-arm64.zip TerraTTY-windows-x64-portable.zip terratty.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          version = tag.lstrip("v")
+          repo = os.environ["GH_REPOSITORY"].strip()
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def asset_entry(filename: str, kind: str) -> dict:
+              path = Path(filename)
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              return {
+                  "url": f"{base}/{filename}",
+                  "sha256": digest,
+                  "size": path.stat().st_size,
+                  "kind": kind,
+              }
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": f"TerraTTY {tag} release for macOS (Apple Silicon) and Windows (x64).",
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "platforms": {
+                  "macos-aarch64": asset_entry("TerraTTY-macos-arm64.zip", "macos_app_zip"),
+                  "windows-x86_64": asset_entry("terratty.exe", "windows_exe"),
+              },
+          }
+          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+          rows = []
+          for line in Path("SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.split()
+              if len(parts) >= 2:
+                  rows.append(f"| `{parts[1]}` | `{parts[0]}` |")
+
+          notes_md = "\n".join([
+              f"## TerraTTY {tag}",
+              "",
+              "### Downloads",
+              "- **macOS (Apple Silicon)**: `TerraTTY-macos-arm64.zip` (ad-hoc signed `TerraTTY.app` bundle)",
+              "- **Windows (x64 Portable)**: `TerraTTY-windows-x64-portable.zip` or standalone `terratty.exe`",
+              "- **In-App Auto-Update**: Signed `latest.json` + `latest.json.sig` (Ed25519 + SHA-256 verified)",
+              "",
+              "### SHA-256 Checksums",
+              "| File | SHA-256 |",
+              "| :--- | :--- |",
+              *rows,
+              "",
+          ])
+          Path("../release-notes.md").write_text(notes_md, encoding="utf-8")
+          PY
+
+          if [[ -z "${TERRATTY_UPDATER_PRIVATE_KEY}" ]]; then
+            echo "ERROR: TERRATTY_UPDATER_PRIVATE_KEY secret is not configured" >&2
+            exit 1
+          fi
+
+          KEY_FILE="$(mktemp)"
+          PUB_FILE="$(mktemp)"
+          SIG_BIN="$(mktemp)"
+          trap 'rm -f "$KEY_FILE" "$PUB_FILE" "$SIG_BIN"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$TERRATTY_UPDATER_PRIVATE_KEY" > "$KEY_FILE"
+
+          DERIVED_PUB_B64="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | base64 -w 0)"
+          if [[ "$DERIVED_PUB_B64" != "$EXPECTED_PUBLIC_KEY_B64" ]]; then
+            echo "ERROR: signing key does not match embedded updater public key" >&2
+            exit 1
+          fi
+
+          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in latest.json -out "$SIG_BIN"
+          openssl pkey -in "$KEY_FILE" -pubout -out "$PUB_FILE"
+          openssl pkeyutl -verify -pubin -inkey "$PUB_FILE" -rawin -in latest.json -sigfile "$SIG_BIN"
+          base64 -w 0 "$SIG_BIN" > latest.json.sig
+          echo "Verified Ed25519 signature for latest.json."
 
       - name: Create or update GitHub Release (idempotent)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
+          PRERELEASE_ARGS=()
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" release-files/* --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "TerraTTY ${RELEASE_TAG}" \
+              --notes-file release-notes.md
           else
             gh release create "${RELEASE_TAG}" release-files/* \
               --title "TerraTTY ${RELEASE_TAG}" \
-              --generate-notes
+              --notes-file release-notes.md \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}"
           fi

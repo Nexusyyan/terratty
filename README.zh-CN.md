@@ -4,9 +4,11 @@
 
 [English](README.md) | 简体中文
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-cf4529.svg)](LICENSE-MIT)
-[![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2b2926.svg)](.github/workflows/ci.yml)
-[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-35653a.svg)](Cargo.toml)
+[![Latest Release](https://img.shields.io/github/v/release/Nexusyyan/terratty?style=flat-square&color=cf4529)](https://github.com/Nexusyyan/terratty/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Nexusyyan/terratty/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Nexusyyan/terratty/actions/workflows/ci.yml)
+[![Platform: macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2b2926.svg?style=flat-square)](.github/workflows/ci.yml)
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-35653a.svg?style=flat-square)](Cargo.toml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-625c53.svg?style=flat-square)](LICENSE-MIT)
 
 一款跨平台（macOS 与 Windows）、纯 Rust、GPU 加速的 SSH / SFTP / 本地终端一体化桌面工作区，基于 `gpui-kit`、`alacritty_terminal`、`russh`、`russh-sftp` 与 `portable-pty` 构建。
 
@@ -47,11 +49,22 @@
 - **快捷脚本与广播执行**：
   - 支持 `{{param}}` 参数化命令模板、仅插入终端或直接执行模式，以及带醒目安全确认条的多窗格广播开关。
 - **零 Agent 主机监控（`terratty-monitor`）**：
-  - 单条轻量命令采集 Linux `/proc` 与 `df -Pk` 指标，并在 macOS/BSD 目标上自动回退至 `sysctl` / `vm_stat` / `df -Pk`。
-  - 展示 CPU 利用率、Load Average、内存/Swap、网络收发速率及自动过滤伪文件系统后的磁盘容量。
+  - 自动探测并适配 **Linux**（`/proc` + `df -Pk`）、**macOS / BSD**（`sysctl` / `vm_stat` / `df -Pk`）与 **Windows**（兼容 PowerShell `pwsh`/`powershell` 与 OpenSSH 默认 `cmd.exe`，采用语言无关的 CIM 原始计数器与 .NET `DriveInfo`/`NetworkInterface`）。
+  - 展示 CPU 利用率、Load Average / Windows 处理器队列、内存/Swap（页面文件）、网络收发速率及自动过滤伪文件系统后的磁盘容量。
+- **macOS / Windows 双端签名自动更新**：
+  - 应用内一键检查、流式下载并重启更新，基于 GitHub Releases 发布签名清单（`latest.json` + `latest.json.sig`）。
+  - 强制执行 **Ed25519 数字签名校验** 与 **SHA-256 完整性校验**，通过后执行原子替换并平滑重启（macOS `.app` 包 / Windows 单文件 `.exe`）。
 - **温润视觉与中英双语**：
   - 严格锁定 `04-notion-arc-warm` 浅色/深色双主题（暖纸白/暖炭黑画布，拒绝纯黑 `#000000` 与冷灰，内置 9 种柔和服务器标签色，支持“终端始终深色”选项）。
   - 编译期内嵌 `en` 与 `zh-CN` 双语资源，启动自动跟随系统语言并可一键切换。
+
+## 下载安装
+
+前往 [GitHub Releases](https://github.com/Nexusyyan/terratty/releases/latest) 直接下载对应平台安装包：
+
+- **macOS（Apple Silicon）**：`TerraTTY-macos-arm64.zip`（解压后将 `TerraTTY.app` 拖入 `/Applications`）
+- **Windows（x64）**：`TerraTTY-windows-x64-portable.zip`（便携压缩包）或单文件 `terratty.exe`
+- **完整性校验**：每个版本均随附 `SHA256SUMS.txt` 与 Ed25519 签名的 `latest.json` / `latest.json.sig`。
 
 ## 工作区架构
 
