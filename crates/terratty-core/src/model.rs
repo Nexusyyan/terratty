@@ -475,7 +475,7 @@ impl Default for AppSettings {
             locale: Locale::En,
             always_dark_terminal: false,
             terminal_font_family: "JetBrains Mono".to_string(),
-            terminal_font_size: 13.5,
+            terminal_font_size: 14.0,
             scrollback_lines: 5_000,
             default_keepalive_secs: 30,
             sidebar_collapsed: false,

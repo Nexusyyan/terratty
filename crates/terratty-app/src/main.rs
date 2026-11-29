@@ -5,10 +5,10 @@ mod modals;
 mod monitor_view;
 mod scripts_view;
 mod sftp_view;
-mod sidebar;
 mod state;
 mod terminal_view;
 mod theme;
+mod vaults_view;
 mod workspace;
 
 use gpui_kit::component::TitleBar;
@@ -47,12 +47,17 @@ fn main() {
             );
             apply_warm_theme(initial_theme_mode, system_dark, cx);
 
-            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let mut titlebar = TitleBar::title_bar_options();
             titlebar.title = Some("TerraTTY".into());
+            #[cfg(target_os = "macos")]
+            {
+                // Vertically center native 16px macOS traffic-light controls inside our 42px tab bar.
+                titlebar.traffic_light_position = Some(gpui_kit::point(px(14.0), px(13.0)));
+            }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.0), px(600.0))),
+                window_min_size: Some(size(px(960.0), px(620.0))),
                 titlebar: Some(titlebar),
                 ..TitleBar::window_options()
             };

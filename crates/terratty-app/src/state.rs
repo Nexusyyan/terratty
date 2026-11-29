@@ -5,19 +5,38 @@ use std::time::Duration;
 
 use terratty_core::{
     AppSettings, AuthMethod, CoreResult, ForwardRule, HostGroup, HostProfile, I18n,
-    KeyringSecretStore, Locale, MemorySecretStore, MemorySnapshot, QuickScript, ScriptParam,
-    SecretStore, SecretString, SharedRuntime, TagColor, ThemeMode, Vault, current_memory_snapshot,
+    KeyringSecretStore, KnownHostEntry, Locale, MemorySecretStore, MemorySnapshot, QuickScript,
+    ScriptParam, SecretStore, SecretString, SharedRuntime, TagColor, ThemeMode, Vault,
+    current_memory_snapshot,
 };
 use terratty_forward::ForwardManager;
 use terratty_ssh::{
     AuthCallbacks, HostKeyPromptRequest, KeyboardInteractiveChallenge, KnownHostsStore,
-    SshAuthMethod, SshConnectConfig, SshSession, host_key_verifier_from_channel,
+    SshAuthMethod, SshConnectConfig, SshSession, default_known_hosts_path,
+    host_key_verifier_from_channel, parse_known_hosts_str, public_key_fingerprint_sha256,
 };
 use terratty_term::WarmTermPalette;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::theme::{WarmPalette, resolve_is_dark};
+
+/// Source location for an entry displayed in the Known Hosts manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownHostSource {
+    SystemFile,
+    Vault,
+}
+
+/// Unified known-host display row merged from `~/.ssh/known_hosts` and the TerraTTY SQLite vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownHostRecord {
+    pub host_pattern: String,
+    pub key_type: String,
+    pub fingerprint_sha256: String,
+    pub source: KnownHostSource,
+    pub line_number: Option<usize>,
+}
 
 /// Panel or modal that can be opened automatically on launch via `--open-panel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +45,8 @@ pub enum StartupPanel {
     Forwards,
     Scripts,
     Monitor,
+    KnownHosts,
+    Terminal,
     Settings,
     Palette,
 }
@@ -37,6 +58,8 @@ impl StartupPanel {
             "forwards" | "forward" | "tunnels" => Some(Self::Forwards),
             "scripts" | "script" => Some(Self::Scripts),
             "monitor" => Some(Self::Monitor),
+            "known-hosts" | "known_hosts" | "knownhosts" => Some(Self::KnownHosts),
+            "terminal" | "shell" => Some(Self::Terminal),
             "settings" => Some(Self::Settings),
             "palette" | "command-palette" => Some(Self::Palette),
             _ => None,
@@ -459,6 +482,95 @@ impl AppState {
         Ok(())
     }
 
+    /// Upsert an imported `~/.ssh/config` host, reusing the existing profile ID if an alias
+    /// with the same name already exists so re-imports update stale endpoints without duplicates.
+    pub fn upsert_imported_host(&mut self, mut host: HostProfile) -> CoreResult<Uuid> {
+        if let Some(existing) = self
+            .hosts
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(&host.name))
+        {
+            host.id = existing.id;
+            host.created_at = existing.created_at;
+        }
+        let id = host.id;
+        self.vault.upsert_host(&host)?;
+        self.hosts = self.vault.list_hosts()?;
+        Ok(id)
+    }
+
+    /// List all trusted SSH host keys from the TerraTTY vault and `~/.ssh/known_hosts`
+    /// (system file skipped when running in sandboxed `--audit-data-dir` mode).
+    pub fn list_all_known_hosts(&self) -> Vec<KnownHostRecord> {
+        let mut records = Vec::new();
+        if let Ok(vault_entries) = self.vault.list_known_hosts() {
+            for entry in vault_entries {
+                records.push(KnownHostRecord {
+                    host_pattern: entry.host_pattern,
+                    key_type: entry.key_type,
+                    fingerprint_sha256: entry.fingerprint_sha256,
+                    source: KnownHostSource::Vault,
+                    line_number: None,
+                });
+            }
+        }
+        if !self.audit_mode
+            && let Some(path) = default_known_hosts_path()
+            && let Ok(content) = std::fs::read_to_string(path)
+        {
+            for parsed in parse_known_hosts_str(&content) {
+                let fp = public_key_fingerprint_sha256(&parsed.public_key);
+                let host_pattern = parsed.patterns.join(",");
+                records.push(KnownHostRecord {
+                    host_pattern,
+                    key_type: parsed.key_type,
+                    fingerprint_sha256: fp,
+                    source: KnownHostSource::SystemFile,
+                    line_number: Some(parsed.line_number),
+                });
+            }
+        }
+        records
+    }
+
+    /// Remove a trusted host key record from either the TerraTTY vault or `~/.ssh/known_hosts`.
+    pub fn delete_known_host_record(&mut self, record: &KnownHostRecord) -> CoreResult<bool> {
+        match record.source {
+            KnownHostSource::Vault => self
+                .vault
+                .delete_known_host(&record.host_pattern, &record.key_type),
+            KnownHostSource::SystemFile => {
+                let Some(line_no) = record.line_number else {
+                    return Ok(false);
+                };
+                if self.audit_mode {
+                    return Ok(false);
+                }
+                let Some(path) = default_known_hosts_path() else {
+                    return Ok(false);
+                };
+                let content = std::fs::read_to_string(&path)?;
+                let mut kept = Vec::new();
+                let mut removed = false;
+                for (idx, line) in content.lines().enumerate() {
+                    if idx + 1 == line_no {
+                        removed = true;
+                        continue;
+                    }
+                    kept.push(line);
+                }
+                if removed {
+                    let mut out = kept.join("\n");
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    std::fs::write(&path, out)?;
+                }
+                Ok(removed)
+            }
+        }
+    }
+
     pub fn delete_host(&mut self, id: Uuid) -> CoreResult<()> {
         if let Some(existing) = self.hosts.iter().find(|h| h.id == id) {
             let _ = self.secrets.delete_secret(&existing.password_secret_key());
@@ -580,9 +692,47 @@ impl AppState {
         h_stage.tag_color = TagColor::Butter;
         h_stage.tags = vec!["staging".to_string()];
 
-        for host in [&h_prod, &h_db, &h_bastion, &h_lab, &h_stage] {
+        let mut h_edge = HostProfile::new("edge-cdn-hk", "198.51.100.24", "ubuntu");
+        h_edge.group_id = Some(g_edge.id);
+        h_edge.group_name = Some("Edge & Bastion".to_string());
+        h_edge.tag_color = TagColor::Sky;
+        h_edge.tags = vec!["edge".to_string()];
+
+        let mut h_work = HostProfile::new("dev-workstation", "192.168.10.42", "dev");
+        h_work.group_id = Some(g_lab.id);
+        h_work.group_name = Some("Homelab".to_string());
+        h_work.tag_color = TagColor::Sand;
+        h_work.tags = vec!["local".to_string()];
+
+        let mut h_relay = HostProfile::new("relay-tunnel-01", "203.0.113.45", "ubuntu");
+        h_relay.group_id = Some(g_edge.id);
+        h_relay.group_name = Some("Edge & Bastion".to_string());
+        h_relay.tag_color = TagColor::Peach;
+        h_relay.tags = vec!["tunnel".to_string()];
+
+        for host in [
+            &h_prod, &h_db, &h_bastion, &h_lab, &h_stage, &h_edge, &h_work, &h_relay,
+        ] {
             self.vault.upsert_host(host)?;
         }
+
+        let now = chrono::Utc::now();
+        let _ = self.vault.upsert_known_host(&KnownHostEntry {
+            host_pattern: "[203.0.113.10]:2222".to_string(),
+            key_type: "ssh-ed25519".to_string(),
+            fingerprint_sha256: "SHA256:4kP9nM2xQ7vL8rT1wY6zB3cF5hJ0dK9eN2sU7aW4gP8".to_string(),
+            public_key_base64: "AAAAC3NzaC1lZDI1NTE5AAAAIDemoBastionKeyForAuditOnly000001"
+                .to_string(),
+            trusted_at: now,
+        });
+        let _ = self.vault.upsert_known_host(&KnownHostEntry {
+            host_pattern: "10.24.0.11".to_string(),
+            key_type: "ssh-ed25519".to_string(),
+            fingerprint_sha256: "SHA256:9mR2tV5yB8nC1xZ4pL7qW0fH3jK6dS9eA2uG5iO8cX1".to_string(),
+            public_key_base64: "AAAAC3NzaC1lZDI1NTE5AAAAIDemoProdApiKeyForAuditOnly000002"
+                .to_string(),
+            trusted_at: now,
+        });
 
         let fwd_pg = ForwardRule::new_local(
             h_db.id,
@@ -633,6 +783,66 @@ impl AppState {
         self.vault.upsert_script(&s_ports)?;
         Ok(())
     }
+}
+
+/// Parse an OpenSSH quick-connect string such as `ssh -p 2222 user@host`,
+/// `ssh user@host`, or `user@host[:port]` into a transient `HostProfile`.
+pub fn parse_quick_connect_ssh(raw: &str) -> Option<HostProfile> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let has_ssh_prefix = tokens
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case("ssh"));
+
+    let mut port_override: Option<u16> = None;
+    let mut target: Option<&str> = None;
+    let mut idx = if has_ssh_prefix { 1 } else { 0 };
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "-p" {
+            if let Some(port_tok) = tokens.get(idx + 1)
+                && let Ok(p) = port_tok.parse::<u16>()
+            {
+                port_override = Some(p);
+                idx += 2;
+                continue;
+            }
+            return None;
+        } else if let Some(rest) = tok.strip_prefix("-p")
+            && !rest.is_empty()
+            && let Ok(p) = rest.parse::<u16>()
+        {
+            port_override = Some(p);
+            idx += 1;
+            continue;
+        } else if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        } else {
+            target = Some(tok);
+            idx += 1;
+        }
+    }
+
+    let target = target?;
+    if !has_ssh_prefix && !target.contains('@') {
+        return None;
+    }
+
+    let default_user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "root".to_string());
+    let (user, host, parsed_port) = parse_jump_spec(target, &default_user);
+    if host.is_empty() {
+        return None;
+    }
+    let mut profile = HostProfile::new(host.clone(), host, user);
+    profile.port = port_override.unwrap_or(parsed_port);
+    profile.tag_color = TagColor::Peach;
+    Some(profile)
 }
 
 /// Parse an OpenSSH `ProxyJump` hop spec (`[user@]host[:port]` or `[user@][ipv6]:port`).
@@ -743,9 +953,10 @@ mod tests {
         };
         let state = AppState::initialize(&cli).expect("init sandboxed app state");
         assert!(state.audit_mode);
-        assert_eq!(state.hosts.len(), 5);
+        assert_eq!(state.hosts.len(), 8);
         assert_eq!(state.forwards.len(), 3);
         assert_eq!(state.scripts.len(), 3);
+        assert_eq!(state.list_all_known_hosts().len(), 2);
 
         let prod = state
             .hosts
@@ -779,5 +990,24 @@ mod tests {
             parse_jump_spec("admin@[2001:db8::1]:2200", "deploy"),
             ("admin".to_string(), "2001:db8::1".to_string(), 2200)
         );
+    }
+
+    #[test]
+    fn parse_quick_connect_ssh_handles_cli_and_user_host() {
+        let p1 = parse_quick_connect_ssh("ssh -p 2222 ops@203.0.113.10").unwrap();
+        assert_eq!(p1.username, "ops");
+        assert_eq!(p1.hostname, "203.0.113.10");
+        assert_eq!(p1.port, 2222);
+
+        let p2 = parse_quick_connect_ssh("ubuntu@198.51.100.7:2200").unwrap();
+        assert_eq!(p2.username, "ubuntu");
+        assert_eq!(p2.hostname, "198.51.100.7");
+        assert_eq!(p2.port, 2200);
+
+        let p3 = parse_quick_connect_ssh("ssh 198.51.100.8").unwrap();
+        assert_eq!(p3.hostname, "198.51.100.8");
+        assert_eq!(p3.port, 22);
+
+        assert!(parse_quick_connect_ssh("oracle-amd").is_none());
     }
 }

@@ -344,35 +344,36 @@ impl Render for ScriptsPanel {
             .flex_col()
             .size_full()
             .bg(rgb_hsla(palette.bg_canvas))
-            .p(px(14.0))
-            .gap(px(10.0))
+            .p(px(24.0))
+            .gap(px(14.0))
             // Header
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(12.0))
                             .child(
                                 div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(px(RADIUS_SM))
+                                    .w(px(38.0))
+                                    .h(px(38.0))
+                                    .rounded(px(RADIUS_MD))
                                     .bg(palette.tag_pair_hsla(TagColor::Lilac).0)
                                     .text_color(palette.tag_pair_hsla(TagColor::Lilac).1)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(IconName::Code)),
+                                    .child(Icon::new(IconName::Code).w(px(19.0)).h(px(19.0))),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(17.0))
+                                    .font_semibold()
                                     .text_color(rgb_hsla(palette.text_primary))
                                     .child(SharedString::from(title)),
                             ),
@@ -381,13 +382,13 @@ impl Render for ScriptsPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .id("scripts-broadcast-toggle")
                                     .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .h(px(34.0))
+                                    .px(px(12.0))
                                     .rounded(px(RADIUS_PILL))
                                     .bg(if self.broadcast_mode {
                                         rgb_hsla(palette.warn_soft)
@@ -396,7 +397,10 @@ impl Render for ScriptsPanel {
                                     })
                                     .border_1()
                                     .border_color(rgba_hsla(palette.border_subtle))
-                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(13.0))
+                                    .font_medium()
                                     .text_color(if self.broadcast_mode {
                                         rgb_hsla(palette.warn)
                                     } else {
@@ -412,25 +416,36 @@ impl Render for ScriptsPanel {
                                 div()
                                     .id("scripts-new-btn")
                                     .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
+                                    .h(px(36.0))
+                                    .px(px(15.0))
                                     .rounded(px(RADIUS_MD))
                                     .bg(rgb_hsla(palette.accent))
                                     .hover(|s| s.bg(rgb_hsla(palette.accent_hover)))
+                                    .shadow(palette.card_shadow())
                                     .text_color(rgb_hsla(palette.on_accent))
-                                    .text_xs()
+                                    .text_size(px(14.0))
+                                    .font_semibold()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(px(6.0))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_editor(None, window, cx);
                                     }))
-                                    .child(Icon::new(IconName::Plus))
+                                    .child(Icon::new(IconName::Plus).w(px(15.0)).h(px(15.0)))
                                     .child(SharedString::from(add_label)),
                             ),
                     ),
             )
-            .child(Input::new(&self.search_input))
+            .child(
+                Input::new(&self.search_input)
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .text_color(rgb_hsla(palette.text_muted)),
+                    )
+                    .h(px(36.0)),
+            )
             .child(cat_strip);
 
         // Broadcast confirmation banner
@@ -693,7 +708,7 @@ impl Render for ScriptsPanel {
                     div()
                         .id(("script-card", script_id.as_u128() as usize))
                         .group(group.clone())
-                        .p(px(12.0))
+                        .p(px(16.0))
                         .rounded(px(RADIUS_LG))
                         .bg(rgb_hsla(palette.bg_surface))
                         .border_1()
@@ -702,7 +717,7 @@ impl Render for ScriptsPanel {
                         .hover(|s| s.border_color(rgba_hsla(palette.border_strong)))
                         .flex()
                         .flex_col()
-                        .gap(px(7.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
@@ -712,22 +727,23 @@ impl Render for ScriptsPanel {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(8.0))
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(15.0))
                                                 .font_semibold()
                                                 .text_color(rgb_hsla(palette.text_primary))
                                                 .child(SharedString::from(script.name.clone())),
                                         )
                                         .child(
                                             div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
+                                                .px(px(8.0))
+                                                .py(px(2.0))
                                                 .rounded(px(RADIUS_PILL))
                                                 .bg(pill_bg)
                                                 .text_color(pill_fg)
-                                                .text_xs()
+                                                .text_size(px(12.5))
+                                                .font_medium()
                                                 .child(SharedString::from(script.category.clone())),
                                         ),
                                 )
@@ -735,18 +751,19 @@ impl Render for ScriptsPanel {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(6.0))
                                         .child(
                                             div()
                                                 .id(("script-insert", script_id.as_u128() as usize))
                                                 .cursor_pointer()
-                                                .px(px(8.0))
-                                                .py(px(3.0))
+                                                .px(px(12.0))
+                                                .py(px(5.0))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(rgb_hsla(palette.bg_subtle))
                                                 .border_1()
                                                 .border_color(rgba_hsla(palette.border_subtle))
-                                                .text_xs()
+                                                .text_size(px(13.0))
+                                                .font_medium()
                                                 .text_color(rgb_hsla(palette.text_primary))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
@@ -764,12 +781,14 @@ impl Render for ScriptsPanel {
                                             div()
                                                 .id(("script-run", script_id.as_u128() as usize))
                                                 .cursor_pointer()
-                                                .px(px(8.0))
-                                                .py(px(3.0))
+                                                .px(px(12.0))
+                                                .py(px(5.0))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(rgb_hsla(palette.accent))
+                                                .hover(|s| s.bg(rgb_hsla(palette.accent_hover)))
                                                 .text_color(rgb_hsla(palette.on_accent))
-                                                .text_xs()
+                                                .text_size(px(13.0))
+                                                .font_semibold()
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.trigger_script(
@@ -786,7 +805,7 @@ impl Render for ScriptsPanel {
                                             div()
                                                 .id(("script-edit", script_id.as_u128() as usize))
                                                 .cursor_pointer()
-                                                .p(px(4.0))
+                                                .p(px(5.0))
                                                 .rounded(px(RADIUS_SM))
                                                 .opacity(0.0)
                                                 .group_hover(group.clone(), |s| s.opacity(1.0))
@@ -800,13 +819,17 @@ impl Render for ScriptsPanel {
                                                         );
                                                     },
                                                 ))
-                                                .child(Icon::new(IconName::Pencil)),
+                                                .child(
+                                                    Icon::new(IconName::Pencil)
+                                                        .w(px(15.0))
+                                                        .h(px(15.0)),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .id(("script-del", script_id.as_u128() as usize))
                                                 .cursor_pointer()
-                                                .p(px(4.0))
+                                                .p(px(5.0))
                                                 .rounded(px(RADIUS_SM))
                                                 .opacity(0.0)
                                                 .group_hover(group, |s| s.opacity(1.0))
@@ -817,19 +840,23 @@ impl Render for ScriptsPanel {
                                                     });
                                                     cx.notify();
                                                 }))
-                                                .child(Icon::new(IconName::Delete)),
+                                                .child(
+                                                    Icon::new(IconName::Delete)
+                                                        .w(px(15.0))
+                                                        .h(px(15.0)),
+                                                ),
                                         ),
                                 ),
                         )
                         .child(
                             div()
-                                .px(px(9.0))
-                                .py(px(6.0))
+                                .px(px(12.0))
+                                .py(px(9.0))
                                 .rounded(px(RADIUS_SM))
                                 .bg(rgba_hsla(palette.bg_inset))
                                 .border_1()
                                 .border_color(rgba_hsla(palette.border_subtle))
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .text_color(rgb_hsla(palette.text_secondary))
                                 .child(SharedString::from(script.body.clone())),
                         ),
@@ -864,13 +891,14 @@ fn category_pill(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(9.0))
-        .py(px(3.0))
+        .px(px(12.0))
+        .py(px(4.0))
         .rounded(px(RADIUS_PILL))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_xs()
+        .text_size(px(13.0))
+        .font_medium()
         .text_color(fg)
         .on_click(on_click)
         .child(SharedString::from(label))

@@ -3,23 +3,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::base::StyledExt;
-use gpui_kit::component::Icon;
-use gpui_kit::component::dock::{
-    DockArea, DockLayout, DockPlacement, DockSkin, PanelHandle, PanelStyle,
-};
+use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle, PanelStyle};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, WeakEntity, Window, div, img, px,
+    KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
+    Window, div, px,
 };
 use terratty_core::{HostProfile, Locale, SecretString, SharedRuntime, TagColor, ThemeMode};
 use terratty_ssh::HostKeyDecision;
 use uuid::Uuid;
 
-use crate::assets::brand_logo_image;
 use crate::chrome::render_titlebar;
 use crate::forward_view::{ForwardPanel, ForwardPanelEvent};
 use crate::modals::{
@@ -29,36 +23,67 @@ use crate::modals::{
 use crate::monitor_view::MonitorPanel;
 use crate::scripts_view::{ScriptDispatchEvent, ScriptsPanel};
 use crate::sftp_view::{SftpPanel, SftpPanelEvent};
-use crate::sidebar::render_sidebar;
-use crate::state::{AppState, SshUiPrompt, StartupPanel};
+use crate::state::{AppState, KnownHostRecord, SshUiPrompt, StartupPanel, parse_quick_connect_ssh};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
-use crate::theme::{
-    RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, WarmPalette, apply_warm_theme,
-    rgb_hsla, rgba_hsla,
-};
+use crate::theme::{RADIUS_MD, RADIUS_PILL, WarmPalette, apply_warm_theme, rgb_hsla, rgba_hsla};
+use crate::vaults_view::render_vaults_view;
 
-/// Main desktop workspace shell composing TitleBar, Host Vault Sidebar, `DockArea`,
-/// Welcome empty state, floating modals, and warm inverted toast notifications.
-pub struct WorkspaceView {
-    pub app_state: Entity<AppState>,
+/// Top-level workspace tab in the unified browser-style tab bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopTab {
+    Vaults,
+    Sftp,
+    Terminal(Uuid),
+}
+
+/// Active left-rail section inside the `Vaults` home tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultSection {
+    Hosts,
+    Monitor,
+    Forwards,
+    Scripts,
+    KnownHosts,
+}
+
+/// Host display layout mode on the `Vaults -> Hosts` page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostViewMode {
+    Grid,
+    List,
+}
+
+/// Live terminal tab owning a dedicated `DockArea` (supporting splits within the tab).
+pub struct TerminalTabSession {
+    pub id: Uuid,
+    pub title: String,
+    pub host_id: Option<Uuid>,
     pub dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
-    pub sidebar_search_input: Entity<InputState>,
+    pub panes: Vec<WeakEntity<TerminalView>>,
+}
+
+/// Main desktop workspace shell composing the unified Top Tab Bar, Netcatty-inspired `Vaults`
+/// home workspace, full-viewport `SFTP` tab, live split-capable `Terminal` tabs, floating modals,
+/// and warm inverted toast notifications.
+pub struct WorkspaceView {
+    pub app_state: Entity<AppState>,
+    pub active_tab: TopTab,
+    pub vault_section: VaultSection,
+    pub host_view_mode: HostViewMode,
+    pub host_search_input: Entity<InputState>,
+    pub known_hosts_search_input: Entity<InputState>,
     pub selected_tag_filter: Option<TagColor>,
     pub selected_host_id: Option<Uuid>,
-    pub sftp_open: bool,
-    pub forwards_open: bool,
-    pub scripts_open: bool,
-    pub monitor_open: bool,
+    pub terminal_tabs: Vec<TerminalTabSession>,
     pub active_modal: Option<ActiveModal>,
     pub toast_message: Option<String>,
     pending_prompts: VecDeque<SshUiPrompt>,
     focus_handle: FocusHandle,
-    terminal_panes: Vec<WeakEntity<TerminalView>>,
-    sftp_panel: Entity<SftpPanel>,
-    forward_panel: Entity<ForwardPanel>,
-    scripts_panel: Entity<ScriptsPanel>,
-    monitor_panel: Entity<MonitorPanel>,
+    pub sftp_panel: Entity<SftpPanel>,
+    pub forward_panel: Entity<ForwardPanel>,
+    pub scripts_panel: Entity<ScriptsPanel>,
+    pub monitor_panel: Entity<MonitorPanel>,
     _rss_task: Task<()>,
     _prompt_tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -66,20 +91,32 @@ pub struct WorkspaceView {
 
 impl WorkspaceView {
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (dock_area, dock_skin) = DockSkin::dock_area("main_workspace", Some(1), window, cx);
-        dock_skin.set_panel_style(PanelStyle::TabBar, cx);
-        dock_skin.set_close_button_visible(true, cx);
-        dock_skin.set_collapsed_tab_bar_visible(false, cx);
+        let (host_search_ph, kh_search_ph) = {
+            let i18n = app_state.read(cx).i18n;
+            (
+                i18n.t("hosts.search_placeholder").to_string(),
+                i18n.t("known_hosts.search_placeholder").to_string(),
+            )
+        };
 
-        let search_placeholder = app_state
-            .read(cx)
-            .i18n
-            .t("sidebar.search_placeholder")
-            .to_string();
-        let sidebar_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder));
-        let search_sub = cx.subscribe_in(
-            &sidebar_search_input,
+        let host_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(host_search_ph));
+        let host_search_sub = cx.subscribe_in(
+            &host_search_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    this.trigger_host_quick_connect(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let known_hosts_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(kh_search_ph));
+        let kh_search_sub = cx.subscribe_in(
+            &known_hosts_search_input,
             window,
             |_this, _input, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -93,10 +130,11 @@ impl WorkspaceView {
         let scripts_panel = cx.new(|cx| ScriptsPanel::new(app_state.clone(), window, cx));
         let monitor_panel = cx.new(|cx| MonitorPanel::new(app_state.clone(), cx));
 
-        let scripts_sub = cx.subscribe(
+        let scripts_sub = cx.subscribe_in(
             &scripts_panel,
-            |this, _panel, event: &ScriptDispatchEvent, cx| {
-                this.dispatch_script(event, cx);
+            window,
+            |this, _panel, event: &ScriptDispatchEvent, window, cx| {
+                this.dispatch_script(event, window, cx);
             },
         );
         let sftp_sub = cx.subscribe_in(
@@ -183,8 +221,7 @@ impl WorkspaceView {
             prompt_tasks.push(auth_task);
         }
 
-        // Initial post-Metal-init RSS refresh (~1.2s) unconditionally so the titlebar badge
-        // reflects true memory immediately, then low-cadence (3s) updates only while active.
+        // Initial post-Metal-init RSS refresh (~1.2s), then low-cadence (3s) updates only while active.
         let rss_task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1200))
@@ -219,22 +256,21 @@ impl WorkspaceView {
             let st = app_state.read(cx);
             (st.demo_workspace, st.startup_panel)
         };
+
         let mut view = Self {
             app_state,
-            dock_area,
-            _dock_skin: dock_skin,
-            sidebar_search_input,
+            active_tab: TopTab::Vaults,
+            vault_section: VaultSection::Hosts,
+            host_view_mode: HostViewMode::Grid,
+            host_search_input,
+            known_hosts_search_input,
             selected_tag_filter: None,
             selected_host_id: None,
-            sftp_open: false,
-            forwards_open: false,
-            scripts_open: false,
-            monitor_open: false,
+            terminal_tabs: Vec::new(),
             active_modal: None,
             toast_message: None,
             pending_prompts: VecDeque::new(),
             focus_handle: cx.focus_handle(),
-            terminal_panes: Vec::new(),
             sftp_panel,
             forward_panel,
             scripts_panel,
@@ -242,7 +278,8 @@ impl WorkspaceView {
             _rss_task: rss_task,
             _prompt_tasks: prompt_tasks,
             _subscriptions: vec![
-                search_sub,
+                host_search_sub,
+                kh_search_sub,
                 scripts_sub,
                 sftp_sub,
                 forward_sub,
@@ -251,7 +288,8 @@ impl WorkspaceView {
         };
 
         if demo_workspace {
-            view.open_local_terminal(window, cx);
+            // Keep one live local terminal tab present in the top tab bar while showcasing Vaults.
+            view.open_local_terminal_with_focus(false, window, cx);
         }
         if let Some(panel) = startup_panel {
             view.open_startup_panel(panel, window, cx);
@@ -267,24 +305,18 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match panel {
-            StartupPanel::Sftp => {
-                if !self.sftp_open {
-                    self.toggle_sftp_panel(window, cx);
-                }
+            StartupPanel::Sftp => self.select_top_tab(TopTab::Sftp, window, cx),
+            StartupPanel::Forwards => self.select_vault_section(VaultSection::Forwards, window, cx),
+            StartupPanel::Scripts => self.select_vault_section(VaultSection::Scripts, window, cx),
+            StartupPanel::Monitor => self.select_vault_section(VaultSection::Monitor, window, cx),
+            StartupPanel::KnownHosts => {
+                self.select_vault_section(VaultSection::KnownHosts, window, cx)
             }
-            StartupPanel::Forwards => {
-                if !self.forwards_open {
-                    self.toggle_forwards_panel(window, cx);
-                }
-            }
-            StartupPanel::Scripts => {
-                if !self.scripts_open {
-                    self.toggle_scripts_panel(window, cx);
-                }
-            }
-            StartupPanel::Monitor => {
-                if !self.monitor_open {
-                    self.toggle_monitor_panel(window, cx);
+            StartupPanel::Terminal => {
+                if let Some(first_id) = self.terminal_tabs.first().map(|t| t.id) {
+                    self.select_top_tab(TopTab::Terminal(first_id), window, cx);
+                } else {
+                    self.open_local_terminal(window, cx);
                 }
             }
             StartupPanel::Settings => self.open_settings_modal(window, cx),
@@ -292,13 +324,81 @@ impl WorkspaceView {
         }
     }
 
+    pub fn select_top_tab(&mut self, tab: TopTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        self.sync_panel_visibility(cx);
+        match tab {
+            TopTab::Sftp => {
+                self.sftp_panel
+                    .update(cx, |sftp, cx| sftp.sync_from_active_session(window, cx));
+            }
+            TopTab::Terminal(tab_id) => {
+                if let Some(session) = self.terminal_tabs.iter().find(|t| t.id == tab_id)
+                    && let Some(pane) = session.panes.iter().rev().find_map(WeakEntity::upgrade)
+                {
+                    let focus = pane.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }
+            TopTab::Vaults => {}
+        }
+        cx.notify();
+    }
+
+    pub fn select_vault_section(
+        &mut self,
+        section: VaultSection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_tab = TopTab::Vaults;
+        self.vault_section = section;
+        self.sync_panel_visibility(cx);
+        cx.notify();
+    }
+
+    fn sync_panel_visibility(&mut self, cx: &mut Context<Self>) {
+        let monitor_visible =
+            self.active_tab == TopTab::Vaults && self.vault_section == VaultSection::Monitor;
+        let forwards_visible =
+            self.active_tab == TopTab::Vaults && self.vault_section == VaultSection::Forwards;
+        self.monitor_panel
+            .update(cx, |m, cx| m.set_drawer_open(monitor_visible, cx));
+        self.forward_panel
+            .update(cx, |f, cx| f.set_drawer_open(forwards_visible, cx));
+    }
+
+    pub fn toggle_sftp_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == TopTab::Sftp {
+            self.select_top_tab(TopTab::Vaults, window, cx);
+        } else {
+            self.select_top_tab(TopTab::Sftp, window, cx);
+        }
+    }
+
+    pub fn toggle_monitor_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_vault_section(VaultSection::Monitor, window, cx);
+    }
+
     pub fn open_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_local_terminal_with_focus(true, window, cx);
+    }
+
+    fn open_local_terminal_with_focus(
+        &mut self,
+        switch_to_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let term = cx.new(|cx| TerminalView::new_local(self.app_state.clone(), window, cx));
-        self.mount_terminal_panel(term, window, cx);
+        let title = term.read(cx).status_summary().0;
+        self.spawn_terminal_tab(title, None, term, switch_to_tab, window, cx);
     }
 
     /// Connect to a saved or quick-connect SSH host using live multiplexed `terratty-ssh`.
     pub fn connect_host(&mut self, host: HostProfile, window: &mut Window, cx: &mut Context<Self>) {
+        let title = host.name.clone();
+        let host_id = host.id;
         let term = cx.new(|cx| TerminalView::new_ssh(host, self.app_state.clone(), window, cx));
         let term_sub = cx.subscribe_in(
             &term,
@@ -307,7 +407,7 @@ impl WorkspaceView {
                 TerminalViewEvent::Connected | TerminalViewEvent::Focused => {
                     this.monitor_panel
                         .update(cx, |m, cx| m.sync_active_session(cx));
-                    if this.sftp_open {
+                    if this.active_tab == TopTab::Sftp {
                         this.sftp_panel
                             .update(cx, |s, cx| s.sync_from_active_session(window, cx));
                     }
@@ -321,47 +421,132 @@ impl WorkspaceView {
             },
         );
         self._subscriptions.push(term_sub);
-        self.mount_terminal_panel(term, window, cx);
+        self.spawn_terminal_tab(title, Some(host_id), term, true, window, cx);
     }
 
-    /// Open the SFTP bottom drawer and immediately attach/connect to the selected vault host.
+    /// Handle pressing Enter or clicking Connect on the Hosts home quick-connect bar.
+    pub fn trigger_host_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.host_search_input.read(cx).value().trim().to_string();
+        if let Some(profile) = parse_quick_connect_ssh(&raw) {
+            self.host_search_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+            self.connect_host(profile, window, cx);
+            return;
+        }
+
+        let target_host = {
+            let state = self.app_state.read(cx);
+            if raw.is_empty() {
+                self.selected_host_id
+                    .and_then(|id| state.hosts.iter().find(|h| h.id == id))
+                    .or_else(|| state.hosts.first())
+                    .cloned()
+            } else {
+                let needle = raw.to_ascii_lowercase();
+                state
+                    .hosts
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(&raw))
+                    .or_else(|| {
+                        state.hosts.iter().find(|h| {
+                            h.name.to_ascii_lowercase().contains(&needle)
+                                || h.hostname.to_ascii_lowercase().contains(&needle)
+                        })
+                    })
+                    .cloned()
+            }
+        };
+
+        if let Some(host) = target_host {
+            self.connect_host(host, window, cx);
+        } else {
+            self.show_toast(
+                self.app_state
+                    .read(cx)
+                    .i18n
+                    .t("palette.no_results")
+                    .to_string(),
+                cx,
+            );
+        }
+    }
+
+    /// Switch to the full-viewport `SFTP` tab and connect to the selected vault host.
     pub fn open_sftp_for_host(
         &mut self,
         host_id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sftp_open {
-            self.toggle_sftp_panel(window, cx);
-        }
+        self.select_top_tab(TopTab::Sftp, window, cx);
         self.sftp_panel
             .update(cx, |sftp, cx| sftp.connect_host(host_id, window, cx));
         cx.notify();
     }
 
-    fn mount_terminal_panel(
+    fn spawn_terminal_tab(
         &mut self,
+        title: String,
+        host_id: Option<Uuid>,
         term: Entity<TerminalView>,
+        switch_to_tab: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prune_closed_terminals();
-        self.terminal_panes.push(term.downgrade());
+        let tab_id = Uuid::new_v4();
+        let dock_key = SharedString::from(format!("term_tab_{tab_id}"));
+        let (dock_area, dock_skin) = DockSkin::dock_area(dock_key, Some(1), window, cx);
+        dock_skin.set_panel_style(PanelStyle::TabBar, cx);
+        dock_skin.set_close_button_visible(true, cx);
+        dock_skin.set_collapsed_tab_bar_visible(false, cx);
+
         let handle: Arc<dyn gpui_kit::component::dock::BasePanelView> =
             Arc::new(PanelHandle::new(term.clone()));
-
-        let center_empty = self.dock_area.read(cx).is_empty(DockPlacement::Center, cx);
-        self.dock_area.update(cx, |area, cx| {
-            if center_empty {
-                let layout = DockLayout::tabs().panel_view(handle, cx);
-                area.set_center(layout, window, cx);
-            } else {
-                area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            }
+        dock_area.update(cx, |area, cx| {
+            let layout = DockLayout::tabs().panel_view(handle, cx);
+            area.set_center(layout, window, cx);
         });
-        let focus = term.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+
+        self.terminal_tabs.push(TerminalTabSession {
+            id: tab_id,
+            title,
+            host_id,
+            dock_area,
+            _dock_skin: dock_skin,
+            panes: vec![term.downgrade()],
+        });
+
+        if switch_to_tab {
+            self.active_tab = TopTab::Terminal(tab_id);
+            self.sync_panel_visibility(cx);
+            let focus = term.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         cx.notify();
+    }
+
+    pub fn close_terminal_tab(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.terminal_tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        self.terminal_tabs.remove(pos);
+        if self.active_tab == TopTab::Terminal(tab_id) {
+            let next_tab = if !self.terminal_tabs.is_empty() {
+                let next_idx = pos.min(self.terminal_tabs.len() - 1);
+                TopTab::Terminal(self.terminal_tabs[next_idx].id)
+            } else {
+                TopTab::Vaults
+            };
+            self.select_top_tab(next_tab, window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn split_active_horizontal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -373,14 +558,19 @@ impl WorkspaceView {
     }
 
     fn split_workspace(&mut self, horizontal: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.prune_closed_terminals();
+        let TopTab::Terminal(tab_id) = self.active_tab else {
+            self.open_local_terminal(window, cx);
+            return;
+        };
+        let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        tab.panes.retain(|w| w.upgrade().is_some());
+
         let new_term = cx.new(|cx| TerminalView::new_local(self.app_state.clone(), window, cx));
-        let existing_live: Vec<Entity<TerminalView>> = self
-            .terminal_panes
-            .iter()
-            .filter_map(WeakEntity::upgrade)
-            .collect();
-        self.terminal_panes.push(new_term.downgrade());
+        let existing_live: Vec<Entity<TerminalView>> =
+            tab.panes.iter().filter_map(WeakEntity::upgrade).collect();
+        tab.panes.push(new_term.downgrade());
 
         let new_handle: Arc<dyn gpui_kit::component::dock::BasePanelView> =
             Arc::new(PanelHandle::new(new_term.clone()));
@@ -397,11 +587,11 @@ impl WorkspaceView {
                     .child(DockLayout::tabs().panel_view(first_handle, cx), None)
                     .child(DockLayout::tabs().panel_view(new_handle, cx), None)
             };
-            self.dock_area.update(cx, |area, cx| {
+            tab.dock_area.update(cx, |area, cx| {
                 area.set_center(layout, window, cx);
             });
         } else {
-            self.dock_area.update(cx, |area, cx| {
+            tab.dock_area.update(cx, |area, cx| {
                 let layout = DockLayout::tabs().panel_view(new_handle, cx);
                 area.set_center(layout, window, cx);
             });
@@ -410,95 +600,6 @@ impl WorkspaceView {
         let focus = new_term.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
-    }
-
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |st, _| {
-            st.settings.sidebar_collapsed = !st.settings.sidebar_collapsed;
-            let _ = st.save_settings();
-        });
-        cx.notify();
-    }
-
-    pub fn toggle_sftp_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sftp_open = !self.sftp_open;
-        if self.sftp_open {
-            let handle: Arc<dyn gpui_kit::component::dock::BasePanelView> =
-                Arc::new(PanelHandle::new(self.sftp_panel.clone()));
-            self.dock_area.update(cx, |area, cx| {
-                let layout = DockLayout::tabs().panel_view(handle, cx);
-                area.set_dock(DockPlacement::Bottom, layout, window, cx);
-                area.set_dock_size(DockPlacement::Bottom, px(320.0), window, cx);
-            });
-            self.sftp_panel
-                .update(cx, |sftp, cx| sftp.sync_from_active_session(window, cx));
-        } else {
-            self.dock_area.update(cx, |area, cx| {
-                area.remove_dock(DockPlacement::Bottom, window, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    pub fn toggle_forwards_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.forwards_open = !self.forwards_open;
-        let open = self.forwards_open;
-        self.forward_panel
-            .update(cx, |f, cx| f.set_drawer_open(open, cx));
-        self.sync_right_dock(window, cx);
-        cx.notify();
-    }
-
-    pub fn toggle_scripts_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.scripts_open = !self.scripts_open;
-        self.sync_right_dock(window, cx);
-        cx.notify();
-    }
-
-    pub fn toggle_monitor_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.monitor_open = !self.monitor_open;
-        let open = self.monitor_open;
-        self.monitor_panel
-            .update(cx, |m, cx| m.set_drawer_open(open, cx));
-        self.sync_right_dock(window, cx);
-        cx.notify();
-    }
-
-    fn sync_right_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut tabs = DockLayout::tabs();
-        let mut count = 0usize;
-        if self.monitor_open {
-            let h: Arc<dyn gpui_kit::component::dock::BasePanelView> =
-                Arc::new(PanelHandle::new(self.monitor_panel.clone()));
-            tabs = tabs.panel_view(h, cx);
-            count += 1;
-        }
-        if self.scripts_open {
-            let h: Arc<dyn gpui_kit::component::dock::BasePanelView> =
-                Arc::new(PanelHandle::new(self.scripts_panel.clone()));
-            tabs = tabs.panel_view(h, cx);
-            count += 1;
-        }
-        if self.forwards_open {
-            let h: Arc<dyn gpui_kit::component::dock::BasePanelView> =
-                Arc::new(PanelHandle::new(self.forward_panel.clone()));
-            tabs = tabs.panel_view(h, cx);
-            count += 1;
-        }
-
-        self.dock_area.update(cx, |area, cx| {
-            if count == 0 {
-                area.remove_dock(DockPlacement::Right, window, cx);
-            } else {
-                area.set_dock(
-                    DockPlacement::Right,
-                    tabs.active_index(count - 1),
-                    window,
-                    cx,
-                );
-                area.set_dock_size(DockPlacement::Right, px(360.0), window, cx);
-            }
-        });
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -598,6 +699,17 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub fn delete_known_host_record(&mut self, record: KnownHostRecord, cx: &mut Context<Self>) {
+        let res = self
+            .app_state
+            .update(cx, |st, _| st.delete_known_host_record(&record));
+        match res {
+            Ok(true) => self.show_toast(format!("Removed {}", record.host_pattern), cx),
+            Ok(false) => cx.notify(),
+            Err(err) => self.show_toast(format!("Failed to remove key: {err}"), cx),
+        }
+    }
+
     pub fn open_ssh_import_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.active_modal = Some(ActiveModal::SshConfigImport(SshImportModal::load_default()));
         cx.notify();
@@ -613,8 +725,7 @@ impl WorkspaceView {
                 if !modal.selected.contains(&entry.alias) {
                     continue;
                 }
-                let host_id = entry.profile.id;
-                if st.upsert_host(entry.profile).is_ok() {
+                if let Ok(host_id) = st.upsert_imported_host(entry.profile) {
                     imported_count += 1;
                     for fwd in entry.forwards {
                         let _ = st.upsert_forward(fwd.into_rule(host_id));
@@ -642,7 +753,7 @@ impl WorkspaceView {
             .value()
             .trim()
             .parse::<f32>()
-            .unwrap_or(13.5)
+            .unwrap_or(14.0)
             .clamp(10.0, 24.0);
         let scrollback = modal
             .scrollback_input
@@ -852,33 +963,45 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn dispatch_script(&mut self, event: &ScriptDispatchEvent, cx: &mut Context<Self>) {
-        self.prune_closed_terminals();
-        let live: Vec<Entity<TerminalView>> = self
-            .terminal_panes
+    fn dispatch_script(
+        &mut self,
+        event: &ScriptDispatchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in &mut self.terminal_tabs {
+            tab.panes.retain(|w| w.upgrade().is_some());
+        }
+        let all_live: Vec<(Uuid, Entity<TerminalView>)> = self
+            .terminal_tabs
             .iter()
-            .filter_map(WeakEntity::upgrade)
+            .flat_map(|t| {
+                t.panes
+                    .iter()
+                    .filter_map(WeakEntity::upgrade)
+                    .map(move |p| (t.id, p))
+            })
             .collect();
-        if live.is_empty() {
+
+        if all_live.is_empty() {
             self.show_toast("Open a terminal tab first".to_string(), cx);
             return;
         }
+
         if event.broadcast {
-            for pane in live {
+            for (_, pane) in all_live {
                 pane.update(cx, |view, cx| {
                     view.send_text(&event.command, event.execute, cx);
                 });
             }
             self.show_toast("Broadcasted script to all active panes".to_string(), cx);
-        } else if let Some(target) = live.last() {
+        } else if let Some((tab_id, target)) = all_live.last() {
+            let target_tab_id = *tab_id;
             target.update(cx, |view, cx| {
                 view.send_text(&event.command, event.execute, cx);
             });
+            self.select_top_tab(TopTab::Terminal(target_tab_id), window, cx);
         }
-    }
-
-    fn prune_closed_terminals(&mut self) {
-        self.terminal_panes.retain(|weak| weak.upgrade().is_some());
     }
 
     fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
@@ -922,8 +1045,20 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("b") {
-            self.toggle_sidebar(cx);
+        if cmd && ks.key.eq_ignore_ascii_case("w") {
+            if let TopTab::Terminal(tab_id) = self.active_tab {
+                self.close_terminal_tab(tab_id, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if cmd && ks.key == "1" {
+            self.select_top_tab(TopTab::Vaults, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if cmd && ks.key == "2" {
+            self.select_top_tab(TopTab::Sftp, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -943,18 +1078,20 @@ impl WorkspaceView {
         }
     }
 
-    fn render_status_bar(&self, palette: WarmPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_status_bar(
+        &self,
+        tab: &TerminalTabSession,
+        palette: WarmPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let i18n = self.app_state.read(cx).i18n;
-        let live_panes: Vec<Entity<TerminalView>> = self
-            .terminal_panes
-            .iter()
-            .filter_map(WeakEntity::upgrade)
-            .collect();
+        let live_panes: Vec<Entity<TerminalView>> =
+            tab.panes.iter().filter_map(WeakEntity::upgrade).collect();
         let pane_count = live_panes.len();
         let (session_label, (cols, rows), is_live) = live_panes
             .last()
             .map(|p| p.read(cx).status_summary())
-            .unwrap_or_else(|| (i18n.t("app.name").to_string(), (0, 0), false));
+            .unwrap_or_else(|| (tab.title.clone(), (0, 0), false));
 
         let pane_word = if pane_count == 1 {
             i18n.t("status.pane")
@@ -982,17 +1119,17 @@ impl WorkspaceView {
         };
 
         div()
-            .h(px(26.0))
+            .h(px(28.0))
             .w_full()
             .flex_shrink_0()
-            .px(px(12.0))
+            .px(px(14.0))
             .bg(rgb_hsla(palette.bg_chrome))
             .border_t_1()
             .border_color(rgba_hsla(palette.border_subtle))
             .flex()
             .items_center()
             .justify_between()
-            .text_xs()
+            .text_size(px(12.5))
             .child(
                 div()
                     .flex()
@@ -1006,8 +1143,8 @@ impl WorkspaceView {
                             .text_color(rgb_hsla(palette.text_primary))
                             .child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
+                                    .w(px(7.0))
+                                    .h(px(7.0))
                                     .rounded(px(RADIUS_PILL))
                                     .bg(dot_color),
                             )
@@ -1023,217 +1160,12 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .text_color(rgb_hsla(palette.text_muted))
                     .child(SharedString::from(format!(
                         "{mod_key}+F {find_hint}  |  {mod_key}+K {quick_label}"
                     )))
                     .child(SharedString::from(format!("{pane_count} {pane_word}"))),
-            )
-    }
-
-    fn render_welcome(&self, palette: WarmPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.app_state.read(cx);
-        let i18n = state.i18n;
-        let rss = state.rss_compact();
-
-        let eyebrow = i18n.t("welcome.eyebrow").to_string();
-        let title = i18n.t("welcome.title").to_string();
-        let subtitle = i18n.t("welcome.subtitle").to_string();
-        let local_title = i18n.t("welcome.new_local").to_string();
-        let local_desc = i18n.t("welcome.new_local_desc").to_string();
-        let host_title = i18n.t("welcome.add_host").to_string();
-        let host_desc = i18n.t("welcome.add_host_desc").to_string();
-        let import_title = i18n.t("welcome.import_ssh").to_string();
-        let import_desc = i18n.t("welcome.import_ssh_desc").to_string();
-        let mem_title = i18n.t("welcome.memory_card_title").to_string();
-        let mem_desc = i18n.t("welcome.memory_card_desc").to_string();
-        let mem_current = i18n.t("welcome.memory_current").to_string();
-        let mem_target = i18n.t("welcome.memory_target").to_string();
-        let (peach_bg, peach_fg) = palette.tag_pair_hsla(TagColor::Peach);
-        let brand_logo = brand_logo_image(cx);
-        let mod_key = if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl"
-        };
-
-        div()
-            .flex_1()
-            .size_full()
-            .bg(rgb_hsla(palette.bg_canvas))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(28.0))
-            .child(
-                div()
-                    .w(px(660.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.0))
-                    // Brand Hero Lockup (Light-Tile TerraTTY forged >_ emblem + typography)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(16.0))
-                            .child(
-                                div()
-                                    .w(px(56.0))
-                                    .h(px(56.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(14.0))
-                                    .shadow(palette.card_shadow())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .children(
-                                        brand_logo.map(|logo| img(logo).w(px(56.0)).h(px(56.0))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_xl()
-                                                    .font_semibold()
-                                                    .text_color(rgb_hsla(palette.text_primary))
-                                                    .child("TerraTTY"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(8.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(RADIUS_PILL))
-                                                    .bg(peach_bg)
-                                                    .text_color(peach_fg)
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .child(SharedString::from(eyebrow)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb_hsla(palette.text_primary))
-                                            .child(SharedString::from(title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb_hsla(palette.text_secondary))
-                                            .child(SharedString::from(subtitle)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(12.0))
-                            .child(welcome_card(
-                                "welcome-new-local",
-                                IconName::SquareTerminal,
-                                TagColor::Sand,
-                                local_title,
-                                local_desc,
-                                format!("{mod_key}+T"),
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_local_terminal(window, cx);
-                                }),
-                            ))
-                            .child(welcome_card(
-                                "welcome-add-host",
-                                IconName::Server,
-                                TagColor::Rose,
-                                host_title,
-                                host_desc,
-                                format!("{mod_key}+N"),
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_host_editor(None, window, cx);
-                                }),
-                            ))
-                            .child(welcome_card(
-                                "welcome-import-ssh",
-                                IconName::Download,
-                                TagColor::Sky,
-                                import_title,
-                                import_desc,
-                                format!("{mod_key}+I"),
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_ssh_import_modal(window, cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .p(px(16.0))
-                            .rounded(px(RADIUS_CARD))
-                            .bg(rgb_hsla(palette.bg_surface))
-                            .border_1()
-                            .border_color(rgba_hsla(palette.border_subtle))
-                            .shadow(palette.card_shadow())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(rgb_hsla(palette.text_primary))
-                                            .child(SharedString::from(mem_title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb_hsla(palette.text_muted))
-                                            .child(SharedString::from(mem_desc)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_end()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .px(px(10.0))
-                                            .py(px(3.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(rgb_hsla(palette.ok_soft))
-                                            .text_color(rgb_hsla(palette.ok))
-                                            .text_xs()
-                                            .font_medium()
-                                            .child(SharedString::from(format!(
-                                                "{mem_current}: {rss}"
-                                            ))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb_hsla(palette.text_muted))
-                                            .child(SharedString::from(mem_target)),
-                                    ),
-                            ),
-                    ),
             )
     }
 }
@@ -1250,31 +1182,7 @@ impl Render for WorkspaceView {
             window.appearance(),
             gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
         );
-        let state = self.app_state.read(cx);
-        let palette = state.palette(system_dark);
-        let sidebar_visible = !state.settings.sidebar_collapsed;
-
-        let center_empty = self.dock_area.read(cx).is_empty(DockPlacement::Center, cx);
-        let any_dock_open =
-            self.sftp_open || self.forwards_open || self.scripts_open || self.monitor_open;
-
-        let mut body = div().flex().flex_1().min_h_0().w_full();
-        if sidebar_visible {
-            body = body.child(render_sidebar(self, palette, cx));
-        }
-
-        if center_empty && !any_dock_open {
-            body = body.child(self.render_welcome(palette, cx));
-        } else {
-            body = body.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .bg(rgb_hsla(palette.bg_canvas))
-                    .child(self.dock_area.clone()),
-            );
-        }
+        let palette = self.app_state.read(cx).palette(system_dark);
 
         let mut root = div()
             .id("workspace-root")
@@ -1286,11 +1194,54 @@ impl Render for WorkspaceView {
             .text_color(rgb_hsla(palette.text_primary))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_global_key))
-            .child(render_titlebar(self, palette, cx))
-            .child(body);
+            .child(render_titlebar(self, palette, cx));
 
-        if !(center_empty && !any_dock_open) {
-            root = root.child(self.render_status_bar(palette, cx));
+        match self.active_tab {
+            TopTab::Vaults => {
+                root = root.child(render_vaults_view(self, window, palette, cx));
+            }
+            TopTab::Sftp => {
+                root = root.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(rgb_hsla(palette.bg_canvas))
+                        .child(self.sftp_panel.clone()),
+                );
+            }
+            TopTab::Terminal(tab_id) => {
+                if let Some(tab_idx) = self.terminal_tabs.iter().position(|t| t.id == tab_id) {
+                    let live_panes: Vec<Entity<TerminalView>> = self.terminal_tabs[tab_idx]
+                        .panes
+                        .iter()
+                        .filter_map(WeakEntity::upgrade)
+                        .collect();
+                    let status = self.render_status_bar(&self.terminal_tabs[tab_idx], palette, cx);
+                    // Render a single-pane terminal directly to avoid any redundant nested tab bar;
+                    // switch seamlessly to DockArea when split into 2+ panes.
+                    let terminal_body = if live_panes.len() == 1 {
+                        live_panes[0].clone().into_any_element()
+                    } else {
+                        self.terminal_tabs[tab_idx]
+                            .dock_area
+                            .clone()
+                            .into_any_element()
+                    };
+                    root = root
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .bg(rgb_hsla(palette.bg_canvas))
+                                .child(terminal_body),
+                        )
+                        .child(status);
+                } else {
+                    root = root.child(render_vaults_view(self, window, palette, cx));
+                }
+            }
         }
 
         if let Some(modal) = render_active_modal(self, palette, cx) {
@@ -1301,20 +1252,20 @@ impl Render for WorkspaceView {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(34.0))
+                    .bottom(px(36.0))
                     .left_0()
                     .w_full()
                     .flex()
                     .justify_center()
                     .child(
                         div()
-                            .px(px(14.0))
-                            .py(px(8.0))
+                            .px(px(16.0))
+                            .py(px(9.0))
                             .rounded(px(RADIUS_MD))
                             .bg(rgb_hsla(palette.toast_bg))
                             .text_color(rgb_hsla(palette.toast_fg))
                             .shadow(palette.popover_shadow())
-                            .text_xs()
+                            .text_size(px(13.5))
                             .child(SharedString::from(toast.clone())),
                     ),
             );
@@ -1322,79 +1273,4 @@ impl Render for WorkspaceView {
 
         root
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn welcome_card(
-    id: &'static str,
-    icon: IconName,
-    color: TagColor,
-    title: String,
-    desc: String,
-    shortcut: String,
-    palette: WarmPalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let (tile_bg, tile_fg) = palette.tag_pair_hsla(color);
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex_1()
-        .p(px(16.0))
-        .rounded(px(RADIUS_LG))
-        .bg(rgb_hsla(palette.bg_surface))
-        .border_1()
-        .border_color(rgba_hsla(palette.border_subtle))
-        .shadow(palette.card_shadow())
-        .hover(|s| {
-            s.bg(rgb_hsla(palette.bg_subtle))
-                .border_color(rgba_hsla(palette.accent_border))
-        })
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .on_click(on_click)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .w(px(34.0))
-                        .h(px(34.0))
-                        .rounded(px(RADIUS_SM))
-                        .bg(tile_bg)
-                        .text_color(tile_fg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Icon::new(icon)),
-                )
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(rgb_hsla(palette.bg_subtle))
-                        .border_1()
-                        .border_color(rgba_hsla(palette.border_subtle))
-                        .text_xs()
-                        .text_color(rgb_hsla(palette.text_muted))
-                        .child(SharedString::from(shortcut)),
-                ),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .text_color(rgb_hsla(palette.text_primary))
-                .child(SharedString::from(title)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb_hsla(palette.text_muted))
-                .child(SharedString::from(desc)),
-        )
 }
