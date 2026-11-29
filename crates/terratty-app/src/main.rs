@@ -34,6 +34,7 @@ fn verify_engine_crates_linked() {
 
 fn main() {
     verify_engine_crates_linked();
+    terratty_core::cleanup_stale_updater_files();
     let cli = CliOptions::parse_from_env();
 
     let initial_state = AppState::initialize(&cli).expect("failed to initialize terratty state");

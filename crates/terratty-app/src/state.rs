@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use terratty_core::{
-    AppSettings, AuthMethod, CoreResult, ForwardRule, HostGroup, HostProfile, I18n,
-    KeyringSecretStore, KnownHostEntry, Locale, MemorySecretStore, MemorySnapshot, QuickScript,
-    ScriptParam, SecretStore, SecretString, SharedRuntime, TagColor, ThemeMode, Vault,
-    current_memory_snapshot,
+    AppSettings, AuthMethod, AvailableUpdate, CoreResult, ForwardRule, HostGroup, HostProfile,
+    I18n, KeyringSecretStore, KnownHostEntry, Locale, MemorySecretStore, MemorySnapshot,
+    QuickScript, ScriptParam, SecretStore, SecretString, SharedRuntime, StagedUpdate, TagColor,
+    ThemeMode, Vault, current_memory_snapshot,
 };
 use terratty_forward::ForwardManager;
 use terratty_ssh::{
@@ -92,6 +92,25 @@ pub enum SshUiPrompt {
     Auth(SshAuthPromptRequest),
 }
 
+/// Live state machine for the native signed macOS/Windows auto-updater.
+#[derive(Debug, Clone, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest_version: String,
+    },
+    Available(AvailableUpdate),
+    Downloading {
+        update: AvailableUpdate,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    ReadyToInstall(StagedUpdate),
+    Error(String),
+}
+
 /// Command-line overrides supporting reproducible audits and visual verification.
 #[derive(Debug, Clone, Default)]
 pub struct CliOptions {
@@ -173,6 +192,8 @@ pub struct AppState {
     pub active_ssh_host_id: Option<Uuid>,
     /// Shared port-forwarding supervisor (`-L`, `-R`, `-D` SOCKS5).
     pub forward_manager: Arc<ForwardManager>,
+    /// Live cross-platform auto-updater state shared by top chrome and Settings modal.
+    pub update_status: UpdateStatus,
     host_key_tx: mpsc::Sender<HostKeyPromptRequest>,
     host_key_rx: Option<mpsc::Receiver<HostKeyPromptRequest>>,
     auth_prompt_tx: mpsc::Sender<SshAuthPromptRequest>,
@@ -233,6 +254,7 @@ impl AppState {
             active_ssh_sessions: HashMap::new(),
             active_ssh_host_id: None,
             forward_manager: Arc::new(ForwardManager::new()),
+            update_status: UpdateStatus::Idle,
             host_key_tx,
             host_key_rx: Some(host_key_rx),
             auth_prompt_tx,
@@ -1008,6 +1030,6 @@ mod tests {
         assert_eq!(p3.hostname, "198.51.100.8");
         assert_eq!(p3.port, 22);
 
-        assert!(parse_quick_connect_ssh("edge-node-01").is_none());
+        assert!(parse_quick_connect_ssh("cloud-node-01").is_none());
     }
 }

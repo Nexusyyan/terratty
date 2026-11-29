@@ -46,6 +46,10 @@ argon2 = { version = "0.6", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 zeroize = { version = "1.9", features = ["derive"] }
 base64 = "0.22"
+ring = "0.17"
+sha2 = "0.10"
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "system-proxy"] }
 
 # Async, Serialization, Logging, and Utilities
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
