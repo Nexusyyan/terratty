@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="TerminalTool"
-BIN_NAME="terminal_tool"
+APP_NAME="TerraTTY"
+BIN_NAME="terratty"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -11,7 +11,7 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 echo "[build-macos-app] Building release binary (${BIN_NAME})..."
-cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p tt-app --bin "${BIN_NAME}"
+cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p terratty-app --bin "${BIN_NAME}"
 
 echo "[build-macos-app] Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"

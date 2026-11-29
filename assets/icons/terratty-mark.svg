@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none" role="img" aria-label="TerraTTY Mark">
+  <title>TerraTTY Mark</title>
+  <path d="M 236 276 L 492 512 L 236 748" stroke="currentColor" stroke-width="116" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="540" y="636" width="268" height="116" rx="58" fill="currentColor" />
+  <circle cx="676" cy="376" r="68" fill="currentColor" />
+</svg>

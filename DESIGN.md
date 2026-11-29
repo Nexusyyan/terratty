@@ -1,12 +1,26 @@
 ---
+name: "TerraTTY"
+description: "Warm, ultra-low-memory native Rust GPU SSH, SFTP, and Terminal workspace"
 preset: "04-notion-arc-warm"
 pinned: true
 accent_override: null
 ---
 
-# DESIGN.md -- `terminal_tool` Design System Specification
+# DESIGN.md -- TerraTTY (`terratty`) Design System Specification
 
-Canonical visual specification for **`terminal_tool`**, locked to `ui-style-presets` preset **`04-notion-arc-warm`** (Notion / Arc Warm). Downstream tasks and UI updates MUST follow these exact tokens, geometry, and guardrails without drifting into cool grays, pure `#000000`, or sharp technical corners.
+Canonical visual and brand specification for **TerraTTY** (`terratty`), locked to `ui-style-presets` preset **`04-notion-arc-warm`** (Notion / Arc Warm). Downstream tasks and UI updates MUST follow these exact tokens, geometry, and guardrails without drifting into cool grays, pure `#000000`, or sharp technical corners.
+
+## 0. Brand Identity & Synced Logo Surfaces
+
+- **Display Name**: `TerraTTY` (CLI / crate prefix / folder: `terratty`, Bundle ID & Keyring Service: `com.nexusyyan.terratty`)
+- **Logo Motif**: Light warm parchment squircle tile (`#fdfcfa -> #f1ebe1`, stroke `#ded5c8`) housing a forged `>_` terminal prompt chevron (`#2b2926` with `#e4dbd0` warm recessed echo), terracotta gradient underline bar (`#e55c3e -> #c63d21`), and glowing ember heartbeat dot (`#f38b6f -> #d64a2c`).
+- **Master Vector**: `assets/icons/terratty-logo.svg` (`1024x1024`) + monochrome mark `assets/icons/terratty-mark.svg`
+- **Reproducible Generator**: `scripts/generate-icons.py` (deterministic headless Chrome + `sips` + `iconutil` + stdlib PNG-in-ICO builder)
+- **Synced Surfaces**:
+  - macOS App Bundle Icon: `assets/bundle/AppIcon.icns` (`16px..1024px` retina iconset, packaged into `dist/TerraTTY.app/Contents/Resources/AppIcon.icns`)
+  - Windows Multi-Size Icon: `assets/bundle/terratty.ico` (`16, 24, 32, 48, 64, 128, 256`, embedded via `crates/terratty-app/build.rs` on Windows)
+  - In-App Retina Emblem: `assets/icons/terratty-logo-128.png` (embedded via `AppAssets`, displayed in Welcome Hero & Settings About header; never cluttered inside the macOS traffic-light TitleBar)
+  - GitHub Social Preview: `assets/social-preview.svg` + `assets/social-preview.png` (`1280x640`)
 
 ## 1. Visual World & North Star
 
@@ -161,4 +175,4 @@ The terminal canvas preserves warm paper/espresso cohesion while maintaining >= 
 2. **Hover-Reveal Calm Rule**: Secondary row-level actions in the Host Vault, SFTP file tables, and Port Forward lists remain visually hidden until hover, focus, or selection.
 3. **Calibrated Pastel Rule**: Server categories, tags, and sidebar icon tiles MUST draw exclusively from the 9 `TagColor` pairs above.
 4. **Friendly Geometry Rule**: Controls stay at `9px`-`12px` radius; cards, popovers, and modals stay at `14px`-`20px` radius; pills stay `9999px`. Never use sharp `0px`-`4px` corners or neon glow effects.
-5. **Contrast Floor**: All text pairs (UI chrome, pastel tags, terminal foreground/background) MUST maintain >= 4.5:1 WCAG AA contrast, verified by automated unit tests in `tt-app` and `tt-term`.
+5. **Contrast Floor**: All text pairs (UI chrome, pastel tags, terminal foreground/background) MUST maintain >= 4.5:1 WCAG AA contrast, verified by automated unit tests in `terratty-app` and `terratty-term`.

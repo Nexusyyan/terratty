@@ -5,17 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>TerminalTool</string>
+    <string>TerraTTY</string>
     <key>CFBundleExecutable</key>
-    <string>terminal_tool</string>
+    <string>terratty</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.nexusyyan.terminal_tool</string>
+    <string>com.nexusyyan.terratty</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>TerminalTool</string>
+    <string>TerraTTY</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

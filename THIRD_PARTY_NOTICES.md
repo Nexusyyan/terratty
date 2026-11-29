@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`terminal_tool` is dual-licensed under the [MIT License](LICENSE-MIT) and the
+`terratty` is dual-licensed under the [MIT License](LICENSE-MIT) and the
 [Apache License, Version 2.0](LICENSE-APACHE).
 
 All workspace dependencies are permissive open-source crates (MIT, Apache-2.0,
@@ -38,6 +38,6 @@ dependencies**, including the GPU UI stack (`gpui-kit` / `gpui-component` /
 
 ## License Texts
 
-Full license terms for `terminal_tool` are included in `LICENSE-MIT` and
+Full license terms for `terratty` are included in `LICENSE-MIT` and
 `LICENSE-APACHE`. Complete transitive dependency license metadata can be
 inspected locally at any time via `cargo metadata`.

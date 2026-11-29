@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/tt-core",
-    "crates/tt-pty",
-    "crates/tt-ssh",
-    "crates/tt-sftp",
-    "crates/tt-forward",
-    "crates/tt-monitor",
-    "crates/tt-term",
-    "crates/tt-app",
+    "crates/terratty-core",
+    "crates/terratty-pty",
+    "crates/terratty-ssh",
+    "crates/terratty-sftp",
+    "crates/terratty-forward",
+    "crates/terratty-monitor",
+    "crates/terratty-term",
+    "crates/terratty-app",
 ]
 
 [workspace.package]
@@ -16,17 +16,17 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Nexusyyan <71052311+Nexusyyan@users.noreply.github.com>"]
-repository = "https://github.com/Nexusyyan/terminal_tool"
+repository = "https://github.com/Nexusyyan/terratty"
 
 [workspace.dependencies]
 # Internal workspace crates
-tt-core = { path = "crates/tt-core" }
-tt-pty = { path = "crates/tt-pty" }
-tt-ssh = { path = "crates/tt-ssh" }
-tt-sftp = { path = "crates/tt-sftp" }
-tt-forward = { path = "crates/tt-forward" }
-tt-monitor = { path = "crates/tt-monitor" }
-tt-term = { path = "crates/tt-term" }
+terratty-core = { path = "crates/terratty-core" }
+terratty-pty = { path = "crates/terratty-pty" }
+terratty-ssh = { path = "crates/terratty-ssh" }
+terratty-sftp = { path = "crates/terratty-sftp" }
+terratty-forward = { path = "crates/terratty-forward" }
+terratty-monitor = { path = "crates/terratty-monitor" }
+terratty-term = { path = "crates/terratty-term" }
 
 # UI (single GPUI dependency hierarchy via gpui-kit 0.11)
 gpui-kit = { version = "0.11", default-features = false, features = ["component", "assets"] }

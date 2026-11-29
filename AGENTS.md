@@ -1,4 +1,4 @@
-# terminal_tool -- Repository Agent Guide
+# terratty -- Repository Agent Guide
 
 Cross-platform (macOS + Windows), pure-Rust, GPU-accelerated SSH, SFTP, and Local Terminal desktop workspace built on `gpui-kit`, `alacritty_terminal`, `russh`, `russh-sftp`, and `portable-pty`.
 
@@ -7,14 +7,14 @@ Cross-platform (macOS + Windows), pure-Rust, GPU-accelerated SSH, SFTP, and Loca
 - **Stack**: Rust 2024 single root Cargo Workspace (`resolver = "2"`, dual-licensed `MIT OR Apache-2.0`)
 - **UI Engine**: `gpui-kit 0.11` (`default-features = false, features = ["component", "assets"]`) -- bundles pinned `gpui-pre 0.3.14` and `gpui-component 0.11.0`
 - **Key paths**:
-  - `crates/tt-core/` -- Domain models, SQLite WAL vault (2 MB cache cap), encrypted export/import, OS Keychain secrets, `~/.ssh/config` importer, bilingual i18n, bounded Tokio runtime, process RSS reader
-  - `crates/tt-pty/` -- Cross-platform local PTY launcher (`portable-pty`)
-  - `crates/tt-ssh/` -- Async SSH 2.0 client (`russh 0.65`, `ProxyJump`, Agent/Key/Password/KbdInteractive, strict `known_hosts`)
-  - `crates/tt-sftp/` -- Multiplexed async SFTP v3 client & bounded streaming transfer queue (`russh-sftp 4.0`)
-  - `crates/tt-forward/` -- Port forwarding (`-L`, `-R`, `-D` RFC 1928 SOCKS5) with auto-reconnect
-  - `crates/tt-monitor/` -- Zero-agent multiplexed `/proc` & `sysctl` host telemetry collector
-  - `crates/tt-term/` -- Headless terminal emulator (`alacritty_terminal 0.26` + `vte 0.15`) & warm ANSI palette
-  - `crates/tt-app/` -- Native GPU desktop application (`gpui-kit`)
+  - `crates/terratty-core/` -- Domain models, SQLite WAL vault (2 MB cache cap), encrypted export/import, OS Keychain secrets, `~/.ssh/config` importer, bilingual i18n, bounded Tokio runtime, process RSS reader
+  - `crates/terratty-pty/` -- Cross-platform local PTY launcher (`portable-pty`)
+  - `crates/terratty-ssh/` -- Async SSH 2.0 client (`russh 0.65`, `ProxyJump`, Agent/Key/Password/KbdInteractive, strict `known_hosts`)
+  - `crates/terratty-sftp/` -- Multiplexed async SFTP v3 client & bounded streaming transfer queue (`russh-sftp 4.0`)
+  - `crates/terratty-forward/` -- Port forwarding (`-L`, `-R`, `-D` RFC 1928 SOCKS5) with auto-reconnect
+  - `crates/terratty-monitor/` -- Zero-agent multiplexed `/proc` & `sysctl` host telemetry collector
+  - `crates/terratty-term/` -- Headless terminal emulator (`alacritty_terminal 0.26` + `vte 0.15`) & warm ANSI palette
+  - `crates/terratty-app/` -- Native GPU desktop application (`gpui-kit`)
   - `assets/locales/{en,zh-CN}.json` -- Compile-time embedded bilingual UI copy
   - `assets/bundle/Info.plist` & `scripts/build-macos-app.sh` -- macOS `.app` packaging & ad-hoc signing
   - `DESIGN.md` -- Canonical UI design specification locked to `04-notion-arc-warm` (`pinned: true`)
@@ -33,7 +33,7 @@ cargo test --workspace
 
 # 3. Release macOS .app bundle build & signature check
 ./scripts/build-macos-app.sh
-codesign --verify --deep --strict dist/TerminalTool.app
+codesign --verify --deep --strict dist/TerraTTY.app
 ```
 
 ## Project-Specific Constraints

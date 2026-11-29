@@ -11,7 +11,7 @@
 *.db-wal
 *.sqlite
 *.sqlite3
-terminal_tool-data/
+terratty-data/
 
 # Secrets, keys, and local environment
 *.pem

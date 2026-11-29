@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and ad-hoc sign TerraTTY.app
+        run: |
+          bash scripts/build-macos-app.sh
+          mkdir -p release-artifacts
+          ditto -c -k --sequesterRsrc --keepParent dist/TerraTTY.app release-artifacts/TerraTTY-macos-arm64.zip
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terratty-macos-arm64
+          path: release-artifacts/TerraTTY-macos-arm64.zip
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows portable package
+        shell: pwsh
+        run: |
+          cargo build --release -p terratty-app --bin terratty
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item target\release\terratty.exe release-artifacts\terratty.exe
+          Compress-Archive -Force -Path target\release\terratty.exe,LICENSE-MIT,LICENSE-APACHE,THIRD_PARTY_NOTICES.md -DestinationPath release-artifacts\TerraTTY-windows-x64-portable.zip
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: terratty-windows-x64
+          path: |
+            release-artifacts/TerraTTY-windows-x64-portable.zip
+            release-artifacts/terratty.exe
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-files
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-files/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-files/* \
+              --title "TerraTTY ${RELEASE_TAG}" \
+              --generate-notes
+          fi
