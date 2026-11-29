@@ -12,7 +12,10 @@ mod vaults_view;
 mod workspace;
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::{App, AppContext, Bounds, WindowAppearance, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, SystemMenuType, WindowAppearance,
+    WindowBounds, WindowOptions, px, size,
+};
 
 use crate::assets::AppAssets;
 use crate::state::{AppState, CliOptions};
@@ -68,6 +71,14 @@ fn main() {
                 app_state_for_quit.read(cx).stop_all_forwards_blocking();
                 cx.quit();
             });
+            // Bind Cmd+Q before registering menus so macOS attaches the Command+Q key equivalent
+            // to the native "Quit TerraTTY" menu item and dispatches Quit from any focused view.
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![Menu::new("TerraTTY").items([
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit TerraTTY", Quit),
+            ])]);
             let app_state_for_shutdown = app_state.clone();
             let _quit_sub = cx.on_app_quit(move |cx| {
                 let manager =
