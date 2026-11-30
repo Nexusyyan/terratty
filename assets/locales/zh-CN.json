@@ -200,6 +200,8 @@
   "scripts.broadcast_warning": "广播模式会将命令同时发送给全部已打开的终端窗格。",
   "scripts.run_broadcast": "确认广播",
   "scripts.params_title": "填写脚本参数",
+  "scripts.manage": "管理",
+  "scripts.drawer_empty": "暂无匹配的快捷脚本。",
   "monitor.title": "主机监控",
   "monitor.cpu": "CPU",
   "monitor.memory": "内存",

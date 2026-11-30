@@ -1231,6 +1231,20 @@ fn render_command_palette(
         .cloned()
         .collect();
 
+    let matching_scripts: Vec<terratty_core::QuickScript> = state
+        .scripts
+        .iter()
+        .filter(|s| {
+            query.is_empty()
+                || s.name.to_ascii_lowercase().contains(&query)
+                || s.category.to_ascii_lowercase().contains(&query)
+                || s.body.to_ascii_lowercase().contains(&query)
+        })
+        .take(5)
+        .cloned()
+        .collect();
+    let scripts_sec = i18n.t("scripts.title").to_string();
+
     let mut items = div()
         .id("palette-items-scroll")
         .flex()
@@ -1283,6 +1297,34 @@ fn render_command_palette(
                 cx.listener(move |this, _, window, cx| {
                     this.active_modal = None;
                     this.connect_host(h_clone.clone(), window, cx);
+                }),
+            ));
+        }
+    }
+
+    if !matching_scripts.is_empty() {
+        items = items.child(
+            div()
+                .mt(px(6.0))
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(scripts_sec)),
+        );
+        for script in matching_scripts {
+            let s_id = script.id;
+            let cat = script.category.clone();
+            let color = TagColor::for_category(&cat);
+            let s_clone = script.clone();
+            items = items.child(palette_row(
+                ("palette-script", s_id.as_u128() as usize),
+                IconName::FileCode,
+                color,
+                script.name,
+                cat,
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    this.active_modal = None;
+                    this.run_script_from_palette(s_clone.clone(), window, cx);
                 }),
             ));
         }

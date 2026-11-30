@@ -1,19 +1,23 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt;
+use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle, PanelStyle};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task,
-    WeakEntity, Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, WeakEntity, Window, div, px,
 };
 use terratty_core::{
-    DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, SecretString, SharedRuntime, TagColor,
-    ThemeMode, UpdateCheckOutcome, UpdaterConfig, UpdaterError, apply_staged_update_and_relaunch,
-    check_for_update, download_and_stage_update, mcp_config_snippet, open_url_in_browser,
+    DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, QuickScript, SecretString,
+    SharedRuntime, TagColor, ThemeMode, UpdateCheckOutcome, UpdaterConfig, UpdaterError,
+    apply_staged_update_and_relaunch, check_for_update, download_and_stage_update,
+    mcp_config_snippet, open_url_in_browser,
 };
 use terratty_monitor::detect_remote_os;
 use terratty_ssh::HostKeyDecision;
@@ -32,8 +36,16 @@ use crate::state::{
     AppState, KnownHostRecord, SshUiPrompt, StartupPanel, UpdateStatus, parse_quick_connect_ssh,
 };
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
-use crate::theme::{RADIUS_MD, RADIUS_PILL, WarmPalette, apply_warm_theme, rgb_hsla, rgba_hsla};
+use crate::theme::{
+    RADIUS_MD, RADIUS_PILL, RADIUS_SM, WarmPalette, apply_warm_theme, rgb_hsla, rgba_hsla,
+};
 use crate::vaults_view::render_vaults_view;
+
+struct TermScriptParamPrompt {
+    script: QuickScript,
+    execute: bool,
+    inputs: Vec<(String, Entity<InputState>)>,
+}
 
 /// Top-level workspace tab in the unified browser-style tab bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +95,10 @@ pub struct WorkspaceView {
     pub selected_tag_filter: Option<TagColor>,
     pub selected_host_id: Option<Uuid>,
     pub terminal_tabs: Vec<TerminalTabSession>,
+    pub term_scripts_drawer_open: bool,
+    term_scripts_search_input: Entity<InputState>,
+    term_scripts_category: Option<String>,
+    term_scripts_param_prompt: Option<TermScriptParamPrompt>,
     pub active_modal: Option<ActiveModal>,
     pub toast_message: Option<String>,
     pending_prompts: VecDeque<SshUiPrompt>,
@@ -99,11 +115,12 @@ pub struct WorkspaceView {
 
 impl WorkspaceView {
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (host_search_ph, kh_search_ph) = {
+        let (host_search_ph, kh_search_ph, scripts_search_ph) = {
             let i18n = app_state.read(cx).i18n;
             (
                 i18n.t("hosts.search_placeholder").to_string(),
                 i18n.t("known_hosts.search_placeholder").to_string(),
+                i18n.t("scripts.search_placeholder").to_string(),
             )
         };
 
@@ -125,6 +142,18 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder(kh_search_ph));
         let kh_search_sub = cx.subscribe_in(
             &known_hosts_search_input,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+
+        let term_scripts_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(scripts_search_ph));
+        let term_scripts_search_sub = cx.subscribe_in(
+            &term_scripts_search_input,
             window,
             |_this, _input, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -308,6 +337,10 @@ impl WorkspaceView {
             selected_tag_filter: None,
             selected_host_id: None,
             terminal_tabs: Vec::new(),
+            term_scripts_drawer_open: false,
+            term_scripts_search_input,
+            term_scripts_category: None,
+            term_scripts_param_prompt: None,
             active_modal: None,
             toast_message: None,
             pending_prompts: VecDeque::new(),
@@ -322,6 +355,7 @@ impl WorkspaceView {
             _subscriptions: vec![
                 host_search_sub,
                 kh_search_sub,
+                term_scripts_search_sub,
                 scripts_sub,
                 sftp_sub,
                 forward_sub,
@@ -364,6 +398,15 @@ impl WorkspaceView {
                 } else {
                     self.open_local_terminal(window, cx);
                 }
+            }
+            StartupPanel::TerminalScripts => {
+                if let Some(first_id) = self.terminal_tabs.first().map(|t| t.id) {
+                    self.select_top_tab(TopTab::Terminal(first_id), window, cx);
+                } else {
+                    self.open_local_terminal(window, cx);
+                }
+                self.term_scripts_drawer_open = true;
+                cx.notify();
             }
             StartupPanel::Settings => {
                 self.open_settings_modal_tab(SettingsTab::Appearance, window, cx)
@@ -1286,6 +1329,128 @@ impl WorkspaceView {
         .detach();
     }
 
+    pub fn toggle_terminal_scripts_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.term_scripts_drawer_open = !self.term_scripts_drawer_open;
+        self.term_scripts_param_prompt = None;
+        if self.term_scripts_drawer_open {
+            self.app_state
+                .update(cx, |st, _| st.sync_external_vault_changes());
+            let focus = self.term_scripts_search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.focus_active_terminal_pane(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn run_script_from_palette(
+        &mut self,
+        script: QuickScript,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_tab, TopTab::Terminal(_)) {
+            if let Some(first_id) = self.terminal_tabs.first().map(|t| t.id) {
+                self.select_top_tab(TopTab::Terminal(first_id), window, cx);
+            } else {
+                self.open_local_terminal(window, cx);
+            }
+        }
+        if !script.params.is_empty() {
+            self.term_scripts_drawer_open = true;
+            self.trigger_drawer_script(script, true, window, cx);
+        } else {
+            self.dispatch_script_to_active_terminal(script.body, true, window, cx);
+        }
+    }
+
+    fn focus_active_terminal_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let TopTab::Terminal(tab_id) = self.active_tab
+            && let Some(session) = self.terminal_tabs.iter().find(|t| t.id == tab_id)
+            && let Some(pane) = session.panes.iter().rev().find_map(WeakEntity::upgrade)
+        {
+            let focus = pane.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    fn trigger_drawer_script(
+        &mut self,
+        script: QuickScript,
+        execute: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if script.params.is_empty() {
+            self.term_scripts_param_prompt = None;
+            self.dispatch_script_to_active_terminal(script.body, execute, window, cx);
+            return;
+        }
+        let mut inputs = Vec::with_capacity(script.params.len());
+        for p in &script.params {
+            let ph = p.label.clone();
+            let def = p.default_value.clone().unwrap_or_default();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ph)
+                    .default_value(def)
+            });
+            inputs.push((p.name.clone(), input));
+        }
+        if let Some((_, first)) = inputs.first() {
+            let focus = first.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        self.term_scripts_param_prompt = Some(TermScriptParamPrompt {
+            script,
+            execute,
+            inputs,
+        });
+        cx.notify();
+    }
+
+    fn submit_drawer_script_params(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.term_scripts_param_prompt.take() else {
+            return;
+        };
+        let mut values = HashMap::new();
+        for (name, input) in &prompt.inputs {
+            values.insert(name.clone(), input.read(cx).value().to_string());
+        }
+        let rendered = prompt.script.render(&values);
+        self.dispatch_script_to_active_terminal(rendered, prompt.execute, window, cx);
+    }
+
+    fn dispatch_script_to_active_terminal(
+        &mut self,
+        command: String,
+        execute: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in &mut self.terminal_tabs {
+            tab.panes.retain(|w| w.upgrade().is_some());
+        }
+        let target = if let TopTab::Terminal(tab_id) = self.active_tab {
+            self.terminal_tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.panes.iter().rev().find_map(WeakEntity::upgrade))
+        } else {
+            None
+        };
+        if let Some(pane) = target {
+            pane.update(cx, |view, cx| {
+                view.send_text(&command, execute, cx);
+            });
+            let focus = pane.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        } else {
+            self.show_toast("Open a terminal tab first".to_string(), cx);
+        }
+    }
+
     fn dispatch_script(
         &mut self,
         event: &ScriptDispatchEvent,
@@ -1353,15 +1518,37 @@ impl WorkspaceView {
             ks.modifiers.control
         };
 
-        if ks.key == "escape" && self.active_modal.is_some() {
-            self.dismiss_active_modal(window, cx);
-            cx.stop_propagation();
-            return;
+        if ks.key == "escape" {
+            if self.active_modal.is_some() {
+                self.dismiss_active_modal(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.term_scripts_drawer_open && matches!(self.active_tab, TopTab::Terminal(_)) {
+                if self.term_scripts_param_prompt.is_some() {
+                    self.term_scripts_param_prompt = None;
+                } else {
+                    self.term_scripts_drawer_open = false;
+                    self.focus_active_terminal_pane(window, cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
         }
         #[cfg(target_os = "macos")]
         if cmd && ks.key.eq_ignore_ascii_case("q") {
             cx.stop_propagation();
             window.dispatch_action(Box::new(crate::Quit), cx);
+            return;
+        }
+        if cmd
+            && ks.modifiers.shift
+            && ks.key.eq_ignore_ascii_case("s")
+            && matches!(self.active_tab, TopTab::Terminal(_))
+        {
+            self.toggle_terminal_scripts_drawer(window, cx);
+            cx.stop_propagation();
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("k") {
@@ -1412,7 +1599,7 @@ impl WorkspaceView {
         tab: &TerminalTabSession,
         palette: WarmPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let i18n = self.app_state.read(cx).i18n;
         let live_panes: Vec<Entity<TerminalView>> =
             tab.panes.iter().filter_map(WeakEntity::upgrade).collect();
@@ -1429,6 +1616,8 @@ impl WorkspaceView {
         };
         let find_hint = i18n.t("status.search_hint").to_string();
         let quick_label = i18n.t("chrome.quick_connect").to_string();
+        let scripts_label = i18n.t("chrome.panel_scripts").to_string();
+        let scripts_open = self.term_scripts_drawer_open;
         let mod_key = if cfg!(target_os = "macos") {
             "Cmd"
         } else {
@@ -1491,11 +1680,505 @@ impl WorkspaceView {
                     .items_center()
                     .gap(px(14.0))
                     .text_color(rgb_hsla(palette.text_muted))
+                    .child(
+                        div()
+                            .id("status-toggle-scripts")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(RADIUS_SM))
+                            .bg(if scripts_open {
+                                rgb_hsla(palette.bg_selected)
+                            } else {
+                                rgb_hsla(palette.bg_chrome)
+                            })
+                            .text_color(if scripts_open {
+                                rgb_hsla(palette.accent_text)
+                            } else {
+                                rgb_hsla(palette.text_secondary)
+                            })
+                            .hover(|s| {
+                                s.bg(rgb_hsla(palette.bg_selected))
+                                    .text_color(rgb_hsla(palette.accent_text))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_terminal_scripts_drawer(window, cx);
+                            }))
+                            .child(Icon::new(IconName::FileCode).w(px(12.5)).h(px(12.5)))
+                            .child(SharedString::from(format!(
+                                "{mod_key}+Shift+S {scripts_label}"
+                            ))),
+                    )
                     .child(SharedString::from(format!(
                         "{mod_key}+F {find_hint}  |  {mod_key}+K {quick_label}"
                     )))
                     .child(SharedString::from(format!("{pane_count} {pane_word}"))),
             )
+    }
+
+    fn render_terminal_scripts_drawer(
+        &self,
+        palette: WarmPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let state = self.app_state.read(cx);
+        let i18n = state.i18n;
+        let query = self
+            .term_scripts_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+
+        let title = i18n.t("scripts.title").to_string();
+        let manage_label = i18n.t("scripts.manage").to_string();
+        let all_cats = i18n.t("scripts.all_categories").to_string();
+        let insert_label = i18n.t("scripts.insert").to_string();
+        let run_label = i18n.t("scripts.run").to_string();
+        let empty_msg = i18n.t("scripts.drawer_empty").to_string();
+        let params_title = i18n.t("scripts.params_title").to_string();
+        let cancel_label = i18n.t("common.cancel").to_string();
+
+        let mut categories = BTreeSet::new();
+        for s in &state.scripts {
+            if !s.category.trim().is_empty() {
+                categories.insert(s.category.clone());
+            }
+        }
+        let filtered: Vec<QuickScript> = state
+            .scripts
+            .iter()
+            .filter(|s| {
+                if let Some(ref cat) = self.term_scripts_category
+                    && !s.category.eq_ignore_ascii_case(cat)
+                {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                s.name.to_ascii_lowercase().contains(&query)
+                    || s.category.to_ascii_lowercase().contains(&query)
+                    || s.body.to_ascii_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        let total_count = filtered.len();
+        let (icon_bg, icon_fg) = palette.tag_pair_hsla(TagColor::Lilac);
+
+        let mut cat_strip = div().flex().flex_wrap().gap(px(5.0)).child(
+            div()
+                .id("term-drawer-cat-all")
+                .cursor_pointer()
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(if self.term_scripts_category.is_none() {
+                    rgb_hsla(palette.bg_selected)
+                } else {
+                    rgb_hsla(palette.bg_subtle)
+                })
+                .border_1()
+                .border_color(if self.term_scripts_category.is_none() {
+                    rgba_hsla(palette.accent_border)
+                } else {
+                    rgba_hsla(palette.border_subtle)
+                })
+                .text_size(px(12.0))
+                .font_medium()
+                .text_color(if self.term_scripts_category.is_none() {
+                    rgb_hsla(palette.accent_text)
+                } else {
+                    rgb_hsla(palette.text_secondary)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.term_scripts_category = None;
+                    cx.notify();
+                }))
+                .child(SharedString::from(all_cats)),
+        );
+        for (idx, cat) in categories.into_iter().enumerate() {
+            let active = self
+                .term_scripts_category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&cat));
+            let cat_click = cat.clone();
+            cat_strip = cat_strip.child(
+                div()
+                    .id(("term-drawer-cat", idx))
+                    .cursor_pointer()
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(if active {
+                        rgb_hsla(palette.bg_selected)
+                    } else {
+                        rgb_hsla(palette.bg_subtle)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgba_hsla(palette.accent_border)
+                    } else {
+                        rgba_hsla(palette.border_subtle)
+                    })
+                    .text_size(px(12.0))
+                    .font_medium()
+                    .text_color(if active {
+                        rgb_hsla(palette.accent_text)
+                    } else {
+                        rgb_hsla(palette.text_secondary)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.term_scripts_category = Some(cat_click.clone());
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(cat)),
+            );
+        }
+
+        let mut list = div()
+            .id("term-scripts-drawer-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(14.0))
+            .pb(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        if let Some(ref prompt) = self.term_scripts_param_prompt {
+            let mut prompt_card = div()
+                .p(px(12.0))
+                .rounded(px(RADIUS_MD))
+                .bg(rgb_hsla(palette.bg_subtle))
+                .border_1()
+                .border_color(rgba_hsla(palette.accent_border))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_semibold()
+                        .text_color(rgb_hsla(palette.text_primary))
+                        .child(SharedString::from(format!(
+                            "{params_title}: {}",
+                            prompt.script.name
+                        ))),
+                );
+            for (name, input) in &prompt.inputs {
+                prompt_card = prompt_card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .child(SharedString::from(format!("{{{{{name}}}}}"))),
+                        )
+                        .child(Input::new(input)),
+                );
+            }
+            prompt_card = prompt_card.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("term-drawer-param-cancel")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(palette.bg_surface))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .text_xs()
+                            .text_color(rgb_hsla(palette.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.term_scripts_param_prompt = None;
+                                cx.notify();
+                            }))
+                            .child(SharedString::from(cancel_label)),
+                    )
+                    .child(
+                        div()
+                            .id("term-drawer-param-submit")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(4.5))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(palette.accent))
+                            .hover(|s| s.bg(rgb_hsla(palette.accent_hover)))
+                            .text_color(rgb_hsla(palette.on_accent))
+                            .text_xs()
+                            .font_semibold()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_drawer_script_params(window, cx);
+                            }))
+                            .child(SharedString::from(if prompt.execute {
+                                run_label.clone()
+                            } else {
+                                insert_label.clone()
+                            })),
+                    ),
+            );
+            list = list.child(prompt_card);
+        }
+
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(16.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgb_hsla(palette.bg_subtle))
+                    .text_size(px(13.0))
+                    .text_color(rgb_hsla(palette.text_muted))
+                    .child(SharedString::from(empty_msg)),
+            );
+        } else {
+            for script in filtered {
+                let sid = script.id;
+                let (pill_bg, pill_fg) =
+                    palette.tag_pair_hsla(TagColor::for_category(&script.category));
+                let s_insert = script.clone();
+                let s_run = script.clone();
+                list = list.child(
+                    div()
+                        .id(("term-drawer-script", sid.as_u128() as usize))
+                        .p(px(11.0))
+                        .rounded(px(RADIUS_MD))
+                        .bg(rgb_hsla(palette.bg_subtle))
+                        .border_1()
+                        .border_color(rgba_hsla(palette.border_subtle))
+                        .hover(|s| s.border_color(rgba_hsla(palette.border_strong)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .font_semibold()
+                                        .text_color(rgb_hsla(palette.text_primary))
+                                        .truncate()
+                                        .child(SharedString::from(script.name)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(pill_bg)
+                                        .text_color(pill_fg)
+                                        .text_size(px(11.0))
+                                        .font_medium()
+                                        .child(SharedString::from(script.category)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(rgba_hsla(palette.bg_inset))
+                                .text_size(px(12.0))
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .truncate()
+                                .child(SharedString::from(script.body)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(("term-drawer-insert", sid.as_u128() as usize))
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(rgb_hsla(palette.bg_surface))
+                                        .border_1()
+                                        .border_color(rgba_hsla(palette.border_subtle))
+                                        .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                                        .text_size(px(12.0))
+                                        .font_medium()
+                                        .text_color(rgb_hsla(palette.text_primary))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.trigger_drawer_script(
+                                                s_insert.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(SharedString::from(insert_label.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .id(("term-drawer-run", sid.as_u128() as usize))
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(rgb_hsla(palette.accent))
+                                        .hover(|s| s.bg(rgb_hsla(palette.accent_hover)))
+                                        .text_color(rgb_hsla(palette.on_accent))
+                                        .text_size(px(12.0))
+                                        .font_semibold()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.trigger_drawer_script(
+                                                s_run.clone(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(SharedString::from(run_label.clone())),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .w(px(364.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb_hsla(palette.bg_surface))
+            .border_l_1()
+            .border_color(rgba_hsla(palette.border_subtle))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(rgba_hsla(palette.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(icon_bg)
+                                    .text_color(icon_fg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(IconName::FileCode).w(px(15.0)).h(px(15.0))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_semibold()
+                                    .text_color(rgb_hsla(palette.text_primary))
+                                    .truncate()
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
+                                    .py(px(1.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(rgb_hsla(palette.bg_subtle))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .child(SharedString::from(format!("{total_count}"))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("term-drawer-manage")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb_hsla(palette.bg_subtle))
+                                    .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                                    .text_size(px(12.0))
+                                    .font_medium()
+                                    .text_color(rgb_hsla(palette.text_secondary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.select_vault_section(
+                                            VaultSection::Scripts,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(SharedString::from(manage_label)),
+                            )
+                            .child(
+                                div()
+                                    .id("term-drawer-close")
+                                    .cursor_pointer()
+                                    .p(px(5.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .text_color(rgb_hsla(palette.text_secondary))
+                                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_terminal_scripts_drawer(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).w(px(14.0)).h(px(14.0))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(14.0))
+                    .pt(px(12.0))
+                    .pb(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        Input::new(&self.term_scripts_search_input)
+                            .prefix(
+                                Icon::new(IconName::Search)
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .text_color(rgb_hsla(palette.text_muted)),
+                            )
+                            .h(px(34.0)),
+                    )
+                    .child(cat_strip),
+            )
+            .child(list)
     }
 }
 
@@ -1557,16 +2240,24 @@ impl Render for WorkspaceView {
                             .clone()
                             .into_any_element()
                     };
-                    root = root
+                    let mut body_row = div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(rgb_hsla(palette.bg_canvas))
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .min_h_0()
-                                .w_full()
-                                .bg(rgb_hsla(palette.bg_canvas))
+                                .h_full()
                                 .child(terminal_body),
-                        )
-                        .child(status);
+                        );
+                    if self.term_scripts_drawer_open {
+                        body_row = body_row.child(self.render_terminal_scripts_drawer(palette, cx));
+                    }
+                    root = root.child(body_row).child(status);
                 } else {
                     root = root.child(render_vaults_view(self, window, palette, cx));
                 }
