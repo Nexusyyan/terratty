@@ -6,15 +6,16 @@ use std::time::Duration;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle, PanelStyle};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
-    Window, div, px,
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task,
+    WeakEntity, Window, div, px,
 };
 use terratty_core::{
-    DEFAULT_RELEASES_PAGE_URL, HostProfile, Locale, SecretString, SharedRuntime, TagColor,
+    DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, SecretString, SharedRuntime, TagColor,
     ThemeMode, UpdateCheckOutcome, UpdaterConfig, UpdaterError, apply_staged_update_and_relaunch,
-    check_for_update, download_and_stage_update, open_url_in_browser,
+    check_for_update, download_and_stage_update, mcp_config_snippet, open_url_in_browser,
 };
+use terratty_monitor::detect_remote_os;
 use terratty_ssh::HostKeyDecision;
 use uuid::Uuid;
 
@@ -24,7 +25,7 @@ use crate::modals::{
     ActiveModal, CommandPaletteModal, HostEditorModal, HostKeyVerifyModal, PassphraseModal,
     RemoteQuickEditModal, SettingsModal, SshImportModal, render_active_modal,
 };
-use crate::monitor_view::MonitorPanel;
+use crate::monitor_view::{MonitorPanel, MonitorPanelEvent};
 use crate::scripts_view::{ScriptDispatchEvent, ScriptsPanel};
 use crate::sftp_view::{SftpPanel, SftpPanelEvent};
 use crate::state::{
@@ -166,6 +167,9 @@ impl WorkspaceView {
                 SftpPanelEvent::SessionConnected => {
                     this.monitor_panel
                         .update(cx, |m, cx| m.sync_active_session(cx));
+                    if let Some(hid) = this.app_state.read(cx).active_ssh_host_id {
+                        this.probe_and_persist_host_os(hid, cx);
+                    }
                     cx.notify();
                 }
                 SftpPanelEvent::Toast(msg) => {
@@ -179,6 +183,9 @@ impl WorkspaceView {
                 ForwardPanelEvent::SessionConnected => {
                     this.monitor_panel
                         .update(cx, |m, cx| m.sync_active_session(cx));
+                    if let Some(hid) = this.app_state.read(cx).active_ssh_host_id {
+                        this.probe_and_persist_host_os(hid, cx);
+                    }
                     cx.notify();
                 }
                 ForwardPanelEvent::Toast(msg) => {
@@ -186,14 +193,34 @@ impl WorkspaceView {
                 }
             },
         );
+        let monitor_sub = cx.subscribe(
+            &monitor_panel,
+            |this, _panel, event: &MonitorPanelEvent, cx| match event {
+                MonitorPanelEvent::SessionConnected(host_id) => {
+                    this.probe_and_persist_host_os(*host_id, cx);
+                    cx.notify();
+                }
+                MonitorPanelEvent::Toast(msg) => {
+                    this.show_toast(msg.clone(), cx);
+                }
+            },
+        );
 
-        // Strictly forward window focus/blur into MonitorPanel and ForwardPanel (zero idle wakeups).
+        // Strictly forward window focus/blur into MonitorPanel and ForwardPanel (zero idle wakeups),
+        // and hot-reload any SQLite changes written by external `terratty cli` / `terratty mcp`.
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             let focused = window.is_window_active();
             this.monitor_panel
                 .update(cx, |m, cx| m.set_window_focused(focused, cx));
             this.forward_panel
                 .update(cx, |f, cx| f.set_window_focused(focused, cx));
+            if focused
+                && this
+                    .app_state
+                    .update(cx, |st, _| st.sync_external_vault_changes())
+            {
+                cx.notify();
+            }
         });
 
         // Wire interactive SSH host-key and passphrase/2FA prompt channels with zero idle wakeups.
@@ -247,7 +274,10 @@ impl WorkspaceView {
                 let ok = this
                     .update_in(cx, |view, window, cx| {
                         if window.is_window_active() {
-                            view.app_state.update(cx, |st, _| st.refresh_memory());
+                            view.app_state.update(cx, |st, _| {
+                                st.refresh_memory();
+                                st.sync_external_vault_changes();
+                            });
                             cx.notify();
                         }
                     })
@@ -295,6 +325,7 @@ impl WorkspaceView {
                 scripts_sub,
                 sftp_sub,
                 forward_sub,
+                monitor_sub,
                 activation_sub,
             ],
         };
@@ -418,8 +449,18 @@ impl WorkspaceView {
         let term_sub = cx.subscribe_in(
             &term,
             window,
-            |this, _pane, event: &TerminalViewEvent, window, cx| match event {
-                TerminalViewEvent::Connected | TerminalViewEvent::Focused => {
+            move |this, _pane, event: &TerminalViewEvent, window, cx| match event {
+                TerminalViewEvent::Connected => {
+                    this.monitor_panel
+                        .update(cx, |m, cx| m.sync_active_session(cx));
+                    if this.active_tab == TopTab::Sftp {
+                        this.sftp_panel
+                            .update(cx, |s, cx| s.sync_from_active_session(window, cx));
+                    }
+                    this.probe_and_persist_host_os(host_id, cx);
+                    cx.notify();
+                }
+                TerminalViewEvent::Focused => {
                     this.monitor_panel
                         .update(cx, |m, cx| m.sync_active_session(cx));
                     if this.active_tab == TopTab::Sftp {
@@ -749,6 +790,61 @@ impl WorkspaceView {
             }
         });
         self.show_toast(format!("Imported {imported_count} SSH host(s)"), cx);
+    }
+
+    /// Run a lightweight one-shot remote OS probe when a host is still on `HostOs::Auto`
+    /// and persist the detected OS into SQLite so its OS logo displays immediately.
+    pub fn probe_and_persist_host_os(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+        let session = {
+            let st = self.app_state.read(cx);
+            let is_auto = st
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id)
+                .is_some_and(|h| h.os == HostOs::Auto);
+            if !is_auto {
+                return;
+            }
+            st.get_live_ssh_session(host_id)
+        };
+        let Some(session) = session else {
+            return;
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        SharedRuntime::global().spawn(async move {
+            let detected = detect_remote_os(&session).await;
+            let _ = tx.send(detected);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(detected)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .app_state
+                    .update(cx, |st, _| st.set_host_os_if_auto(host_id, detected))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Copy the ready-to-paste TerraTTY MCP server JSON snippet to the system clipboard.
+    pub fn copy_mcp_config_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("terratty"));
+        let snippet = mcp_config_snippet(&exe);
+        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+        let msg = self
+            .app_state
+            .read(cx)
+            .i18n
+            .t("settings.ai_mcp_copied")
+            .to_string();
+        self.show_toast(msg, cx);
     }
 
     pub fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {

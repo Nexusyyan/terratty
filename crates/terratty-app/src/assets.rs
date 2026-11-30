@@ -1,8 +1,13 @@
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::assets::{Assets, icon_assets};
-use gpui_kit::{App, AssetSource, Image, ImageFormat, RenderImage, Result, SharedString};
+use gpui_kit::assets::{Assets, IconName, icon_assets};
+use gpui_kit::component::Icon;
+use gpui_kit::{
+    AnyElement, App, AssetSource, Hsla, Image, ImageFormat, IntoElement, RenderImage, Result,
+    SharedString, Styled, px, svg,
+};
+use terratty_core::HostOs;
 
 /// Embedded Retina PNG path for the full-color TerraTTY Light-Tile brand emblem.
 pub const BRAND_LOGO_PATH: &str = "icons/terratty-logo-128.png";
@@ -12,6 +17,55 @@ pub const BRAND_MARK_PATH: &str = "icons/terratty-mark.svg";
 
 const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../../assets/icons/terratty-logo-128.png");
 const BRAND_MARK_SVG: &[u8] = include_bytes!("../../../assets/icons/terratty-mark.svg");
+
+const OS_UBUNTU_SVG: &[u8] = include_bytes!("../../../assets/icons/os/ubuntu.svg");
+const OS_DEBIAN_SVG: &[u8] = include_bytes!("../../../assets/icons/os/debian.svg");
+const OS_WINDOWS_SVG: &[u8] = include_bytes!("../../../assets/icons/os/windows.svg");
+const OS_MACOS_SVG: &[u8] = include_bytes!("../../../assets/icons/os/macos.svg");
+const OS_OPENWRT_SVG: &[u8] = include_bytes!("../../../assets/icons/os/openwrt.svg");
+const OS_LINUX_SVG: &[u8] = include_bytes!("../../../assets/icons/os/linux.svg");
+const OS_ALPINE_SVG: &[u8] = include_bytes!("../../../assets/icons/os/alpine.svg");
+const OS_ARCH_SVG: &[u8] = include_bytes!("../../../assets/icons/os/arch.svg");
+const OS_FEDORA_SVG: &[u8] = include_bytes!("../../../assets/icons/os/fedora.svg");
+const OS_RHEL_SVG: &[u8] = include_bytes!("../../../assets/icons/os/rhel.svg");
+const OS_FREEBSD_SVG: &[u8] = include_bytes!("../../../assets/icons/os/freebsd.svg");
+
+/// Return the embedded monochrome SVG asset path for a detected or selected [`HostOs`].
+pub const fn os_icon_asset_path(os: HostOs) -> Option<&'static str> {
+    match os {
+        HostOs::Auto => None,
+        HostOs::Ubuntu => Some("icons/os/ubuntu.svg"),
+        HostOs::Debian => Some("icons/os/debian.svg"),
+        HostOs::Windows => Some("icons/os/windows.svg"),
+        HostOs::MacOs => Some("icons/os/macos.svg"),
+        HostOs::OpenWrt => Some("icons/os/openwrt.svg"),
+        HostOs::Linux => Some("icons/os/linux.svg"),
+        HostOs::Alpine => Some("icons/os/alpine.svg"),
+        HostOs::Arch => Some("icons/os/arch.svg"),
+        HostOs::Fedora => Some("icons/os/fedora.svg"),
+        HostOs::Rhel => Some("icons/os/rhel.svg"),
+        HostOs::FreeBsd => Some("icons/os/freebsd.svg"),
+    }
+}
+
+/// Render the embedded monochrome vector OS logo (falling back to a Lucide icon for `HostOs::Auto`).
+pub fn render_os_icon(os: HostOs, fallback: IconName, size_px: f32, color: Hsla) -> AnyElement {
+    if let Some(path) = os_icon_asset_path(os) {
+        svg()
+            .path(path)
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex_shrink_0()
+            .text_color(color)
+            .into_any_element()
+    } else {
+        Icon::new(fallback)
+            .w(px(size_px))
+            .h(px(size_px))
+            .text_color(color)
+            .into_any_element()
+    }
+}
 
 static BRAND_LOGO_CACHE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 
@@ -33,6 +87,7 @@ icon_assets!(
         Activity,
         ArrowRightLeft,
         ArrowUp,
+        Bot,
         Boxes,
         Check,
         ChevronDown,
@@ -42,6 +97,7 @@ icon_assets!(
         Code,
         Columns2,
         Command,
+        Copy,
         Cpu,
         Database,
         Delete,
@@ -57,6 +113,7 @@ icon_assets!(
         List,
         Lock,
         Moon,
+        Pause,
         Pencil,
         Play,
         Plug,
@@ -86,6 +143,17 @@ impl AssetSource for AppAssets {
         match path {
             BRAND_LOGO_PATH => return Ok(Some(Cow::Borrowed(BRAND_LOGO_PNG))),
             BRAND_MARK_PATH => return Ok(Some(Cow::Borrowed(BRAND_MARK_SVG))),
+            "icons/os/ubuntu.svg" => return Ok(Some(Cow::Borrowed(OS_UBUNTU_SVG))),
+            "icons/os/debian.svg" => return Ok(Some(Cow::Borrowed(OS_DEBIAN_SVG))),
+            "icons/os/windows.svg" => return Ok(Some(Cow::Borrowed(OS_WINDOWS_SVG))),
+            "icons/os/macos.svg" => return Ok(Some(Cow::Borrowed(OS_MACOS_SVG))),
+            "icons/os/openwrt.svg" => return Ok(Some(Cow::Borrowed(OS_OPENWRT_SVG))),
+            "icons/os/linux.svg" => return Ok(Some(Cow::Borrowed(OS_LINUX_SVG))),
+            "icons/os/alpine.svg" => return Ok(Some(Cow::Borrowed(OS_ALPINE_SVG))),
+            "icons/os/arch.svg" => return Ok(Some(Cow::Borrowed(OS_ARCH_SVG))),
+            "icons/os/fedora.svg" => return Ok(Some(Cow::Borrowed(OS_FEDORA_SVG))),
+            "icons/os/rhel.svg" => return Ok(Some(Cow::Borrowed(OS_RHEL_SVG))),
+            "icons/os/freebsd.svg" => return Ok(Some(Cow::Borrowed(OS_FREEBSD_SVG))),
             _ => {}
         }
         if let Ok(Some(bytes)) = ExtraIcons.load(path) {

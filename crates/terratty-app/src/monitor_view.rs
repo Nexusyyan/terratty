@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::Icon;
@@ -6,28 +9,49 @@ use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
-use terratty_core::{SharedRuntime, TagColor};
+use terratty_core::{HostOs, SharedRuntime, TagColor};
 use terratty_monitor::{
     HostMonitorSession, HostTelemetrySample, MonitorConfig, MonitorPlatform, sanitize_probe_stderr,
 };
+use terratty_ssh::SshSession;
 use uuid::Uuid;
 
+use crate::assets::render_os_icon;
 use crate::state::AppState;
-use crate::theme::{RADIUS_LG, RADIUS_PILL, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla};
+use crate::theme::{
+    RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla,
+};
+
+const POLL_INTERVAL_OPTIONS: [u64; 4] = [1, 2, 5, 10];
+
+/// Lifecycle events emitted by `MonitorPanel` to `WorkspaceView`.
+#[derive(Debug, Clone)]
+pub enum MonitorPanelEvent {
+    SessionConnected(Uuid),
+    Toast(String),
+}
 
 /// On-demand zero-agent Host Monitor inspector panel wired to `terratty_monitor::HostMonitorSession`.
 ///
-/// Strictly forwards panel visibility AND window focus/blur into `HostMonitorSession::set_visible`
-/// and `set_focused` so zero remote probes or timers run when hidden or unfocused.
+/// Supports direct host selection and on-demand SSH dialing right from the Monitor page,
+/// configurable polling cadence (`1s`/`2s`/`5s`/`10s`), manual pause/resume, and immediate
+/// refresh while strictly forwarding panel visibility and window focus into `HostMonitorSession`
+/// so zero remote probes or timers run when hidden or unfocused.
 pub struct MonitorPanel {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
     drawer_open: bool,
     panel_active: bool,
     window_focused: bool,
+    manual_paused: bool,
+    poll_interval_secs: u64,
+    user_selected_host_id: Option<Uuid>,
     attached_host_id: Option<Uuid>,
     attached_host_name: Option<String>,
-    monitor: Option<HostMonitorSession>,
+    connecting_host_id: Option<Uuid>,
+    connecting_host_name: Option<String>,
+    connect_error: Option<String>,
+    monitor: Option<Arc<HostMonitorSession>>,
     _sample_task: Option<Task<()>>,
 }
 
@@ -39,15 +63,21 @@ impl MonitorPanel {
             drawer_open: false,
             panel_active: true,
             window_focused: true,
+            manual_paused: false,
+            poll_interval_secs: 2,
+            user_selected_host_id: None,
             attached_host_id: None,
             attached_host_name: None,
+            connecting_host_id: None,
+            connecting_host_name: None,
+            connect_error: None,
             monitor: None,
             _sample_task: None,
         }
     }
 
     fn effective_visible(&self) -> bool {
-        self.drawer_open && self.panel_active
+        self.drawer_open && self.panel_active && !self.manual_paused
     }
 
     pub fn set_drawer_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -69,8 +99,210 @@ impl MonitorPanel {
         cx.notify();
     }
 
-    /// Synchronize the attached `HostMonitorSession` with the currently active SSH session.
+    /// Update polling cadence (`1s`/`2s`/`5s`/`10s`) immediately on any attached session.
+    pub fn set_poll_interval_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
+        let clamped = secs.clamp(1, 60);
+        self.poll_interval_secs = clamped;
+        if let Some(ref mon) = self.monitor {
+            mon.set_poll_interval(Duration::from_secs(clamped));
+        }
+        cx.notify();
+    }
+
+    /// Pause or resume telemetry polling manually without disconnecting SSH.
+    pub fn toggle_manual_pause(&mut self, cx: &mut Context<Self>) {
+        self.manual_paused = !self.manual_paused;
+        if let Some(ref mon) = self.monitor {
+            mon.set_visible(self.effective_visible());
+            mon.set_focused(self.window_focused);
+        }
+        cx.notify();
+    }
+
+    /// Trigger an immediate one-shot telemetry probe on the currently attached session.
+    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mon) = self.monitor else {
+            return;
+        };
+        let mon_clone = Arc::clone(mon);
+        SharedRuntime::global().spawn(async move {
+            let _ = mon_clone.poll_now().await;
+        });
+        cx.notify();
+    }
+
+    /// Select any saved host directly from the Monitor view, reusing a live SSH session or
+    /// dialing a new multiplexed SSH connection on demand.
+    pub fn select_and_connect_host(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_selected_host_id = Some(host_id);
+        self.connect_error = None;
+        self.manual_paused = false;
+
+        if self.attached_host_id == Some(host_id)
+            && let Some(ref mon) = self.monitor
+        {
+            mon.set_visible(self.effective_visible());
+            mon.set_focused(self.window_focused);
+            self.refresh_now(cx);
+            return;
+        }
+
+        let (existing, host_opt, cfg_opt) = {
+            let st = self.app_state.read(cx);
+            let existing = st.get_live_ssh_session(host_id);
+            let host = st.hosts.iter().find(|h| h.id == host_id).cloned();
+            let cfg = host.as_ref().map(|h| st.build_ssh_connect_config(h));
+            (existing, host, cfg)
+        };
+
+        let Some(host) = host_opt else {
+            return;
+        };
+        let label = host.name.clone();
+
+        if let Some(session) = existing {
+            self.connecting_host_id = None;
+            self.connecting_host_name = None;
+            self.attach_session(host_id, label, session, cx);
+            return;
+        }
+
+        let Some(cfg) = cfg_opt else {
+            return;
+        };
+
+        self.stop_session();
+        self.connecting_host_id = Some(host_id);
+        self.connecting_host_name = Some(label.clone());
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        SharedRuntime::global().spawn(async move {
+            let res = SshSession::connect(cfg).await;
+            let _ = tx.send(res);
+        });
+
+        let app_state = self.app_state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |panel, _window, cx| {
+                // Ignore stale connection results if the user switched to another host while dialing.
+                if panel.connecting_host_id != Some(host_id) {
+                    return;
+                }
+                panel.connecting_host_id = None;
+                panel.connecting_host_name = None;
+                match outcome {
+                    Ok(session) => {
+                        app_state.update(cx, |st, _| {
+                            st.register_ssh_session(host_id, session.clone());
+                        });
+                        cx.emit(MonitorPanelEvent::SessionConnected(host_id));
+                        panel.attach_session(host_id, label, session, cx);
+                    }
+                    Err(err) => {
+                        let msg = format!("SSH connect failed: {err}");
+                        panel.connect_error = Some(msg.clone());
+                        cx.emit(MonitorPanelEvent::Toast(msg));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn attach_session(
+        &mut self,
+        host_id: Uuid,
+        label: String,
+        session: SshSession,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_session();
+        self.connect_error = None;
+
+        let cfg = MonitorConfig {
+            poll_interval: Duration::from_secs(self.poll_interval_secs),
+            initial_visible: self.effective_visible(),
+            initial_focused: self.window_focused,
+            ..MonitorConfig::default()
+        };
+        let monitor = {
+            let _guard = SharedRuntime::global().handle().enter();
+            Arc::new(HostMonitorSession::from_ssh(session, cfg))
+        };
+        let mut update_rx = monitor.subscribe_updates();
+        let mon_weak = Arc::downgrade(&monitor);
+        let task = cx.spawn(async move |this, cx| {
+            while update_rx.changed().await.is_ok() {
+                let detected_os = mon_weak
+                    .upgrade()
+                    .and_then(|m| match m.detected_platform() {
+                        MonitorPlatform::Windows => Some(HostOs::Windows),
+                        MonitorPlatform::MacOs => Some(HostOs::MacOs),
+                        MonitorPlatform::Linux | MonitorPlatform::Auto => None,
+                    });
+                let ok = this
+                    .update(cx, |panel, cx| {
+                        if let Some(os) = detected_os {
+                            panel
+                                .app_state
+                                .update(cx, |st, _| st.set_host_os_if_auto(host_id, os));
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
+
+        self.attached_host_id = Some(host_id);
+        self.attached_host_name = Some(label);
+        self.monitor = Some(monitor);
+        self._sample_task = Some(task);
+        cx.notify();
+    }
+
+    /// Synchronize the attached `HostMonitorSession` with live SSH sessions while honoring
+    /// an explicit host selection made inside the Monitor panel.
     pub fn sync_active_session(&mut self, cx: &mut Context<Self>) {
+        // Keep the user's explicitly chosen host if it is still connected or dialing.
+        if self.connecting_host_id.is_some() {
+            return;
+        }
+        if let Some(selected_id) = self.user_selected_host_id {
+            if let Some(session) = self.app_state.read(cx).get_live_ssh_session(selected_id) {
+                if self.attached_host_id == Some(selected_id) && self.monitor.is_some() {
+                    if let Some(ref mon) = self.monitor {
+                        mon.set_visible(self.effective_visible());
+                        mon.set_focused(self.window_focused);
+                    }
+                    return;
+                }
+                let label = self
+                    .app_state
+                    .read(cx)
+                    .host_name_for(selected_id)
+                    .unwrap_or_else(|| session.remote_host().to_string());
+                self.attach_session(selected_id, label, session, cx);
+                return;
+            }
+            if self.attached_host_id == Some(selected_id) {
+                self.stop_session();
+            }
+            self.user_selected_host_id = None;
+        }
+
         let active = self.app_state.read(cx).active_ssh_session();
         match active {
             Some((host_id, session)) => {
@@ -81,38 +313,12 @@ impl MonitorPanel {
                     }
                     return;
                 }
-
-                // Tear down any previous session cleanly before attaching the new host.
-                self.stop_session();
-
-                let cfg = MonitorConfig {
-                    initial_visible: self.effective_visible(),
-                    initial_focused: self.window_focused,
-                    ..MonitorConfig::default()
-                };
-                let monitor = {
-                    let _guard = SharedRuntime::global().handle().enter();
-                    HostMonitorSession::from_ssh(session.clone(), cfg)
-                };
-                let mut update_rx = monitor.subscribe_updates();
-                let task = cx.spawn(async move |this, cx| {
-                    while update_rx.changed().await.is_ok() {
-                        let ok = this.update(cx, |_panel, cx| cx.notify()).is_ok();
-                        if !ok {
-                            break;
-                        }
-                    }
-                });
-
-                self.attached_host_id = Some(host_id);
-                self.attached_host_name = self
+                let label = self
                     .app_state
                     .read(cx)
                     .host_name_for(host_id)
-                    .or_else(|| Some(session.remote_host().to_string()));
-                self.monitor = Some(monitor);
-                self._sample_task = Some(task);
-                cx.notify();
+                    .unwrap_or_else(|| session.remote_host().to_string());
+                self.attach_session(host_id, label, session, cx);
             }
             None => {
                 if self.monitor.is_some() {
@@ -125,6 +331,9 @@ impl MonitorPanel {
 
     /// Stop background telemetry polling immediately (called on disconnect or app exit).
     pub fn stop_session(&mut self) {
+        if let Some(ref mon) = self.monitor {
+            mon.set_visible(false);
+        }
         self._sample_task = None;
         self.monitor = None;
         self.attached_host_id = None;
@@ -133,6 +342,7 @@ impl MonitorPanel {
 }
 
 impl EventEmitter<PanelEvent> for MonitorPanel {}
+impl EventEmitter<MonitorPanelEvent> for MonitorPanel {}
 
 impl Focusable for MonitorPanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -173,19 +383,54 @@ impl Render for MonitorPanel {
             window.appearance(),
             gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
         );
-        let state = self.app_state.read(cx);
-        let palette = state.palette(system_dark);
-        let i18n = state.i18n;
-        let demo = state.demo_workspace;
+        let (palette, i18n, demo, host_choices, header_os, header_color) = {
+            let state = self.app_state.read(cx);
+            let palette = state.palette(system_dark);
+            let active_id = self.connecting_host_id.or(self.attached_host_id);
+            let active_profile = active_id.and_then(|id| state.hosts.iter().find(|h| h.id == id));
+            let header_os = active_profile.map(|h| h.effective_os());
+            let header_color = active_profile
+                .map(|h| {
+                    if h.tag_color == TagColor::Gray {
+                        h.effective_os().accent_tag_color()
+                    } else {
+                        h.tag_color
+                    }
+                })
+                .unwrap_or(TagColor::Sage);
+            let choices: Vec<(Uuid, String, HostOs, bool)> = state
+                .hosts
+                .iter()
+                .map(|h| {
+                    let online = state
+                        .active_ssh_sessions
+                        .get(&h.id)
+                        .is_some_and(SshSession::is_connected);
+                    (h.id, h.name.clone(), h.effective_os(), online)
+                })
+                .collect();
+            (
+                palette,
+                state.i18n,
+                state.demo_workspace,
+                choices,
+                header_os,
+                header_color,
+            )
+        };
 
         let detected_platform = self
             .monitor
             .as_ref()
-            .map(HostMonitorSession::detected_platform)
+            .map(|m| m.detected_platform())
             .unwrap_or(MonitorPlatform::Auto);
         let is_windows_target = detected_platform == MonitorPlatform::Windows;
 
-        let title = match &self.attached_host_name {
+        let active_name = self
+            .connecting_host_name
+            .as_ref()
+            .or(self.attached_host_name.as_ref());
+        let title = match active_name {
             Some(name) => format!("{} - {name}", i18n.t("monitor.title")),
             None => i18n.t("monitor.title").to_string(),
         };
@@ -205,6 +450,14 @@ impl Render for MonitorPanel {
         };
         let uptime_label = i18n.t("monitor.uptime").to_string();
         let hint = i18n.t("monitor.connect_hint").to_string();
+        let select_host_label = i18n.t("monitor.select_host").to_string();
+        let no_hosts_label = i18n.t("monitor.no_hosts").to_string();
+        let pause_label = if self.manual_paused {
+            i18n.t("monitor.resume").to_string()
+        } else {
+            i18n.t("monitor.pause").to_string()
+        };
+        let refresh_label = i18n.t("monitor.refresh").to_string();
 
         let platform_badge = match detected_platform {
             MonitorPlatform::Linux => Some(("Linux", TagColor::Sand)),
@@ -213,22 +466,31 @@ impl Render for MonitorPanel {
             MonitorPlatform::Auto => None,
         };
 
-        let (status_badge, status_color) = match &self.monitor {
-            Some(mon) if mon.is_polling() => {
-                (i18n.t("monitor.live_badge").to_string(), TagColor::Sage)
+        let (status_badge, status_color) = if self.connecting_host_id.is_some() {
+            (i18n.t("monitor.connecting").to_string(), TagColor::Butter)
+        } else {
+            match &self.monitor {
+                Some(mon) if mon.is_polling() => (
+                    format!(
+                        "{} ({}s)",
+                        i18n.t("monitor.live_badge"),
+                        self.poll_interval_secs
+                    ),
+                    TagColor::Sage,
+                ),
+                Some(_) => (i18n.t("monitor.paused").to_string(), TagColor::Butter),
+                None => (i18n.t("monitor.idle_badge").to_string(), TagColor::Gray),
             }
-            Some(_) => (i18n.t("monitor.paused").to_string(), TagColor::Butter),
-            None => (i18n.t("monitor.idle_badge").to_string(), TagColor::Gray),
         };
         let (badge_bg, badge_fg) = palette.tag_pair_hsla(status_color);
-        let (icon_bg, icon_fg) = palette.tag_pair_hsla(TagColor::Sage);
+        let (icon_bg, icon_fg) = palette.tag_pair_hsla(header_color);
 
         let live_sample: Option<HostTelemetrySample> =
-            self.monitor.as_ref().and_then(HostMonitorSession::latest);
+            self.monitor.as_ref().and_then(|m| m.latest());
         let last_error = self
-            .monitor
-            .as_ref()
-            .and_then(HostMonitorSession::last_error);
+            .connect_error
+            .clone()
+            .or_else(|| self.monitor.as_ref().and_then(|m| m.last_error()));
 
         let (cpu_series, mem_series, net_series): (Vec<f32>, Vec<f32>, Vec<f32>) =
             if let Some(ref mon) = self.monitor {
@@ -333,6 +595,235 @@ impl Render for MonitorPanel {
                 )
             };
 
+        // Interval selector pill group (`1s` / `2s` / `5s` / `10s`)
+        let mut interval_group = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(RADIUS_MD))
+            .bg(rgb_hsla(palette.bg_subtle))
+            .border_1()
+            .border_color(rgba_hsla(palette.border_subtle));
+        for secs in POLL_INTERVAL_OPTIONS {
+            let active = self.poll_interval_secs == secs;
+            interval_group = interval_group.child(
+                div()
+                    .id(("monitor-interval", secs as usize))
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if active {
+                        rgb_hsla(palette.bg_selected)
+                    } else {
+                        rgb_hsla(palette.bg_subtle)
+                    })
+                    .text_size(px(12.0))
+                    .font_medium()
+                    .text_color(if active {
+                        rgb_hsla(palette.accent_text)
+                    } else {
+                        rgb_hsla(palette.text_secondary)
+                    })
+                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_poll_interval_secs(secs, cx);
+                    }))
+                    .child(SharedString::from(format!("{secs}s"))),
+            );
+        }
+
+        let has_session = self.monitor.is_some();
+        let header_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(interval_group)
+            .children(has_session.then(|| {
+                div()
+                    .id("monitor-toggle-pause")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgb_hsla(palette.bg_subtle))
+                    .border_1()
+                    .border_color(rgba_hsla(palette.border_control))
+                    .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.5))
+                    .font_medium()
+                    .text_color(rgb_hsla(palette.text_primary))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_manual_pause(cx);
+                    }))
+                    .child(
+                        Icon::new(if self.manual_paused {
+                            IconName::Play
+                        } else {
+                            IconName::Pause
+                        })
+                        .w(px(13.0))
+                        .h(px(13.0)),
+                    )
+                    .child(SharedString::from(pause_label))
+            }))
+            .children(has_session.then(|| {
+                div()
+                    .id("monitor-refresh-now")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgb_hsla(palette.bg_subtle))
+                    .border_1()
+                    .border_color(rgba_hsla(palette.border_control))
+                    .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.5))
+                    .font_medium()
+                    .text_color(rgb_hsla(palette.text_primary))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_now(cx);
+                    }))
+                    .child(Icon::new(IconName::RefreshCw).w(px(13.0)).h(px(13.0)))
+                    .child(SharedString::from(refresh_label))
+            }))
+            .children(platform_badge.map(|(label, color)| {
+                let (p_bg, p_fg) = palette.tag_pair_hsla(color);
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(p_bg)
+                    .text_color(p_fg)
+                    .text_size(px(12.5))
+                    .font_medium()
+                    .child(SharedString::from(label))
+            }))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(badge_bg)
+                    .text_color(badge_fg)
+                    .text_size(px(12.5))
+                    .font_medium()
+                    .child(SharedString::from(status_badge)),
+            );
+
+        // Independent Host Selector card (supports one-click on-demand SSH connect)
+        let mut selector_card = div()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(RADIUS_LG))
+            .bg(rgb_hsla(palette.bg_surface))
+            .border_1()
+            .border_color(rgba_hsla(palette.border_subtle))
+            .shadow(palette.card_shadow())
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_medium()
+                            .text_color(rgb_hsla(palette.text_secondary))
+                            .child(SharedString::from(select_host_label)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb_hsla(palette.text_muted))
+                            .child(SharedString::from(format!("{}", host_choices.len()))),
+                    ),
+            );
+
+        if host_choices.is_empty() {
+            selector_card = selector_card.child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb_hsla(palette.text_muted))
+                    .child(SharedString::from(no_hosts_label)),
+            );
+        } else {
+            let active_target = self.connecting_host_id.or(self.attached_host_id);
+            let mut pills = div().flex().flex_wrap().gap(px(7.0));
+            for (hid, name, host_os, online) in host_choices {
+                let selected = active_target == Some(hid);
+                let is_connecting = self.connecting_host_id == Some(hid);
+                let icon_color = if selected {
+                    rgb_hsla(palette.accent_text)
+                } else {
+                    let (_, fg) = palette.tag_pair_hsla(host_os.accent_tag_color());
+                    fg
+                };
+                pills = pills.child(
+                    div()
+                        .id(("monitor-host-pill", hid.as_u128() as usize))
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(if selected {
+                            rgb_hsla(palette.bg_selected)
+                        } else {
+                            rgb_hsla(palette.bg_subtle)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            rgba_hsla(palette.accent_border)
+                        } else {
+                            rgba_hsla(palette.border_subtle)
+                        })
+                        .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_and_connect_host(hid, window, cx);
+                        }))
+                        .child(render_os_icon(host_os, IconName::Server, 13.5, icon_color))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_medium()
+                                .text_color(if selected {
+                                    rgb_hsla(palette.accent_text)
+                                } else {
+                                    rgb_hsla(palette.text_primary)
+                                })
+                                .child(SharedString::from(name)),
+                        )
+                        .children((online || is_connecting).then(|| {
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(rgb_hsla(if is_connecting {
+                                    palette.warn
+                                } else {
+                                    palette.ok
+                                }))
+                        })),
+                );
+            }
+            selector_card = selector_card.child(pills);
+        }
+
         let mut disks_card = div()
             .flex_1()
             .p(px(16.0))
@@ -413,6 +904,14 @@ impl Render for MonitorPanel {
             }
         }
 
+        let header_icon = match header_os {
+            Some(os) => render_os_icon(os, IconName::Activity, 19.0, icon_fg),
+            None => Icon::new(IconName::Activity)
+                .w(px(19.0))
+                .h(px(19.0))
+                .into_any_element(),
+        };
+
         let mut root = div()
             .id("monitor-scroll-root")
             .flex()
@@ -445,7 +944,7 @@ impl Render for MonitorPanel {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(IconName::Activity).w(px(19.0)).h(px(19.0))),
+                                    .child(header_icon),
                             )
                             .child(
                                 div()
@@ -456,37 +955,9 @@ impl Render for MonitorPanel {
                                     .child(SharedString::from(title)),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_shrink_0()
-                            .children(platform_badge.map(|(label, color)| {
-                                let (p_bg, p_fg) = palette.tag_pair_hsla(color);
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(p_bg)
-                                    .text_color(p_fg)
-                                    .text_size(px(12.5))
-                                    .font_medium()
-                                    .child(SharedString::from(label))
-                            }))
-                            .child(
-                                div()
-                                    .px(px(12.0))
-                                    .py(px(4.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(badge_bg)
-                                    .text_color(badge_fg)
-                                    .text_size(px(13.0))
-                                    .font_medium()
-                                    .child(SharedString::from(status_badge)),
-                            ),
-                    ),
-            );
+                    .child(header_controls),
+            )
+            .child(selector_card);
 
         if let Some(err) = last_error {
             let clean_err = sanitize_probe_stderr(&err);

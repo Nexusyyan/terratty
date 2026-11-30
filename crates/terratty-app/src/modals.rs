@@ -10,14 +10,15 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
 };
 use terratty_core::{
-    AuthMethod, HostProfile, I18n, ImportedSshHost, Locale, SecretString, TagColor, ThemeMode,
+    AuthMethod, HostOs, HostProfile, I18n, ImportedSshHost, Locale, SecretString, TagColor,
+    ThemeMode,
 };
 use terratty_sftp::SftpClient;
 use terratty_ssh::{HostKeyDecision, HostKeyPromptRequest};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::assets::brand_logo_image;
+use crate::assets::{brand_logo_image, render_os_icon};
 use crate::state::{SshAuthPromptRequest, UpdateStatus};
 use crate::theme::{
     RADIUS_LG, RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla,
@@ -45,6 +46,8 @@ pub struct HostEditorModal {
     pub proxy_jump_input: Entity<InputState>,
     pub notes_input: Entity<InputState>,
     pub tag_color: TagColor,
+    pub host_os: HostOs,
+    pub existing_tags: Vec<String>,
     pub auth_kind: AuthKindSelection,
     pub forward_agent: bool,
 }
@@ -312,6 +315,8 @@ impl HostEditorModal {
             username,
             group,
             tag_color,
+            host_os,
+            existing_tags,
             auth_kind,
             key_path,
             proxy,
@@ -337,6 +342,8 @@ impl HostEditorModal {
                     h.username,
                     h.group_name.unwrap_or_default(),
                     h.tag_color,
+                    h.os,
+                    h.tags,
                     auth_kind,
                     key_path,
                     h.proxy_jump.join(", "),
@@ -354,6 +361,8 @@ impl HostEditorModal {
                     .unwrap_or_else(|_| "root".to_string()),
                 String::new(),
                 TagColor::Sage,
+                HostOs::Auto,
+                Vec::new(),
                 AuthKindSelection::Agent,
                 "~/.ssh/id_ed25519".to_string(),
                 String::new(),
@@ -420,6 +429,8 @@ impl HostEditorModal {
                     .default_value(notes)
             }),
             tag_color,
+            host_os,
+            existing_tags,
             auth_kind,
             forward_agent,
         }
@@ -467,6 +478,21 @@ impl HostEditorModal {
 
         let id = self.editing_id.unwrap_or_else(Uuid::new_v4);
         let now = Utc::now();
+        let mut tags: Vec<String> = self
+            .existing_tags
+            .iter()
+            .filter(|t| {
+                let trimmed = t.trim();
+                !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("other")
+            })
+            .cloned()
+            .collect();
+        if self.tag_color != TagColor::Gray {
+            let cat = self.tag_color.default_category();
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(cat)) {
+                tags.insert(0, cat.to_string());
+            }
+        }
         let mut profile = HostProfile {
             id,
             name,
@@ -476,7 +502,8 @@ impl HostEditorModal {
             group_id: None,
             group_name: (!group_raw.is_empty()).then_some(group_raw),
             tag_color: self.tag_color,
-            tags: vec![self.tag_color.default_category().to_string()],
+            os: self.host_os,
+            tags,
             auth: AuthMethod::Agent,
             proxy_jump,
             forward_agent: self.forward_agent,
@@ -638,16 +665,16 @@ fn modal_shell(
     let (tile_bg, tile_fg) = palette.tag_pair_hsla(icon_color);
     div()
         .w(px(width))
-        .max_h(px(780.0))
+        .max_h(px(804.0))
         .rounded(px(RADIUS_MODAL))
         .bg(rgb_hsla(palette.bg_surface))
         .border_1()
         .border_color(rgba_hsla(palette.border_strong))
         .shadow(palette.modal_shadow())
-        .p(px(18.0))
+        .p(px(16.0))
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(
             div()
                 .flex()
@@ -707,7 +734,70 @@ fn render_host_editor(
     let save_label = i18n.t("common.save").to_string();
     let cancel_label = i18n.t("common.cancel").to_string();
     let tag_label = i18n.t("host.field.tag_color").to_string();
+    let os_label = i18n.t("host.field.os").to_string();
+    let os_auto_label = i18n.t("host.os.auto").to_string();
     let auth_label = i18n.t("host.field.auth_method").to_string();
+
+    let mut os_strip = div().flex().flex_wrap().gap(px(5.0));
+    for os in HostOs::ALL {
+        let active = modal.host_os == os;
+        let label = if os == HostOs::Auto {
+            os_auto_label.clone()
+        } else {
+            os.display_name().to_string()
+        };
+        let icon_color = if active {
+            rgb_hsla(palette.accent_text)
+        } else {
+            let (_, fg) = palette.tag_pair_hsla(os.accent_tag_color());
+            fg
+        };
+        let icon_el = if os == HostOs::Auto {
+            Icon::new(IconName::Cpu)
+                .w(px(13.0))
+                .h(px(13.0))
+                .text_color(icon_color)
+                .into_any_element()
+        } else {
+            render_os_icon(os, IconName::Server, 13.0, icon_color)
+        };
+        os_strip = os_strip.child(
+            div()
+                .id(("host-os-pick", os as usize))
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(3.5))
+                .rounded(px(RADIUS_PILL))
+                .bg(if active {
+                    rgb_hsla(palette.bg_selected)
+                } else {
+                    rgb_hsla(palette.bg_subtle)
+                })
+                .border_1()
+                .border_color(if active {
+                    rgba_hsla(palette.accent_border)
+                } else {
+                    rgba_hsla(palette.border_subtle)
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_xs()
+                .text_color(if active {
+                    rgb_hsla(palette.accent_text)
+                } else {
+                    rgb_hsla(palette.text_secondary)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(ActiveModal::HostEditor(m)) = this.active_modal.as_mut() {
+                        m.host_os = os;
+                        cx.notify();
+                    }
+                }))
+                .child(icon_el)
+                .child(SharedString::from(label)),
+        );
+    }
 
     let mut swatches = div().flex().flex_wrap().gap(px(6.0));
     for color in TagColor::ALL {
@@ -795,6 +885,7 @@ fn render_host_editor(
         .flex()
         .flex_col()
         .gap(px(8.0))
+        .max_h(px(560.0))
         .overflow_y_scroll()
         .child(Input::new(&modal.name_input))
         .child(
@@ -811,6 +902,13 @@ fn render_host_editor(
                 .child(div().flex_1().child(Input::new(&modal.username_input)))
                 .child(div().flex_1().child(Input::new(&modal.group_input))),
         )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(os_label)),
+        )
+        .child(os_strip)
         .child(
             div()
                 .text_xs()
@@ -1321,18 +1419,102 @@ fn render_settings(
         palette,
         cx,
     );
+    let ai_mcp_title = i18n.t("settings.ai_mcp").to_string();
+    let ai_mcp_badge = i18n.t("settings.ai_mcp_badge").to_string();
+    let ai_mcp_desc = i18n.t("settings.ai_mcp_desc").to_string();
+    let ai_mcp_copy = i18n.t("settings.ai_mcp_copy").to_string();
+    let (sky_bg, sky_fg) = palette.tag_pair_hsla(TagColor::Sky);
+    let ai_mcp_card = div()
+        .p(px(10.0))
+        .rounded(px(RADIUS_LG))
+        .bg(rgb_hsla(palette.bg_subtle))
+        .border_1()
+        .border_color(rgba_hsla(palette.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Bot)
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .text_color(sky_fg),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .text_color(rgb_hsla(palette.text_primary))
+                                .truncate()
+                                .child(SharedString::from(ai_mcp_title)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(sky_bg)
+                                .text_color(sky_fg)
+                                .text_size(px(11.0))
+                                .font_medium()
+                                .child(SharedString::from(ai_mcp_badge)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-copy-mcp-config")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded(px(RADIUS_MD))
+                        .bg(rgb_hsla(palette.bg_surface))
+                        .border_1()
+                        .border_color(rgba_hsla(palette.border_control))
+                        .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(12.5))
+                        .font_medium()
+                        .text_color(rgb_hsla(palette.text_primary))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_mcp_config_to_clipboard(cx);
+                        }))
+                        .child(Icon::new(IconName::Copy).w(px(13.0)).h(px(13.0)))
+                        .child(SharedString::from(ai_mcp_copy)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(ai_mcp_desc)),
+        );
 
     let mut body = div()
         .id("settings-scroll")
         .flex()
         .flex_col()
-        .gap(px(9.0))
-        .max_h(px(640.0))
+        .gap(px(7.5))
+        .max_h(px(672.0))
         .overflow_y_scroll()
         // About TerraTTY compact brand card
         .child(
             div()
-                .p(px(10.0))
+                .p(px(9.0))
                 .rounded(px(RADIUS_LG))
                 .bg(rgb_hsla(palette.bg_subtle))
                 .border_1()
@@ -1385,6 +1567,8 @@ fn render_settings(
         )
         // Cross-platform Ed25519 signed Software Updates card
         .child(updater_card)
+        // AI / MCP local automation card (stdio MCP + CLI)
+        .child(ai_mcp_card)
         // Theme segmented pills
         .child(
             div()
@@ -1541,10 +1725,10 @@ fn render_settings(
                 )
                 .child(
                     div()
-                        .w(px(108.0))
+                        .w(px(156.0))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(3.0))
                         .child(
                             div()
                                 .text_size(px(13.0))
@@ -1590,7 +1774,7 @@ fn render_settings(
         // Encrypted Vault Export / Import (Argon2id + ChaCha20-Poly1305)
         .child(
             div()
-                .p(px(11.0))
+                .p(px(10.0))
                 .rounded(px(RADIUS_LG))
                 .bg(rgb_hsla(palette.bg_subtle))
                 .border_1()
@@ -1600,33 +1784,49 @@ fn render_settings(
                 .gap(px(7.0))
                 .child(
                     div()
-                        .text_size(px(13.5))
-                        .font_semibold()
-                        .text_color(rgb_hsla(palette.text_primary))
-                        .child(SharedString::from(vault_section)),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .text_color(rgb_hsla(palette.text_primary))
+                                .child(SharedString::from(vault_section)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.0))
+                                .child(modal_secondary_btn(
+                                    "settings-export-vault",
+                                    export_label,
+                                    palette,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.export_encrypted_vault_from_modal(window, cx);
+                                    }),
+                                ))
+                                .child(modal_secondary_btn(
+                                    "settings-import-vault",
+                                    import_label,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.import_encrypted_vault_from_modal(cx);
+                                    }),
+                                )),
+                        ),
                 )
-                .child(Input::new(&modal.vault_passphrase_input))
-                .child(Input::new(&modal.vault_json_input))
                 .child(
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .child(modal_secondary_btn(
-                            "settings-export-vault",
-                            export_label,
-                            palette,
-                            cx.listener(|this, _, window, cx| {
-                                this.export_encrypted_vault_from_modal(window, cx);
-                            }),
-                        ))
-                        .child(modal_secondary_btn(
-                            "settings-import-vault",
-                            import_label,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.import_encrypted_vault_from_modal(cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .w(px(192.0))
+                                .child(Input::new(&modal.vault_passphrase_input)),
+                        )
+                        .child(div().flex_1().child(Input::new(&modal.vault_json_input))),
                 ),
         );
 
@@ -1643,7 +1843,7 @@ fn render_settings(
         title,
         IconName::Settings,
         TagColor::Sand,
-        540.0,
+        588.0,
         palette,
         cx.listener(|this, _, _, cx| {
             this.active_modal = None;
@@ -2080,7 +2280,7 @@ fn render_updater_card(
     i18n: I18n,
     palette: WarmPalette,
     cx: &mut Context<WorkspaceView>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let section_title = i18n.t("updater.section").to_string();
     let verified_badge = i18n.t("updater.verified_badge").to_string();
     let auto_check_label = i18n.t("updater.auto_check").to_string();
