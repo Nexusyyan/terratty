@@ -200,6 +200,8 @@
   "scripts.broadcast_warning": "Broadcast mode sends this command to every open terminal pane.",
   "scripts.run_broadcast": "Confirm Broadcast",
   "scripts.params_title": "Fill Script Parameters",
+  "scripts.manage": "Manage",
+  "scripts.drawer_empty": "No matching scripts yet.",
   "monitor.title": "Host Monitor",
   "monitor.cpu": "CPU",
   "monitor.memory": "Memory",
