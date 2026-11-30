@@ -23,7 +23,7 @@ use crate::chrome::render_titlebar;
 use crate::forward_view::{ForwardPanel, ForwardPanelEvent};
 use crate::modals::{
     ActiveModal, CommandPaletteModal, HostEditorModal, HostKeyVerifyModal, PassphraseModal,
-    RemoteQuickEditModal, SettingsModal, SshImportModal, render_active_modal,
+    RemoteQuickEditModal, SettingsModal, SettingsTab, SshImportModal, render_active_modal,
 };
 use crate::monitor_view::{MonitorPanel, MonitorPanelEvent};
 use crate::scripts_view::{ScriptDispatchEvent, ScriptsPanel};
@@ -365,7 +365,21 @@ impl WorkspaceView {
                     self.open_local_terminal(window, cx);
                 }
             }
-            StartupPanel::Settings => self.open_settings_modal(window, cx),
+            StartupPanel::Settings => {
+                self.open_settings_modal_tab(SettingsTab::Appearance, window, cx)
+            }
+            StartupPanel::SettingsTerminal => {
+                self.open_settings_modal_tab(SettingsTab::Terminal, window, cx)
+            }
+            StartupPanel::SettingsVault => {
+                self.open_settings_modal_tab(SettingsTab::Vault, window, cx)
+            }
+            StartupPanel::SettingsAutomation => {
+                self.open_settings_modal_tab(SettingsTab::Automation, window, cx)
+            }
+            StartupPanel::SettingsUpdates => {
+                self.open_settings_modal_tab(SettingsTab::Updates, window, cx)
+            }
             StartupPanel::Palette => self.open_command_palette(window, cx),
         }
     }
@@ -848,7 +862,16 @@ impl WorkspaceView {
     }
 
     pub fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let modal = SettingsModal::new(&self.app_state, window, cx);
+        self.open_settings_modal_tab(SettingsTab::Appearance, window, cx);
+    }
+
+    pub fn open_settings_modal_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = SettingsModal::new_with_tab(tab, &self.app_state, window, cx);
         self.active_modal = Some(ActiveModal::Settings(modal));
         cx.notify();
     }
