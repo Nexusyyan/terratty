@@ -1671,7 +1671,7 @@ impl Render for TerminalView {
 struct PreparedRow {
     row_index: usize,
     bg_quads: Vec<(usize, usize, Hsla)>,
-    shaped_runs: Vec<(usize, ShapedLine)>,
+    shaped_runs: Vec<(f32, ShapedLine)>,
 }
 
 struct TerminalPrepaintState {
@@ -1861,21 +1861,125 @@ impl Element for TerminalElement {
                         None
                     };
 
-                    let text_run = TextRun {
-                        len: run.text.len(),
-                        font: resolve_mono_font(&self.font_family, weight, style),
-                        color: fg_hsla,
-                        background_color: None,
-                        underline,
-                        strikethrough,
-                    };
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(run.text.clone()),
-                        font_px,
-                        &[text_run],
-                        None,
-                    );
-                    shaped_runs.push((run.start_col, shaped));
+                    let run_font = resolve_mono_font(&self.font_family, weight, style);
+                    if run.text.is_ascii() {
+                        let text_run = TextRun {
+                            len: run.text.len(),
+                            font: run_font,
+                            color: fg_hsla,
+                            background_color: None,
+                            underline,
+                            strikethrough,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(run.text.clone()),
+                            font_px,
+                            &[text_run],
+                            None,
+                        );
+                        shaped_runs.push(((run.start_col as f32) * cell_width, shaped));
+                    } else {
+                        // Lock non-ASCII and double-width CJK glyphs onto exact terminal grid
+                        // columns so fallback font advance deltas never drift subsequent runs
+                        // or desync cursor/selection coordinates.
+                        let end_col = (run.start_col + run.col_span).min(row.cells.len());
+                        let mut ascii_buf = String::new();
+                        let mut ascii_start_col: Option<usize> = None;
+
+                        for cell in &row.cells[run.start_col..end_col] {
+                            if cell.flags.is_wide_spacer() {
+                                continue;
+                            }
+                            let is_plain_ascii = cell.c.is_ascii()
+                                && cell.zerowidth.is_none()
+                                && !cell.flags.is_wide();
+                            if is_plain_ascii {
+                                if ascii_start_col.is_none() {
+                                    ascii_start_col = Some(cell.col);
+                                }
+                                ascii_buf.push(cell.c);
+                                continue;
+                            }
+
+                            if let Some(start_c) = ascii_start_col.take() {
+                                if !ascii_buf.bytes().all(|b| b == b' ')
+                                    || underline.is_some()
+                                    || strikethrough.is_some()
+                                {
+                                    let seg = std::mem::take(&mut ascii_buf);
+                                    let text_run = TextRun {
+                                        len: seg.len(),
+                                        font: run_font.clone(),
+                                        color: fg_hsla,
+                                        background_color: None,
+                                        underline,
+                                        strikethrough,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        SharedString::from(seg),
+                                        font_px,
+                                        &[text_run],
+                                        None,
+                                    );
+                                    shaped_runs.push(((start_c as f32) * cell_width, shaped));
+                                } else {
+                                    ascii_buf.clear();
+                                }
+                            }
+
+                            let mut grapheme = String::new();
+                            grapheme.push(cell.c);
+                            if let Some(ref extra) = cell.zerowidth {
+                                for &zw in extra {
+                                    grapheme.push(zw);
+                                }
+                            }
+                            let text_run = TextRun {
+                                len: grapheme.len(),
+                                font: run_font.clone(),
+                                color: fg_hsla,
+                                background_color: None,
+                                underline,
+                                strikethrough,
+                            };
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(grapheme),
+                                font_px,
+                                &[text_run],
+                                None,
+                            );
+                            let slot_w = if cell.flags.is_wide() {
+                                cell_width * 2.0
+                            } else {
+                                cell_width
+                            };
+                            let pad_x = ((slot_w - f32::from(shaped.width)) * 0.5).max(0.0);
+                            let x_off = (cell.col as f32) * cell_width + pad_x;
+                            shaped_runs.push((x_off, shaped));
+                        }
+
+                        if let Some(start_c) = ascii_start_col
+                            && (!ascii_buf.bytes().all(|b| b == b' ')
+                                || underline.is_some()
+                                || strikethrough.is_some())
+                        {
+                            let text_run = TextRun {
+                                len: ascii_buf.len(),
+                                font: run_font,
+                                color: fg_hsla,
+                                background_color: None,
+                                underline,
+                                strikethrough,
+                            };
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(ascii_buf),
+                                font_px,
+                                &[text_run],
+                                None,
+                            );
+                            shaped_runs.push(((start_c as f32) * cell_width, shaped));
+                        }
+                    }
                 }
 
                 prepared_rows.push(PreparedRow {
@@ -2010,8 +2114,8 @@ impl Element for TerminalElement {
         let line_height_px = px(cell_h);
         for row in &prepaint.prepared_rows {
             let y = origin_y + (row.row_index as f32) * cell_h;
-            for (start_col, shaped) in &row.shaped_runs {
-                let x = origin_x + (*start_col as f32) * cell_w;
+            for (x_offset, shaped) in &row.shaped_runs {
+                let x = origin_x + *x_offset;
                 let _ = shaped.paint(
                     point(px(x), px(y)),
                     line_height_px,
