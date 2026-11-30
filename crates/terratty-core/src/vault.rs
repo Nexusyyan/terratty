@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -15,13 +15,42 @@ use zeroize::Zeroize;
 
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
-    AppSettings, AuthMethod, ForwardKind, ForwardRule, HostGroup, HostProfile, KnownHostEntry,
-    QuickScript, ScriptParam, TagColor, VaultSnapshot,
+    AppSettings, AuthMethod, ForwardKind, ForwardRule, HostGroup, HostOs, HostProfile,
+    KnownHostEntry, QuickScript, ScriptParam, TagColor, VaultSnapshot,
 };
 use crate::secrets::SecretString;
 
 /// Current SQLite schema version managed via `PRAGMA user_version`.
-pub const VAULT_SCHEMA_VERSION: u32 = 1;
+pub const VAULT_SCHEMA_VERSION: u32 = 2;
+
+/// Platform-standard application data directory housing `vault.db`.
+pub fn default_vault_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.nexusyyan.terratty");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("TerraTTY");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("terratty");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("terratty");
+    }
+    std::env::temp_dir().join("terratty")
+}
 
 /// SQLite page cache cap: `-2000` means 2,000 KiB (~2 MB).
 pub const SQLITE_CACHE_SIZE_KIB: i64 = -2000;
@@ -98,6 +127,14 @@ impl Vault {
         let conn = self.lock_conn()?;
         let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
         Ok(mode)
+    }
+
+    /// Read SQLite `PRAGMA data_version`, which increments whenever another
+    /// connection/process (e.g. `terratty cli` or `terratty mcp`) commits changes.
+    pub fn data_version(&self) -> CoreResult<i64> {
+        let conn = self.lock_conn()?;
+        let ver: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
+        Ok(ver)
     }
 
     fn migrate(&self) -> CoreResult<()> {
@@ -191,6 +228,27 @@ impl Vault {
             tx.commit()?;
         }
 
+        if current_version < 2 {
+            let has_os_col = {
+                let mut stmt = conn.prepare("PRAGMA table_info(hosts);")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                let mut found = false;
+                for col in cols {
+                    if col?.eq_ignore_ascii_case("os") {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            let tx = conn.transaction()?;
+            if !has_os_col {
+                tx.execute_batch("ALTER TABLE hosts ADD COLUMN os TEXT NOT NULL DEFAULT 'auto';")?;
+            }
+            tx.execute_batch("PRAGMA user_version = 2;")?;
+            tx.commit()?;
+        }
+
         Ok(())
     }
 
@@ -226,13 +284,22 @@ impl Vault {
     pub fn get_host(&self, id: Uuid) -> CoreResult<Option<HostProfile>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, hostname, port, username, group_id, group_name, tag_color,
+            "SELECT id, name, hostname, port, username, group_id, group_name, tag_color, os,
                     tags_json, auth_json, proxy_jump_json, forward_agent, keepalive_secs,
                     notes, created_at, updated_at
              FROM hosts WHERE id = ?1",
         )?;
         let row = stmt.query_row([id.to_string()], row_to_host).optional()?;
         row.transpose()
+    }
+
+    pub fn update_host_os(&self, id: Uuid, os: HostOs) -> CoreResult<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE hosts SET os = ?1, updated_at = ?2 WHERE id = ?3",
+            params![os.as_str(), Utc::now().to_rfc3339(), id.to_string()],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn list_hosts(&self) -> CoreResult<Vec<HostProfile>> {
@@ -622,13 +689,13 @@ fn upsert_host_conn(conn: &Connection, host: &HostProfile) -> CoreResult<()> {
     let proxy_jump_json = serde_json::to_string(&host.proxy_jump)?;
     conn.execute(
         "INSERT INTO hosts (
-            id, name, hostname, port, username, group_id, group_name, tag_color,
+            id, name, hostname, port, username, group_id, group_name, tag_color, os,
             tags_json, auth_json, proxy_jump_json, forward_agent, keepalive_secs,
             notes, created_at, updated_at
         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-            ?9, ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17
         )
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
@@ -638,6 +705,7 @@ fn upsert_host_conn(conn: &Connection, host: &HostProfile) -> CoreResult<()> {
             group_id = excluded.group_id,
             group_name = excluded.group_name,
             tag_color = excluded.tag_color,
+            os = excluded.os,
             tags_json = excluded.tags_json,
             auth_json = excluded.auth_json,
             proxy_jump_json = excluded.proxy_jump_json,
@@ -654,6 +722,7 @@ fn upsert_host_conn(conn: &Connection, host: &HostProfile) -> CoreResult<()> {
             host.group_id.map(|id| id.to_string()),
             host.group_name,
             host.tag_color.as_str(),
+            host.os.as_str(),
             tags_json,
             auth_json,
             proxy_jump_json,
@@ -669,7 +738,7 @@ fn upsert_host_conn(conn: &Connection, host: &HostProfile) -> CoreResult<()> {
 
 fn list_hosts_conn(conn: &Connection) -> CoreResult<Vec<HostProfile>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, hostname, port, username, group_id, group_name, tag_color,
+        "SELECT id, name, hostname, port, username, group_id, group_name, tag_color, os,
                 tags_json, auth_json, proxy_jump_json, forward_agent, keepalive_secs,
                 notes, created_at, updated_at
          FROM hosts ORDER BY name ASC",
@@ -691,14 +760,15 @@ fn row_to_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<CoreResult<HostProfi
     let group_id_str: Option<String> = row.get(5)?;
     let group_name: Option<String> = row.get(6)?;
     let tag_color_str: String = row.get(7)?;
-    let tags_json: String = row.get(8)?;
-    let auth_json: String = row.get(9)?;
-    let proxy_jump_json: String = row.get(10)?;
-    let forward_agent: i64 = row.get(11)?;
-    let keepalive_secs: Option<i64> = row.get(12)?;
-    let notes: String = row.get(13)?;
-    let created_at_str: String = row.get(14)?;
-    let updated_at_str: String = row.get(15)?;
+    let os_str: String = row.get(8)?;
+    let tags_json: String = row.get(9)?;
+    let auth_json: String = row.get(10)?;
+    let proxy_jump_json: String = row.get(11)?;
+    let forward_agent: i64 = row.get(12)?;
+    let keepalive_secs: Option<i64> = row.get(13)?;
+    let notes: String = row.get(14)?;
+    let created_at_str: String = row.get(15)?;
+    let updated_at_str: String = row.get(16)?;
 
     Ok((|| -> CoreResult<HostProfile> {
         let port = u16::try_from(port)
@@ -727,6 +797,7 @@ fn row_to_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<CoreResult<HostProfi
             group_id,
             group_name,
             tag_color: TagColor::from_str_lossy(&tag_color_str),
+            os: HostOs::from_str_lossy(&os_str),
             tags,
             auth,
             proxy_jump,
@@ -1132,5 +1203,76 @@ mod tests {
         assert_eq!(dst.list_forwards().unwrap().len(), 1);
         assert_eq!(dst.list_scripts().unwrap().len(), 1);
         assert_eq!(dst.list_groups().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_and_tracks_cross_connection_data_version() {
+        let dir = std::env::temp_dir().join(format!("terratty-v1-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+
+        // Create a legacy v1 schema without the `os` column on `hosts`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE host_groups (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE, color TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE hosts (
+                    id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, hostname TEXT NOT NULL,
+                    port INTEGER NOT NULL, username TEXT NOT NULL, group_id TEXT NULL,
+                    group_name TEXT NULL, tag_color TEXT NOT NULL, tags_json TEXT NOT NULL,
+                    auth_json TEXT NOT NULL, proxy_jump_json TEXT NOT NULL,
+                    forward_agent INTEGER NOT NULL DEFAULT 0, keepalive_secs INTEGER NULL,
+                    notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE forwards (
+                    id TEXT PRIMARY KEY NOT NULL, host_id TEXT NOT NULL, name TEXT NOT NULL,
+                    kind TEXT NOT NULL, bind_host TEXT NOT NULL, bind_port INTEGER NOT NULL,
+                    target_host TEXT NULL, target_port INTEGER NULL,
+                    auto_start INTEGER NOT NULL DEFAULT 0, auto_reconnect INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE scripts (
+                    id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL,
+                    body TEXT NOT NULL, params_json TEXT NOT NULL, auto_run INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE known_hosts_extra (
+                    host_pattern TEXT NOT NULL, key_type TEXT NOT NULL,
+                    fingerprint_sha256 TEXT NOT NULL, public_key_base64 TEXT NOT NULL,
+                    trusted_at TEXT NOT NULL, PRIMARY KEY (host_pattern, key_type)
+                );
+                CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value_json TEXT NOT NULL);
+                INSERT INTO hosts VALUES (
+                    '00000000-0000-0000-0000-000000000001', 'legacy-ubuntu', '198.51.100.9', 22,
+                    'ubuntu', NULL, NULL, 'gray', '[]', '{\"type\":\"agent\"}', '[]', 0, NULL, '',
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                );
+                PRAGMA user_version = 1;
+                ",
+            )
+            .unwrap();
+        }
+
+        // Open with v2 Vault -> automatically adds `os` column preserving legacy rows.
+        let v_gui = Vault::open(&db_path).unwrap();
+        let hosts = v_gui.list_hosts().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].os, HostOs::Auto);
+        assert_eq!(hosts[0].effective_os(), HostOs::Ubuntu);
+
+        let dv1 = v_gui.data_version().unwrap();
+        let v_cli = Vault::open(&db_path).unwrap();
+        assert!(v_cli.update_host_os(hosts[0].id, HostOs::Debian).unwrap());
+        let dv2 = v_gui.data_version().unwrap();
+        assert_ne!(
+            dv1, dv2,
+            "cross-process write must bump PRAGMA data_version"
+        );
+        assert_eq!(v_gui.list_hosts().unwrap()[0].os, HostOs::Debian);
+
+        drop(v_cli);
+        drop(v_gui);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

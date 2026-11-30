@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use terratty_core::HostOs;
 use terratty_ssh::{SshError, SshSession};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -596,6 +597,53 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or(0)
+}
+
+/// Lightweight one-shot remote OS identification over an existing multiplexed [`SshSession`].
+///
+/// Inspects `/etc/os-release` + `uname -s` on POSIX hosts (identifying Ubuntu, Debian,
+/// OpenWrt, Alpine, Arch, Fedora, RHEL/Rocky/CentOS, macOS, FreeBSD, or generic Linux)
+/// and falls back cleanly to Windows detection when POSIX commands are rejected.
+pub async fn detect_remote_os(session: &SshSession) -> Option<HostOs> {
+    let timeout = Duration::from_secs(4);
+    if let Ok(output) = session
+        .exec_command(
+            "cat /etc/os-release 2>/dev/null; uname -s 2>/dev/null",
+            timeout,
+        )
+        .await
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(os) = HostOs::from_probe_output(&stdout) {
+            return Some(os);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr.contains("cmdlet")
+            || stderr.contains("c:\\dev\\null")
+            || stderr.contains("not recognized as an internal or external command")
+        {
+            return Some(HostOs::Windows);
+        }
+    }
+
+    if let Ok(output) = session
+        .exec_command("[Environment]::OSVersion.VersionString", timeout)
+        .await
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(os) = HostOs::from_probe_output(&stdout) {
+            return Some(os);
+        }
+    }
+
+    if let Ok(output) = session.exec_command("ver", timeout).await {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(os) = HostOs::from_probe_output(&stdout) {
+            return Some(os);
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]

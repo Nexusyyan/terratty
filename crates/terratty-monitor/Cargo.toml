@@ -12,8 +12,8 @@ serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+terratty-core.workspace = true
 terratty-ssh.workspace = true
 
 [dev-dependencies]
-terratty-core.workspace = true
 terratty-ssh = { workspace = true, features = ["test-harness"] }
