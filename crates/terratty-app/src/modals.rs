@@ -1333,6 +1333,13 @@ fn render_command_palette(
     let footer_hint = i18n.t("palette.footer_hint").to_string();
     let sftp_label = i18n.t("sftp.title").to_string();
     let monitor_label = i18n.t("monitor.title").to_string();
+    #[cfg(target_os = "windows")]
+    let new_admin_label = i18n.t("chrome.new_admin_tab").to_string();
+    let mod_key = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
 
     items = items
         .child(
@@ -1347,13 +1354,31 @@ fn render_command_palette(
             IconName::SquareTerminal,
             TagColor::Sand,
             new_local_label,
-            "Cmd+T".to_string(),
+            format!("{mod_key}+T"),
             palette,
             cx.listener(|this, _, window, cx| {
                 this.active_modal = None;
                 this.open_local_terminal(window, cx);
             }),
-        ))
+        ));
+
+    #[cfg(target_os = "windows")]
+    {
+        items = items.child(palette_row(
+            "palette-new-admin-local",
+            IconName::Shield,
+            TagColor::Peach,
+            new_admin_label,
+            format!("{mod_key}+Shift+T"),
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.active_modal = None;
+                this.open_admin_local_terminal(window, cx);
+            }),
+        ));
+    }
+
+    items = items
         .child(palette_row(
             "palette-toggle-sftp",
             IconName::Folder,

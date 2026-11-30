@@ -123,7 +123,9 @@ icon_assets!(
         Search,
         Server,
         Settings,
+        Shield,
         ShieldCheck,
+        ShieldPlus,
         Square,
         SquareTerminal,
         Sun,
@@ -172,5 +174,51 @@ impl AssetSource for AppAssets {
             items.append(&mut defaults);
         }
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource;
+
+    use super::{AppAssets, IconName};
+
+    #[test]
+    fn critical_chrome_and_admin_icons_are_embedded() {
+        let required = [
+            IconName::ArrowRightLeft,
+            IconName::Check,
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::Close,
+            IconName::Copy,
+            IconName::Delete,
+            IconName::Download,
+            IconName::Globe,
+            IconName::Play,
+            IconName::Plus,
+            IconName::Shield,
+            IconName::ShieldPlus,
+            IconName::ShieldCheck,
+            IconName::SquareTerminal,
+            IconName::Server,
+            IconName::Settings,
+            IconName::Upload,
+            IconName::Zap,
+            IconName::WindowMinimize,
+            IconName::WindowMaximize,
+            IconName::WindowRestore,
+            IconName::WindowClose,
+        ];
+        for icon in required {
+            let path = icon.path();
+            let loaded = AppAssets
+                .load(path.as_ref())
+                .expect("asset load should not error");
+            assert!(
+                loaded.as_ref().is_some_and(|b| !b.is_empty()),
+                "embedded icon asset missing for path '{path}'"
+            );
+        }
     }
 }

@@ -7534,6 +7534,7 @@ version = "0.2.1"
 dependencies = [
  "chrono",
  "gpui-kit",
+ "raw-window-handle",
  "terratty-core",
  "terratty-forward",
  "terratty-monitor",
@@ -7604,9 +7605,13 @@ name = "terratty-pty"
 version = "0.2.1"
 dependencies = [
  "portable-pty",
+ "ring",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

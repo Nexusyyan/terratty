@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod assets;
 mod chrome;
 mod forward_view;
@@ -32,9 +34,42 @@ fn verify_engine_crates_linked() {
     assert!(terratty_term::crate_ready());
 }
 
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn attach_parent_console_if_needed() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        fn GetFileType(h_file: *mut std::ffi::c_void) -> u32;
+    }
+
+    // Only attach to an interactive parent console when stdout is not already redirected
+    // (preserves piped stdout for scripts and never spawns a new console window).
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if stdout.is_null() || GetFileType(stdout) == FILE_TYPE_UNKNOWN {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(debug_assertions))))]
+fn attach_parent_console_if_needed() {}
+
+fn should_attach_parent_console(first_arg: Option<&str>) -> bool {
+    matches!(first_arg, Some("--version" | "-V" | "cli"))
+}
+
 fn maybe_run_headless_subcommand() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first()?.as_str();
+    if should_attach_parent_console(Some(first)) {
+        attach_parent_console_if_needed();
+    }
     match first {
         "--version" | "-V" => {
             println!("TerraTTY {}", env!("CARGO_PKG_VERSION"));
@@ -74,6 +109,28 @@ fn maybe_run_headless_subcommand() -> Option<i32> {
                     eprintln!("terratty cli error: {err}");
                     Some(1)
                 }
+            }
+        }
+        "elevated-pty" => {
+            let mut spec_path: Option<std::path::PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--spec" {
+                    if let Some(val) = args.get(i + 1) {
+                        spec_path = Some(std::path::PathBuf::from(val));
+                        i += 2;
+                        continue;
+                    }
+                    return Some(2);
+                }
+                i += 1;
+            }
+            let Some(path) = spec_path else {
+                return Some(2);
+            };
+            match terratty_pty::run_elevated_pty_helper(&path) {
+                Ok(()) => Some(0),
+                Err(_) => Some(1),
             }
         }
         _ => None,
@@ -155,4 +212,23 @@ fn main() {
             });
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_attach_parent_console;
+
+    #[test]
+    fn console_attachment_is_limited_to_interactive_cli_subcommands() {
+        assert!(should_attach_parent_console(Some("--version")));
+        assert!(should_attach_parent_console(Some("-V")));
+        assert!(should_attach_parent_console(Some("cli")));
+
+        // GUI launches and piped/headless helpers must never attach or open a console.
+        assert!(!should_attach_parent_console(None));
+        assert!(!should_attach_parent_console(Some("mcp")));
+        assert!(!should_attach_parent_console(Some("elevated-pty")));
+        assert!(!should_attach_parent_console(Some("--demo-workspace")));
+        assert!(!should_attach_parent_console(Some("--theme")));
+    }
 }

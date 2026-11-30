@@ -77,6 +77,7 @@ pub struct TerminalTabSession {
     pub id: Uuid,
     pub title: String,
     pub host_id: Option<Uuid>,
+    pub elevated: bool,
     pub dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
     pub panes: Vec<WeakEntity<TerminalView>>,
@@ -206,9 +207,10 @@ impl WorkspaceView {
                 }
             },
         );
-        let forward_sub = cx.subscribe(
+        let forward_sub = cx.subscribe_in(
             &forward_panel,
-            |this, _panel, event: &ForwardPanelEvent, cx| match event {
+            window,
+            |this, _panel, event: &ForwardPanelEvent, window, cx| match event {
                 ForwardPanelEvent::SessionConnected => {
                     this.monitor_panel
                         .update(cx, |m, cx| m.sync_active_session(cx));
@@ -216,6 +218,9 @@ impl WorkspaceView {
                         this.probe_and_persist_host_os(hid, cx);
                     }
                     cx.notify();
+                }
+                ForwardPanelEvent::OpenAddHost => {
+                    this.open_host_editor(None, window, cx);
                 }
                 ForwardPanelEvent::Toast(msg) => {
                     this.show_toast(msg.clone(), cx);
@@ -487,6 +492,13 @@ impl WorkspaceView {
         self.open_local_terminal_with_focus(true, window, cx);
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn open_admin_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let term = cx.new(|cx| TerminalView::new_local_admin(self.app_state.clone(), window, cx));
+        let title = term.read(cx).status_summary().0;
+        self.spawn_terminal_tab(title, None, term, true, window, cx);
+    }
+
     fn open_local_terminal_with_focus(
         &mut self,
         switch_to_tab: bool,
@@ -608,6 +620,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let tab_id = Uuid::new_v4();
+        let elevated = term.read(cx).is_elevated();
         let dock_key = SharedString::from(format!("term_tab_{tab_id}"));
         let (dock_area, dock_skin) = DockSkin::dock_area(dock_key, Some(1), window, cx);
         dock_skin.set_panel_style(PanelStyle::TabBar, cx);
@@ -625,6 +638,7 @@ impl WorkspaceView {
             id: tab_id,
             title,
             host_id,
+            elevated,
             dock_area,
             _dock_skin: dock_skin,
             panes: vec![term.downgrade()],
@@ -791,11 +805,15 @@ impl WorkspaceView {
             _ => None,
         };
         if let Some((profile, secret_opt)) = built {
+            let saved_id = profile.id;
             self.app_state.update(cx, |st, _| {
                 if let Some((key, secret)) = secret_opt {
                     let _ = st.secrets.set_secret(&key, &secret);
                 }
                 let _ = st.upsert_host(profile);
+            });
+            self.forward_panel.update(cx, |panel, cx| {
+                panel.on_host_saved(saved_id, cx);
             });
             self.active_modal = None;
             cx.notify();
@@ -1556,6 +1574,12 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        #[cfg(target_os = "windows")]
+        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
+            self.open_admin_local_terminal(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if cmd && ks.key.eq_ignore_ascii_case("t") {
             self.open_local_terminal(window, cx);
             cx.stop_propagation();
@@ -1617,6 +1641,8 @@ impl WorkspaceView {
         let find_hint = i18n.t("status.search_hint").to_string();
         let quick_label = i18n.t("chrome.quick_connect").to_string();
         let scripts_label = i18n.t("chrome.panel_scripts").to_string();
+        let admin_badge = i18n.t("terminal.admin_badge").to_string();
+        let is_elevated = tab.elevated;
         let scripts_open = self.term_scripts_drawer_open;
         let mod_key = if cfg!(target_os = "macos") {
             "Cmd"
@@ -1668,6 +1694,23 @@ impl WorkspaceView {
                             )
                             .child(SharedString::from(session_label)),
                     )
+                    .children(is_elevated.then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(rgba_hsla(palette.accent_soft))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.accent_border))
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(rgb_hsla(palette.accent_text))
+                            .child(Icon::new(IconName::Shield).w(px(11.0)).h(px(11.0)))
+                            .child(SharedString::from(admin_badge))
+                    }))
                     .child(
                         div()
                             .text_color(rgb_hsla(palette.text_muted))
@@ -2206,7 +2249,7 @@ impl Render for WorkspaceView {
             .text_color(rgb_hsla(palette.text_primary))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_global_key))
-            .child(render_titlebar(self, palette, cx));
+            .child(render_titlebar(self, window, palette, cx));
 
         match self.active_tab {
             TopTab::Vaults => {
