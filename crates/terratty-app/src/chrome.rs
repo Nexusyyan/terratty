@@ -223,47 +223,7 @@ pub fn render_titlebar(
     let mut right_cluster = div().flex().items_center().flex_shrink_0().gap(px(5.0));
 
     if is_terminal_active {
-        let scripts_open = workspace.term_scripts_drawer_open;
-        let scripts_label = i18n.t("chrome.panel_scripts").to_string();
         right_cluster = right_cluster
-            .child(
-                div()
-                    .id("chrome-terminal-scripts")
-                    .cursor_pointer()
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(if scripts_open {
-                        rgb_hsla(palette.bg_selected)
-                    } else {
-                        rgb_hsla(palette.bg_surface)
-                    })
-                    .border_1()
-                    .border_color(if scripts_open {
-                        rgba_hsla(palette.accent_border)
-                    } else {
-                        rgba_hsla(palette.border_subtle)
-                    })
-                    .hover(|s| {
-                        s.bg(rgb_hsla(palette.bg_selected))
-                            .text_color(rgb_hsla(palette.accent_text))
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(12.5))
-                    .font_medium()
-                    .text_color(if scripts_open {
-                        rgb_hsla(palette.accent_text)
-                    } else {
-                        rgb_hsla(palette.text_secondary)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_terminal_scripts_drawer(window, cx);
-                    }))
-                    .child(Icon::new(IconName::FileCode).w(px(13.5)).h(px(13.5)))
-                    .child(SharedString::from(scripts_label)),
-            )
             .child(chrome_icon_button(
                 "chrome-split-h",
                 IconName::Columns2,
@@ -301,6 +261,17 @@ pub fn render_titlebar(
                 this.open_command_palette(window, cx);
             }),
         ))
+        .children(is_terminal_active.then(|| {
+            chrome_icon_button(
+                "chrome-terminal-scripts",
+                IconName::FileCode,
+                workspace.term_scripts_drawer_open,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_terminal_scripts_drawer(window, cx);
+                }),
+            )
+        }))
         .child(chrome_icon_button(
             "chrome-toggle-theme",
             if is_dark {
