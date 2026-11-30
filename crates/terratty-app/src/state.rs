@@ -48,6 +48,10 @@ pub enum StartupPanel {
     KnownHosts,
     Terminal,
     Settings,
+    SettingsTerminal,
+    SettingsVault,
+    SettingsAutomation,
+    SettingsUpdates,
     Palette,
 }
 
@@ -60,7 +64,13 @@ impl StartupPanel {
             "monitor" => Some(Self::Monitor),
             "known-hosts" | "known_hosts" | "knownhosts" => Some(Self::KnownHosts),
             "terminal" | "shell" => Some(Self::Terminal),
-            "settings" => Some(Self::Settings),
+            "settings" | "settings-appearance" => Some(Self::Settings),
+            "settings-terminal" => Some(Self::SettingsTerminal),
+            "settings-vault" => Some(Self::SettingsVault),
+            "settings-ai" | "settings-mcp" | "settings-automation" => {
+                Some(Self::SettingsAutomation)
+            }
+            "settings-updates" | "settings-about" => Some(Self::SettingsUpdates),
             "palette" | "command-palette" => Some(Self::Palette),
             _ => None,
         }

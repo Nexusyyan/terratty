@@ -338,7 +338,7 @@ pub fn render_titlebar(
                 .text_color(rgb_hsla(palette.accent_text))
                 .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_settings_modal(window, cx);
+                    this.open_settings_modal_tab(crate::modals::SettingsTab::Updates, window, cx);
                 }))
                 .child(Icon::new(IconName::ArrowUp).w(px(12.0)).h(px(12.0)))
                 .child(SharedString::from(label))
