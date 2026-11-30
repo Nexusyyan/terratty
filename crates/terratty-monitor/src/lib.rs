@@ -6,7 +6,7 @@ pub mod ring;
 
 pub use collector::{
     BoxFuture, CommandExecutor, DEFAULT_COMMAND_TIMEOUT, DEFAULT_POLL_INTERVAL, ExecResult,
-    HostMonitorSession, MonitorConfig, SshCommandExecutor,
+    HostMonitorSession, MonitorConfig, SshCommandExecutor, detect_remote_os,
 };
 pub use error::{MonitorError, MonitorResult};
 pub use model::{DiskUsage, HostTelemetrySample, MonitorPlatform, NetThroughput};

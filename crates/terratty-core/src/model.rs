@@ -102,6 +102,250 @@ impl fmt::Display for TagColor {
     }
 }
 
+/// Operating system identity for host icon rendering and display badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOs {
+    #[default]
+    Auto,
+    Ubuntu,
+    Debian,
+    Windows,
+    MacOs,
+    OpenWrt,
+    Alpine,
+    Arch,
+    Fedora,
+    Rhel,
+    FreeBsd,
+    Linux,
+}
+
+impl HostOs {
+    /// All selectable OS options in canonical display order.
+    pub const ALL: [HostOs; 12] = [
+        HostOs::Auto,
+        HostOs::Ubuntu,
+        HostOs::Debian,
+        HostOs::Windows,
+        HostOs::MacOs,
+        HostOs::OpenWrt,
+        HostOs::Linux,
+        HostOs::Alpine,
+        HostOs::Arch,
+        HostOs::Fedora,
+        HostOs::Rhel,
+        HostOs::FreeBsd,
+    ];
+
+    /// Stable snake_case identifier persisted in SQLite and JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HostOs::Auto => "auto",
+            HostOs::Ubuntu => "ubuntu",
+            HostOs::Debian => "debian",
+            HostOs::Windows => "windows",
+            HostOs::MacOs => "macos",
+            HostOs::OpenWrt => "openwrt",
+            HostOs::Alpine => "alpine",
+            HostOs::Arch => "arch",
+            HostOs::Fedora => "fedora",
+            HostOs::Rhel => "rhel",
+            HostOs::FreeBsd => "freebsd",
+            HostOs::Linux => "linux",
+        }
+    }
+
+    /// Human-readable OS label used in pills and pickers.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            HostOs::Auto => "Auto",
+            HostOs::Ubuntu => "Ubuntu",
+            HostOs::Debian => "Debian",
+            HostOs::Windows => "Windows",
+            HostOs::MacOs => "macOS",
+            HostOs::OpenWrt => "OpenWrt",
+            HostOs::Alpine => "Alpine",
+            HostOs::Arch => "Arch",
+            HostOs::Fedora => "Fedora",
+            HostOs::Rhel => "RHEL",
+            HostOs::FreeBsd => "FreeBSD",
+            HostOs::Linux => "Linux",
+        }
+    }
+
+    /// Parse an OS identifier lossily, falling back to `HostOs::Auto`.
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ubuntu" => HostOs::Ubuntu,
+            "debian" | "raspbian" | "kali" | "proxmox" | "pve" => HostOs::Debian,
+            "windows" | "win" | "win32" | "win64" => HostOs::Windows,
+            "macos" | "darwin" | "osx" | "mac" => HostOs::MacOs,
+            "openwrt" | "lede" | "immortalwrt" | "router" => HostOs::OpenWrt,
+            "alpine" => HostOs::Alpine,
+            "arch" | "archlinux" | "manjaro" | "endeavouros" => HostOs::Arch,
+            "fedora" => HostOs::Fedora,
+            "rhel" | "centos" | "rocky" | "almalinux" | "alma" | "ol" | "oraclelinux" => {
+                HostOs::Rhel
+            }
+            "freebsd" | "openbsd" | "netbsd" | "bsd" => HostOs::FreeBsd,
+            "linux" | "nixos" | "opensuse" | "sles" | "gentoo" => HostOs::Linux,
+            _ => HostOs::Auto,
+        }
+    }
+
+    /// Harmonized warm pastel tile color used when a host has no explicit tag color.
+    pub const fn accent_tag_color(self) -> TagColor {
+        match self {
+            HostOs::Ubuntu => TagColor::Peach,
+            HostOs::Debian | HostOs::Rhel | HostOs::FreeBsd => TagColor::Rose,
+            HostOs::Windows | HostOs::Alpine | HostOs::Arch => TagColor::Sky,
+            HostOs::MacOs => TagColor::Sand,
+            HostOs::OpenWrt => TagColor::Teal,
+            HostOs::Fedora => TagColor::Lilac,
+            HostOs::Linux => TagColor::Butter,
+            HostOs::Auto => TagColor::Gray,
+        }
+    }
+
+    /// Non-destructive best-effort OS inference from SSH alias, username, and hostname
+    /// used before a live SSH OS probe has run.
+    pub fn infer_from_profile(name: &str, username: &str, hostname: &str) -> Self {
+        let n = name.trim().to_ascii_lowercase();
+        let u = username.trim().to_ascii_lowercase();
+        let h = hostname.trim().to_ascii_lowercase();
+
+        if u == "ubuntu" || n.contains("ubuntu") {
+            return HostOs::Ubuntu;
+        }
+        if u == "debian" || n.contains("debian") || n.contains("pve") || n.contains("proxmox") {
+            return HostOs::Debian;
+        }
+        if u == "administrator"
+            || n.contains("win")
+            || n.ends_with("-pc")
+            || n.contains("-pc-")
+            || n.contains("laptop")
+            || n.contains("desktop")
+            || n.contains("surface")
+        {
+            return HostOs::Windows;
+        }
+        if n.contains("macbook")
+            || n.contains("macos")
+            || n.contains("imac")
+            || n.contains("darwin")
+            || n.ends_with("-mac")
+        {
+            return HostOs::MacOs;
+        }
+        if n.contains("openwrt")
+            || n.contains("router")
+            || n.contains("lede")
+            || matches!(n.as_str(), "r2s" | "r3s" | "r4s" | "r5s" | "r6s")
+            || n.starts_with("r2s-")
+            || n.starts_with("r3s-")
+            || n.starts_with("r4s-")
+            || n.starts_with("r5s-")
+        {
+            return HostOs::OpenWrt;
+        }
+        if u == "alpine" || n.contains("alpine") {
+            return HostOs::Alpine;
+        }
+        if u == "arch" || n.contains("arch") {
+            return HostOs::Arch;
+        }
+        if u == "fedora" || n.contains("fedora") {
+            return HostOs::Fedora;
+        }
+        if u == "ec2-user"
+            || u == "rocky"
+            || u == "centos"
+            || n.contains("centos")
+            || n.contains("rocky")
+            || n.contains("alma")
+            || n.contains("rhel")
+        {
+            return HostOs::Rhel;
+        }
+        if u == "freebsd" || n.contains("freebsd") || n.contains("bsd") {
+            return HostOs::FreeBsd;
+        }
+        if u == "root"
+            || u == "deploy"
+            || u == "ops"
+            || u == "admin"
+            || n.contains("linux")
+            || n.contains("vps")
+            || n.contains("oracle")
+            || n.contains("gcp")
+            || n.contains("aws")
+            || h.contains("amazonaws")
+        {
+            return HostOs::Linux;
+        }
+        HostOs::Auto
+    }
+
+    /// Parse `/etc/os-release`, `uname -s`, or Windows system identification output.
+    pub fn from_probe_output(output: &str) -> Option<Self> {
+        let mut id_val: Option<String> = None;
+        let mut id_like: Option<String> = None;
+        let mut saw_linux = false;
+
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("microsoft windows")
+                || lower.starts_with("windows_nt")
+                || lower == "windows"
+            {
+                return Some(HostOs::Windows);
+            }
+            if lower == "darwin" || lower.contains("macos") {
+                return Some(HostOs::MacOs);
+            }
+            if lower == "freebsd" || lower == "openbsd" || lower == "netbsd" {
+                return Some(HostOs::FreeBsd);
+            }
+            if lower == "linux" {
+                saw_linux = true;
+            }
+            if let Some(rest) = line.strip_prefix("ID=") {
+                id_val = Some(rest.trim().trim_matches('"').trim_matches('\'').to_string());
+            } else if let Some(rest) = line.strip_prefix("ID_LIKE=") {
+                id_like = Some(rest.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+
+        if let Some(id) = id_val {
+            let parsed = Self::from_str_lossy(&id);
+            if parsed != HostOs::Auto {
+                return Some(parsed);
+            }
+        }
+        if let Some(like) = id_like {
+            for token in like.split_whitespace() {
+                let parsed = Self::from_str_lossy(token);
+                if parsed != HostOs::Auto {
+                    return Some(parsed);
+                }
+            }
+        }
+        if saw_linux { Some(HostOs::Linux) } else { None }
+    }
+}
+
+impl fmt::Display for HostOs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// SSH authentication method configured for a host profile.
 ///
 /// Passwords and passphrases are never stored directly here; only their opaque
@@ -153,6 +397,8 @@ pub struct HostProfile {
     pub group_id: Option<Uuid>,
     pub group_name: Option<String>,
     pub tag_color: TagColor,
+    #[serde(default)]
+    pub os: HostOs,
     pub tags: Vec<String>,
     pub auth: AuthMethod,
     pub proxy_jump: Vec<String>,
@@ -180,6 +426,7 @@ impl HostProfile {
             group_id: None,
             group_name: None,
             tag_color: TagColor::Gray,
+            os: HostOs::Auto,
             tags: Vec::new(),
             auth: AuthMethod::Agent,
             proxy_jump: Vec::new(),
@@ -188,6 +435,15 @@ impl HostProfile {
             notes: String::new(),
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    /// Resolve the best display OS (explicit/detected OS, falling back to profile heuristics).
+    pub fn effective_os(&self) -> HostOs {
+        if self.os != HostOs::Auto {
+            self.os
+        } else {
+            HostOs::infer_from_profile(&self.name, &self.username, &self.hostname)
         }
     }
 
@@ -547,5 +803,37 @@ mod tests {
         let mut values = HashMap::new();
         values.insert("service".to_string(), "sshd".to_string());
         assert_eq!(script.render(&values), "journalctl -u sshd -n 100 -f");
+    }
+
+    #[test]
+    fn host_os_roundtrip_inference_and_probe_parsing() {
+        for os in HostOs::ALL {
+            assert_eq!(HostOs::from_str_lossy(os.as_str()), os);
+        }
+        assert_eq!(
+            HostOs::infer_from_profile("cloud-01", "ubuntu", "198.51.100.1"),
+            HostOs::Ubuntu
+        );
+        assert_eq!(
+            HostOs::infer_from_profile("dev-pc", "Administrator", "198.51.100.2"),
+            HostOs::Windows
+        );
+        assert_eq!(
+            HostOs::infer_from_profile("r3s", "root", "198.51.100.3"),
+            HostOs::OpenWrt
+        );
+        assert_eq!(
+            HostOs::from_probe_output("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n"),
+            Some(HostOs::Ubuntu)
+        );
+        assert_eq!(
+            HostOs::from_probe_output("ID=\"openwrt\"\n"),
+            Some(HostOs::OpenWrt)
+        );
+        assert_eq!(HostOs::from_probe_output("Darwin\n"), Some(HostOs::MacOs));
+        assert_eq!(
+            HostOs::from_probe_output("Microsoft Windows NT 10.0.26200.0\n"),
+            Some(HostOs::Windows)
+        );
     }
 }
