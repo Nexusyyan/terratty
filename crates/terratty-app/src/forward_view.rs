@@ -756,16 +756,6 @@ impl Render for ForwardPanel {
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(RADIUS_SM))
-                                            .bg(rgb_hsla(palette.bg_subtle))
-                                            .text_size(px(12.5))
-                                            .text_color(rgb_hsla(palette.text_muted))
-                                            .child(SharedString::from(host_label)),
-                                    )
-                                    .child(
-                                        div()
                                             .id(("fwd-del", rule_id.as_u128() as usize))
                                             .cursor_pointer()
                                             .p(px(4.0))
@@ -773,6 +763,7 @@ impl Render for ForwardPanel {
                                             .opacity(0.0)
                                             .group_hover(group, |s| s.opacity(1.0))
                                             .text_color(rgb_hsla(palette.danger))
+                                            .hover(|s| s.bg(rgb_hsla(palette.danger_soft)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.app_state.update(cx, |st, _| {
                                                     let _ = st.delete_forward(rule_id);
@@ -784,6 +775,16 @@ impl Render for ForwardPanel {
                                             .child(
                                                 Icon::new(IconName::Delete).w(px(15.0)).h(px(15.0)),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(rgb_hsla(palette.bg_subtle))
+                                            .text_size(px(12.5))
+                                            .text_color(rgb_hsla(palette.text_muted))
+                                            .child(SharedString::from(host_label)),
                                     ),
                             ),
                     );

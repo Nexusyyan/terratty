@@ -1540,6 +1540,8 @@ fn render_settings(
         .w(px(208.0))
         .flex_shrink_0()
         .h_full()
+        .rounded_tl(px(RADIUS_MODAL - 1.0))
+        .rounded_bl(px(RADIUS_MODAL - 1.0))
         .bg(rgb_hsla(palette.bg_chrome))
         .border_r_1()
         .border_color(rgba_hsla(palette.border_subtle))
@@ -2177,7 +2179,6 @@ fn render_settings(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb_hsla(palette.bg_surface))
         // Right section header
         .child(
             div()
