@@ -754,6 +754,56 @@ impl Render for ScriptsPanel {
                                         .gap(px(6.0))
                                         .child(
                                             div()
+                                                .id(("script-edit", script_id.as_u128() as usize))
+                                                .cursor_pointer()
+                                                .p(px(5.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .opacity(0.0)
+                                                .group_hover(group.clone(), |s| s.opacity(1.0))
+                                                .text_color(rgb_hsla(palette.text_secondary))
+                                                .hover(|s| {
+                                                    s.bg(rgba_hsla(palette.bg_hover))
+                                                        .text_color(rgb_hsla(palette.text_primary))
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_editor(
+                                                            Some(s_edit.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    Icon::new(IconName::Pencil)
+                                                        .w(px(15.0))
+                                                        .h(px(15.0)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("script-del", script_id.as_u128() as usize))
+                                                .cursor_pointer()
+                                                .p(px(5.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .opacity(0.0)
+                                                .group_hover(group, |s| s.opacity(1.0))
+                                                .text_color(rgb_hsla(palette.danger))
+                                                .hover(|s| s.bg(rgb_hsla(palette.danger_soft)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.app_state.update(cx, |st, _| {
+                                                        let _ = st.delete_script(script_id);
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Delete)
+                                                        .w(px(15.0))
+                                                        .h(px(15.0)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
                                                 .id(("script-insert", script_id.as_u128() as usize))
                                                 .cursor_pointer()
                                                 .px(px(12.0))
@@ -762,6 +812,7 @@ impl Render for ScriptsPanel {
                                                 .bg(rgb_hsla(palette.bg_subtle))
                                                 .border_1()
                                                 .border_color(rgba_hsla(palette.border_subtle))
+                                                .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
                                                 .text_size(px(13.0))
                                                 .font_medium()
                                                 .text_color(rgb_hsla(palette.text_primary))
@@ -800,51 +851,6 @@ impl Render for ScriptsPanel {
                                                     },
                                                 ))
                                                 .child(SharedString::from(run_label.clone())),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("script-edit", script_id.as_u128() as usize))
-                                                .cursor_pointer()
-                                                .p(px(5.0))
-                                                .rounded(px(RADIUS_SM))
-                                                .opacity(0.0)
-                                                .group_hover(group.clone(), |s| s.opacity(1.0))
-                                                .text_color(rgb_hsla(palette.text_secondary))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_editor(
-                                                            Some(s_edit.clone()),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    Icon::new(IconName::Pencil)
-                                                        .w(px(15.0))
-                                                        .h(px(15.0)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("script-del", script_id.as_u128() as usize))
-                                                .cursor_pointer()
-                                                .p(px(5.0))
-                                                .rounded(px(RADIUS_SM))
-                                                .opacity(0.0)
-                                                .group_hover(group, |s| s.opacity(1.0))
-                                                .text_color(rgb_hsla(palette.danger))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.app_state.update(cx, |st, _| {
-                                                        let _ = st.delete_script(script_id);
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    Icon::new(IconName::Delete)
-                                                        .w(px(15.0))
-                                                        .h(px(15.0)),
-                                                ),
                                         ),
                                 ),
                         )
