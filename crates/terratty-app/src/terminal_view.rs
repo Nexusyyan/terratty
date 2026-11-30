@@ -21,7 +21,9 @@ use gpui_kit::{
     TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
 use terratty_core::{HostProfile, SharedRuntime};
-use terratty_pty::{LocalPty, PtyConfig, PtyEvent};
+#[cfg(target_os = "windows")]
+use terratty_pty::ElevatedPty;
+use terratty_pty::{LocalPty, PtyConfig, PtyEvent, is_current_process_elevated};
 use terratty_ssh::{SessionEvent, SshSession, SshShellEvent};
 use terratty_term::{
     CursorKind, DEFAULT_SCROLLBACK_LINES, FrameCoalescer, KeyInput, Modifiers as TermModifiers,
@@ -48,7 +50,7 @@ pub enum TerminalViewEvent {
 /// Session origin descriptor for display, icons, and reconnect logic.
 #[derive(Debug, Clone)]
 pub enum TerminalSessionKind {
-    Local { shell: String },
+    Local { shell: String, elevated: bool },
     Ssh { host: Box<HostProfile> },
 }
 
@@ -71,6 +73,8 @@ enum SshBridgeEvent {
 /// Active transport backing a `TerminalView`.
 enum TerminalBackend {
     Local(Arc<LocalPty>),
+    #[cfg(target_os = "windows")]
+    ElevatedLocal(Arc<ElevatedPty>),
     Connecting,
     Ssh {
         _session: SshSession,
@@ -115,26 +119,38 @@ pub struct TerminalView {
     exited_banner: Option<String>,
     cached_font_request: String,
     cached_resolved_font: Option<String>,
+    cached_font_fallbacks: Option<FontFallbacks>,
     _reader_task: Option<Task<()>>,
     _blink_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TerminalView {
+    /// Returns `true` when this local terminal session holds elevated (Administrator/root) privileges.
+    pub fn is_elevated(&self) -> bool {
+        matches!(self.kind, TerminalSessionKind::Local { elevated: true, .. })
+    }
+
     /// Compact read-only status summary `(label, (cols, rows), is_live)` for the workspace status bar.
     pub fn status_summary(&self) -> (String, (usize, usize), bool) {
         let dims = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
-        let is_live = matches!(
-            self.backend,
-            TerminalBackend::Local(_) | TerminalBackend::Ssh { .. }
-        );
+        let is_live = match &self.backend {
+            TerminalBackend::Local(_) | TerminalBackend::Ssh { .. } => true,
+            #[cfg(target_os = "windows")]
+            TerminalBackend::ElevatedLocal(_) => true,
+            TerminalBackend::Connecting | TerminalBackend::Disconnected => false,
+        };
         let label = match &self.kind {
-            TerminalSessionKind::Local { shell } => {
+            TerminalSessionKind::Local { shell, elevated } => {
                 let short = std::path::Path::new(shell)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(shell);
-                format!("Local ({short})")
+                if *elevated {
+                    format!("Admin ({short})")
+                } else {
+                    format!("Local ({short})")
+                }
             }
             TerminalSessionKind::Ssh { host } => {
                 format!("SSH {}@{}", host.username, host.hostname)
@@ -146,6 +162,25 @@ impl TerminalView {
     /// Spawn a new interactive local shell terminal pane via `terratty_pty::LocalPty`.
     pub fn new_local(
         app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_local_with_elevation(app_state, false, window, cx)
+    }
+
+    /// Spawn a new Administrator (Windows UAC elevated) or root (`sudo`) local shell pane.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn new_local_admin(
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_local_with_elevation(app_state, true, window, cx)
+    }
+
+    fn new_local_with_elevation(
+        app_state: Entity<AppState>,
+        elevated: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -191,11 +226,13 @@ impl TerminalView {
             .and_then(|n| n.to_str())
             .unwrap_or("shell")
             .to_string();
+        let effective_elevated = elevated || is_current_process_elevated();
 
         let mut view = Self {
             id: Uuid::new_v4(),
             kind: TerminalSessionKind::Local {
                 shell: shell.clone(),
+                elevated: effective_elevated,
             },
             title: shell_label,
             app_state,
@@ -214,13 +251,18 @@ impl TerminalView {
             exited_banner: None,
             cached_font_request: String::new(),
             cached_resolved_font: None,
+            cached_font_fallbacks: None,
             _reader_task: None,
             _blink_task: None,
             _subscriptions: vec![search_sub],
         };
 
         view.attach_focus_observers(window, cx);
-        view.start_local_shell(cx);
+        if elevated && !is_current_process_elevated() {
+            view.start_elevated_local_shell(cx);
+        } else {
+            view.start_local_shell(cx);
+        }
         view.sync_cursor_blink(window, cx);
         view
     }
@@ -291,6 +333,7 @@ impl TerminalView {
             exited_banner: None,
             cached_font_request: String::new(),
             cached_resolved_font: None,
+            cached_font_fallbacks: None,
             _reader_task: None,
             _blink_task: None,
             _subscriptions: vec![search_sub],
@@ -343,6 +386,12 @@ impl TerminalView {
                     tracing::warn!(error = %err, "failed to write to local pty");
                 }
             }
+            #[cfg(target_os = "windows")]
+            TerminalBackend::ElevatedLocal(pty) => {
+                if let Err(err) = pty.write(bytes) {
+                    tracing::warn!(error = %err, "failed to write to elevated pty");
+                }
+            }
             TerminalBackend::Ssh { writer_tx, .. } => {
                 let _ = writer_tx.try_send(SshWriterCmd::Write(bytes.to_vec()));
             }
@@ -381,8 +430,12 @@ impl TerminalView {
     pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.exited_banner = None;
         match &self.kind {
-            TerminalSessionKind::Local { .. } => {
-                self.start_local_shell(cx);
+            TerminalSessionKind::Local { elevated, .. } => {
+                if *elevated && !is_current_process_elevated() {
+                    self.start_elevated_local_shell(cx);
+                } else {
+                    self.start_local_shell(cx);
+                }
             }
             TerminalSessionKind::Ssh { .. } => {
                 self.start_ssh_session(true, cx);
@@ -392,10 +445,207 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn start_elevated_local_shell(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        {
+            let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
+            let shell = match &self.kind {
+                TerminalSessionKind::Local { shell, .. } => Some(shell.clone()),
+                TerminalSessionKind::Ssh { .. } => None,
+            };
+            let current_exe = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(err) => {
+                    self.exited_banner = Some(format!("Failed to locate terratty.exe: {err}"));
+                    self.backend = TerminalBackend::Disconnected;
+                    return;
+                }
+            };
+
+            self.backend = TerminalBackend::Connecting;
+            self.exited_banner = None;
+            self.closed.store(false, Ordering::Release);
+
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.feed_bytes(b"\x1b[33mRequesting Administrator privileges (UAC)...\x1b[0m\r\n");
+            }
+
+            let config = PtyConfig {
+                shell,
+                cols: cols as u16,
+                rows: rows as u16,
+                ..PtyConfig::default()
+            };
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("terratty-uac-launcher".to_string())
+                .spawn(move || {
+                    let res = ElevatedPty::spawn_windows_elevated(&current_exe, config);
+                    let _ = tx.send(res);
+                })
+                .ok();
+
+            let engine = Arc::clone(&self.engine);
+            let closed = Arc::clone(&self.closed);
+
+            let task = cx.spawn(async move |this, cx| {
+                let spawn_res = match rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(terratty_pty::PtyError::Open(
+                        "elevation launcher aborted".to_string(),
+                    )),
+                };
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+
+                let (pty, mut pty_rx) = match spawn_res {
+                    Ok((pty, pty_rx)) => (Arc::new(pty), pty_rx),
+                    Err(err) => {
+                        let reason = err.to_string();
+                        let _ = this.update(cx, |view, cx| {
+                            view.exited_banner = Some(reason);
+                            view.backend = TerminalBackend::Disconnected;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                };
+
+                let ok = this
+                    .update(cx, |view, cx| {
+                        view.backend = TerminalBackend::ElevatedLocal(Arc::clone(&pty));
+                        view.exited_banner = None;
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    let _ = pty.kill();
+                    return;
+                }
+
+                // Sync live viewport size immediately after elevated shell connects.
+                let (c, r) = engine.lock().map(|e| e.size()).unwrap_or((80, 24));
+                let _ = pty.resize(c as u16, r as u16);
+
+                let mut coalescer = FrameCoalescer::default();
+                let mut exited_reason: Option<String> = None;
+
+                loop {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let mut disconnected = false;
+                    if coalescer.is_empty() {
+                        match pty_rx.recv().await {
+                            Some(PtyEvent::Output(bytes)) => {
+                                let _ = coalescer.push(&bytes);
+                            }
+                            Some(PtyEvent::Exit(code)) => {
+                                exited_reason = Some(match code {
+                                    Some(c) => format!("Process exited (status {c})"),
+                                    None => "Process exited".to_string(),
+                                });
+                                disconnected = true;
+                            }
+                            Some(PtyEvent::Error(err)) => {
+                                exited_reason = Some(format!("PTY error: {err}"));
+                                disconnected = true;
+                            }
+                            None => {
+                                disconnected = true;
+                            }
+                        }
+                    }
+
+                    if !disconnected {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(4))
+                            .await;
+                        loop {
+                            match pty_rx.try_recv() {
+                                Ok(PtyEvent::Output(bytes)) => {
+                                    if coalescer.push(&bytes) {
+                                        break;
+                                    }
+                                }
+                                Ok(PtyEvent::Exit(code)) => {
+                                    exited_reason = Some(match code {
+                                        Some(c) => format!("Process exited (status {c})"),
+                                        None => "Process exited".to_string(),
+                                    });
+                                    disconnected = true;
+                                    break;
+                                }
+                                Ok(PtyEvent::Error(err)) => {
+                                    exited_reason = Some(format!("PTY error: {err}"));
+                                    disconnected = true;
+                                    break;
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(batch) = coalescer.take_batch(true) {
+                        let (pty_writes, clipboards) = {
+                            if let Ok(mut eng) = engine.lock() {
+                                eng.feed_bytes(&batch);
+                                (eng.drain_pty_writes(), eng.drain_clipboard_stores())
+                            } else {
+                                (Vec::new(), Vec::new())
+                            }
+                        };
+                        for reply in pty_writes {
+                            let _ = pty.write(&reply);
+                        }
+
+                        let keep_going = this
+                            .update(cx, |view, cx| {
+                                for clip in clipboards {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                                }
+                                if view.active {
+                                    cx.notify();
+                                }
+                            })
+                            .is_ok();
+                        if !keep_going {
+                            break;
+                        }
+                    }
+
+                    if disconnected {
+                        let reason = exited_reason
+                            .unwrap_or_else(|| "Admin shell session ended".to_string());
+                        let _ = this.update(cx, |view, cx| {
+                            view.exited_banner = Some(reason);
+                            view.backend = TerminalBackend::Disconnected;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            });
+            self._reader_task = Some(task);
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.start_local_shell(cx);
+        }
+    }
+
     fn start_local_shell(&mut self, cx: &mut Context<Self>) {
         let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
         let shell = match &self.kind {
-            TerminalSessionKind::Local { shell } => Some(shell.clone()),
+            TerminalSessionKind::Local { shell, .. } => Some(shell.clone()),
             TerminalSessionKind::Ssh { .. } => None,
         };
 
@@ -948,6 +1198,10 @@ impl TerminalView {
                 TerminalBackend::Local(pty) => {
                     let _ = pty.resize(cols as u16, rows as u16);
                 }
+                #[cfg(target_os = "windows")]
+                TerminalBackend::ElevatedLocal(pty) => {
+                    let _ = pty.resize(cols as u16, rows as u16);
+                }
                 TerminalBackend::Ssh { writer_tx, .. } => {
                     let _ = writer_tx.try_send(SshWriterCmd::Resize {
                         cols: cols as u32,
@@ -1371,6 +1625,10 @@ impl Drop for TerminalView {
             TerminalBackend::Local(pty) => {
                 let _ = pty.kill();
             }
+            #[cfg(target_os = "windows")]
+            TerminalBackend::ElevatedLocal(pty) => {
+                let _ = pty.kill();
+            }
             TerminalBackend::Ssh { writer_tx, .. } => {
                 let _ = writer_tx.try_send(SshWriterCmd::Close);
             }
@@ -1419,6 +1677,10 @@ impl BasePanel for TerminalView {
         self._reader_task = None;
         match &self.backend {
             TerminalBackend::Local(pty) => {
+                let _ = pty.kill();
+            }
+            #[cfg(target_os = "windows")]
+            TerminalBackend::ElevatedLocal(pty) => {
                 let _ = pty.kill();
             }
             TerminalBackend::Ssh { writer_tx, .. } => {
@@ -1571,15 +1833,25 @@ impl Render for TerminalView {
         let font_size = state.settings.terminal_font_size.clamp(10.0, 24.0);
         let reconnect_label = state.i18n.t("terminal.reconnect").to_string();
 
-        if self.cached_resolved_font.is_none() || self.cached_font_request != requested_font {
+        if self.cached_resolved_font.is_none()
+            || self.cached_font_fallbacks.is_none()
+            || self.cached_font_request != requested_font
+        {
+            let installed = window.text_system().all_font_names();
+            let resolved = resolve_installed_mono_family_from(&requested_font, &installed);
+            let fallbacks = resolve_mono_fallbacks(&resolved, &installed);
             self.cached_font_request = requested_font.clone();
-            self.cached_resolved_font =
-                Some(resolve_installed_mono_family(&requested_font, window));
+            self.cached_resolved_font = Some(resolved);
+            self.cached_font_fallbacks = Some(fallbacks);
         }
         let font_family = self
             .cached_resolved_font
             .clone()
             .unwrap_or_else(|| default_mono_family().to_string());
+        let font_fallbacks = self
+            .cached_font_fallbacks
+            .clone()
+            .unwrap_or_else(|| resolve_mono_fallbacks(&font_family, &[]));
 
         let is_focused = self.focus_handle.is_focused(window);
         let view_entity = cx.entity().clone();
@@ -1593,6 +1865,7 @@ impl Render for TerminalView {
             cursor_blink_on: self.cursor_blink_on || !is_focused,
             term_palette: term_palette.clone(),
             font_family,
+            font_fallbacks,
             font_size,
             marked_text: self.marked_text.clone(),
             cell_metrics: Rc::clone(&self.cell_metrics),
@@ -1694,6 +1967,7 @@ struct TerminalElement {
     cursor_blink_on: bool,
     term_palette: WarmTermPalette,
     font_family: String,
+    font_fallbacks: FontFallbacks,
     font_size: f32,
     marked_text: String,
     cell_metrics: Rc<Cell<CellMetrics>>,
@@ -1753,7 +2027,12 @@ impl Element for TerminalElement {
         }
 
         let font_px = px(self.font_size);
-        let base_font = resolve_mono_font(&self.font_family, FontWeight::NORMAL, FontStyle::Normal);
+        let base_font = resolve_mono_font(
+            &self.font_family,
+            &self.font_fallbacks,
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        );
         let sample_str = "0000000000";
         let sample_run = TextRun {
             len: sample_str.len(),
@@ -1861,7 +2140,8 @@ impl Element for TerminalElement {
                         None
                     };
 
-                    let run_font = resolve_mono_font(&self.font_family, weight, style);
+                    let run_font =
+                        resolve_mono_font(&self.font_family, &self.font_fallbacks, weight, style);
                     if run.text.is_ascii() {
                         let text_run = TextRun {
                             len: run.text.len(),
@@ -2165,8 +2445,7 @@ fn default_mono_family() -> &'static str {
 
 /// Resolve the first installed monospace font family from the platform preference chain
 /// so missing optional fonts (e.g. JetBrains Mono) never degrade to proportional sans-serif.
-fn resolve_installed_mono_family(requested: &str, window: &Window) -> String {
-    let installed = window.text_system().all_font_names();
+fn resolve_installed_mono_family_from(requested: &str, installed: &[String]) -> String {
     let trimmed = requested.trim();
 
     #[cfg(target_os = "macos")]
@@ -2205,28 +2484,147 @@ fn resolve_installed_mono_family(requested: &str, window: &Window) -> String {
     default_mono_family().to_string()
 }
 
-fn mono_font_fallbacks() -> FontFallbacks {
-    #[cfg(target_os = "macos")]
-    let list = vec![
-        "Menlo".to_string(),
-        "PingFang SC".to_string(),
-        "Apple Symbols".to_string(),
-    ];
-    #[cfg(target_os = "windows")]
-    let list = vec![
-        "Consolas".to_string(),
-        "Microsoft YaHei UI".to_string(),
-        "Segoe UI Symbol".to_string(),
-    ];
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let list = vec![
-        "DejaVu Sans Mono".to_string(),
-        "Noto Sans CJK SC".to_string(),
-    ];
-    FontFallbacks::from_fonts(list)
+fn is_nerd_font_family(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("nerd font")
+        || lower.ends_with(" nf")
+        || lower.ends_with(" nfm")
+        || lower.ends_with(" nf cn")
+        || lower.contains(" nf ")
+        || lower.ends_with(" nerd")
 }
 
-fn resolve_mono_font(family: &str, weight: FontWeight, style: FontStyle) -> Font {
+fn is_weight_or_style_variant(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        " thin",
+        " extralight",
+        " ultralight",
+        " light",
+        " semilight",
+        " medium",
+        " semibold",
+        " demibold",
+        " bold",
+        " extrabold",
+        " black",
+        " heavy",
+        " italic",
+        " oblique",
+        " condensed",
+        " propo",
+    ];
+    SUFFIXES.iter().any(|suffix| lower.contains(suffix))
+}
+
+fn find_installed_nerd_font(primary: &str, installed: &[String]) -> Option<String> {
+    if is_nerd_font_family(primary) {
+        return None;
+    }
+
+    const PREFERRED_NERD_FONTS: &[&str] = &[
+        "Symbols Nerd Font Mono",
+        "Symbols Nerd Font",
+        "JetBrainsMono Nerd Font Mono",
+        "JetBrainsMono Nerd Font",
+        "JetBrainsMono NF",
+        "CaskaydiaMono Nerd Font Mono",
+        "CaskaydiaMono Nerd Font",
+        "CaskaydiaCove Nerd Font Mono",
+        "CaskaydiaCove Nerd Font",
+        "Cascadia Mono NF",
+        "Cascadia Code NF",
+        "Maple Mono NF",
+        "Maple Mono NF CN",
+        "MesloLGS NF",
+        "MesloLGM Nerd Font Mono",
+        "MesloLGM Nerd Font",
+        "FiraCode Nerd Font Mono",
+        "FiraCode Nerd Font",
+        "FiraCode NF",
+        "Hack Nerd Font Mono",
+        "Hack Nerd Font",
+        "Iosevka Nerd Font Mono",
+        "Iosevka Nerd Font",
+        "UbuntuMono Nerd Font Mono",
+        "UbuntuMono Nerd Font",
+        "DejaVuSansM Nerd Font Mono",
+        "DejaVuSansM Nerd Font",
+        "SauceCodePro Nerd Font Mono",
+        "SauceCodePro Nerd Font",
+        "Sarasa Term SC Nerd",
+    ];
+
+    for candidate in PREFERRED_NERD_FONTS {
+        if let Some(found) = installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            return Some(found.clone());
+        }
+    }
+
+    installed
+        .iter()
+        .find(|name| is_nerd_font_family(name) && !is_weight_or_style_variant(name))
+        .or_else(|| installed.iter().find(|name| is_nerd_font_family(name)))
+        .cloned()
+}
+
+fn build_mono_fallback_list(primary: &str, installed: &[String]) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if candidate.eq_ignore_ascii_case(primary)
+            || list.iter().any(|x| x.eq_ignore_ascii_case(&candidate))
+        {
+            return;
+        }
+        list.push(candidate);
+    };
+
+    // 1. Auto-discovered Nerd Font handles Powerline / Devicons / Starship / Oh My Posh PUA glyphs.
+    if let Some(nerd_font) = find_installed_nerd_font(primary, installed) {
+        push_unique(nerd_font);
+    }
+
+    // 2. Color Emoji MUST precede monochrome Symbol fonts so DirectWrite / CoreText never
+    //    hijack emoji codepoints with black-and-white symbol outlines.
+    #[cfg(target_os = "macos")]
+    let platform_defaults = ["Apple Color Emoji", "PingFang SC", "Apple Symbols", "Menlo"];
+    #[cfg(target_os = "windows")]
+    let platform_defaults = [
+        "Segoe UI Emoji",
+        "Microsoft YaHei UI",
+        "Segoe UI Symbol",
+        "Consolas",
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let platform_defaults = ["Noto Color Emoji", "Noto Sans CJK SC", "DejaVu Sans Mono"];
+
+    for candidate in platform_defaults {
+        if installed.is_empty() {
+            push_unique(candidate.to_string());
+        } else if let Some(found) = installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            push_unique(found.clone());
+        }
+    }
+
+    list
+}
+
+fn resolve_mono_fallbacks(primary: &str, installed: &[String]) -> FontFallbacks {
+    FontFallbacks::from_fonts(build_mono_fallback_list(primary, installed))
+}
+
+fn resolve_mono_font(
+    family: &str,
+    fallbacks: &FontFallbacks,
+    weight: FontWeight,
+    style: FontStyle,
+) -> Font {
     let resolved = if family.trim().is_empty() {
         default_mono_family()
     } else {
@@ -2236,7 +2634,7 @@ fn resolve_mono_font(family: &str, weight: FontWeight, style: FontStyle) -> Font
     Font {
         family: SharedString::from(resolved.to_string()),
         features: FontFeatures::default(),
-        fallbacks: Some(mono_font_fallbacks()),
+        fallbacks: Some(fallbacks.clone()),
         weight,
         style,
     }
@@ -2302,5 +2700,105 @@ fn map_gpui_mouse_button(btn: GpuiMouseButton) -> TermMouseButton {
         GpuiMouseButton::Middle => TermMouseButton::Middle,
         GpuiMouseButton::Right => TermMouseButton::Right,
         _ => TermMouseButton::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nerd_font_fallback_prefers_base_family_and_places_color_emoji_before_symbol() {
+        let installed: Vec<String> = [
+            "Cascadia Mono",
+            "Consolas",
+            "Maple Mono NF ExtraLight",
+            "Maple Mono NF",
+            "Maple Mono NF CN",
+            "Microsoft YaHei UI",
+            "Segoe UI Emoji",
+            "Segoe UI Symbol",
+            "Apple Color Emoji",
+            "PingFang SC",
+            "Apple Symbols",
+            "Menlo",
+            "Noto Color Emoji",
+            "Noto Sans CJK SC",
+            "DejaVu Sans Mono",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let fallbacks = build_mono_fallback_list("Cascadia Mono", &installed);
+        assert_eq!(fallbacks.first().map(String::as_str), Some("Maple Mono NF"));
+
+        #[cfg(target_os = "windows")]
+        {
+            let emoji_idx = fallbacks
+                .iter()
+                .position(|f| f == "Segoe UI Emoji")
+                .expect("Segoe UI Emoji should be in fallbacks");
+            let sym_idx = fallbacks
+                .iter()
+                .position(|f| f == "Segoe UI Symbol")
+                .expect("Segoe UI Symbol should be in fallbacks");
+            assert!(
+                emoji_idx < sym_idx,
+                "Segoe UI Emoji must precede Segoe UI Symbol to render color emoji"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let emoji_idx = fallbacks
+                .iter()
+                .position(|f| f == "Apple Color Emoji")
+                .expect("Apple Color Emoji should be in fallbacks");
+            let sym_idx = fallbacks
+                .iter()
+                .position(|f| f == "Apple Symbols")
+                .expect("Apple Symbols should be in fallbacks");
+            assert!(
+                emoji_idx < sym_idx,
+                "Apple Color Emoji must precede Apple Symbols to render color emoji"
+            );
+        }
+    }
+
+    #[test]
+    fn discovers_arbitrary_installed_nerd_font_and_skips_weight_variants() {
+        let installed: Vec<String> = [
+            "Consolas",
+            "CustomMono Nerd Font Light",
+            "CustomMono Nerd Font",
+            "Segoe UI Emoji",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        assert_eq!(
+            find_installed_nerd_font("Consolas", &installed).as_deref(),
+            Some("CustomMono Nerd Font")
+        );
+        // When the primary font is already a Nerd Font, do not append a redundant Nerd fallback.
+        assert_eq!(
+            find_installed_nerd_font("Maple Mono NF CN", &installed),
+            None
+        );
+    }
+
+    #[test]
+    fn prefers_dedicated_symbols_nerd_font_when_installed() {
+        let installed: Vec<String> = ["Cascadia Mono", "Maple Mono NF", "Symbols Nerd Font Mono"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        assert_eq!(
+            find_installed_nerd_font("Cascadia Mono", &installed).as_deref(),
+            Some("Symbols Nerd Font Mono")
+        );
     }
 }

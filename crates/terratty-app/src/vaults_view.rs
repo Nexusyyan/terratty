@@ -315,6 +315,8 @@ fn render_hosts_home(
     let import_short = i18n.t("hosts.import_short").to_string();
     let new_host_label = i18n.t("hosts.new_host").to_string();
     let terminal_label = i18n.t("hosts.terminal").to_string();
+    #[cfg(target_os = "windows")]
+    let admin_terminal_label = i18n.t("hosts.admin_terminal").to_string();
     let all_hosts_label = i18n.t("sidebar.all_hosts").to_string();
     let section_title = i18n.t("hosts.section_title").to_string();
     let count_suffix = i18n.t("hosts.count_suffix").to_string();
@@ -324,7 +326,8 @@ fn render_hosts_home(
     let import_full = i18n.t("sidebar.import_ssh_config").to_string();
 
     // Top action toolbar matching Netcatty ergonomics
-    let toolbar = div()
+    #[allow(unused_mut)]
+    let mut toolbar = div()
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -467,6 +470,34 @@ fn render_hosts_home(
                 .child(Icon::new(IconName::SquareTerminal).w(px(15.0)).h(px(15.0)))
                 .child(SharedString::from(terminal_label.clone())),
         );
+
+    #[cfg(target_os = "windows")]
+    {
+        toolbar = toolbar.child(
+            div()
+                .id("hosts-open-admin-terminal-btn")
+                .cursor_pointer()
+                .h(px(36.0))
+                .px(px(13.0))
+                .rounded(px(RADIUS_MD))
+                .bg(rgba_hsla(palette.accent_soft))
+                .border_1()
+                .border_color(rgba_hsla(palette.accent_border))
+                .shadow(palette.card_shadow())
+                .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(13.5))
+                .font_medium()
+                .text_color(rgb_hsla(palette.accent_text))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_admin_local_terminal(window, cx);
+                }))
+                .child(Icon::new(IconName::Shield).w(px(15.0)).h(px(15.0)))
+                .child(SharedString::from(admin_terminal_label)),
+        );
+    }
 
     // Breadcrumb + optional tag filter strip + section header
     let mut breadcrumb_row = div().flex().items_center().flex_wrap().gap(px(8.0)).child(

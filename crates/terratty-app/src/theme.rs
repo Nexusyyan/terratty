@@ -15,7 +15,7 @@ pub const RADIUS_MODAL: f32 = 20.0;
 pub const RADIUS_PILL: f32 = 9999.0;
 
 pub const TITLEBAR_HEIGHT_MACOS: f32 = 42.0;
-pub const TITLEBAR_HEIGHT_WINDOWS: f32 = 44.0;
+pub const TITLEBAR_HEIGHT_WINDOWS: f32 = 48.0;
 pub const SIDEBAR_WIDTH: f32 = 216.0;
 
 /// Crisp readable desktop typography scale (replaces tiny 11-12px default text).
