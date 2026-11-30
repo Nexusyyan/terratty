@@ -48,9 +48,15 @@
   - 实时原子 TX/RX 流量与活跃连接计数、停止即刻释放端口、以及指数退避自动重连（`1s -> 2s -> 4s -> ... -> 30s`）。
 - **快捷脚本与广播执行**：
   - 支持 `{{param}}` 参数化命令模板、仅插入终端或直接执行模式，以及带醒目安全确认条的多窗格广播开关。
+- **主机操作系统 Logo 与智能识别**：
+  - 主机卡片、列表行与监控选择器自动展示矢量操作系统图标（`Ubuntu`、`Debian`、`Windows`、`macOS`、`OpenWrt`、`Linux`、`Alpine`、`Arch`、`Fedora`、`RHEL`、`FreeBSD`），支持 SSH 连接后自动探测远端系统并落盘，也支持在主机编辑器中手动指定。
 - **零 Agent 主机监控（`terratty-monitor`）**：
+  - 监控页内置独立主机选择栏，无需先开终端标签即可一键按需建立 SSH 连接并开始监控，支持 `1s` / `2s` / `5s` / `10s` 刷新频率切换、手动暂停/继续与立即刷新。
   - 自动探测并适配 **Linux**（`/proc` + `df -Pk`）、**macOS / BSD**（`sysctl` / `vm_stat` / `df -Pk`）与 **Windows**（兼容 PowerShell `pwsh`/`powershell` 与 OpenSSH 默认 `cmd.exe`，采用语言无关的 CIM 原始计数器与 .NET `DriveInfo`/`NetworkInterface`）。
   - 展示 CPU 利用率、Load Average / Windows 处理器队列、内存/Swap（页面文件）、网络收发速率及自动过滤伪文件系统后的磁盘容量。
+- **内置 AI / MCP 与无界面 CLI 自动化**：
+  - 同一原生可执行文件内置本地 stdio JSON-RPC 2.0 MCP 服务（`terratty mcp`）与无界面 JSON CLI（`terratty cli`）。
+  - 支持 Antigravity、Claude Code、Codex、Cursor 等 AI 助手直接编写带 `{{var}}` 参数的快捷脚本、配置端口转发（`-L`/`-R`/`-D`）与整理主机；写入 SQLite WAL 后实时热同步到已打开的 TerraTTY 窗口，全程绝不暴露任何钥匙串密码或私钥口令。
 - **macOS / Windows 双端签名自动更新**：
   - 应用内一键检查、流式下载并重启更新，基于 GitHub Releases 发布签名清单（`latest.json` + `latest.json.sig`）。
   - 强制执行 **Ed25519 数字签名校验** 与 **SHA-256 完整性校验**，通过后执行原子替换并平滑重启（macOS `.app` 包 / Windows 单文件 `.exe`）。
@@ -84,6 +90,48 @@ terratty/
 │   └── bundle/      # macOS Info.plist 打包元数据
 └── scripts/
     └── build-macos-app.sh
+```
+
+## AI / MCP 与 CLI 自动化接入
+
+TerraTTY 在同一原生二进制内内置了本地 **MCP（Model Context Protocol）** 服务与 **无界面 CLI**，让 AI 编程助手可以帮你编写快捷脚本、配置端口转发与整理主机列表——全程不读取系统钥匙串密码，也不会在后台私自执行远端命令。
+
+可在应用内打开 **设置 -> AI / MCP 自动化接入 -> 复制 MCP 配置**，或直接将以下配置粘贴到 Antigravity / Claude Code / Codex / Cursor 的 MCP 配置中：
+
+```json
+{
+  "mcpServers": {
+    "terratty": {
+      "command": "/Applications/TerraTTY.app/Contents/MacOS/terratty",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Windows 用户将 `"command"` 替换为本机 `terratty.exe` 路径即可。内置 MCP 工具包含：`vault_info`、`list_hosts`、`upsert_host`、`delete_host`、`list_groups`、`upsert_group`、`list_scripts`、`upsert_script`、`delete_script`、`list_forwards`、`upsert_forward`、`delete_forward`、`list_known_hosts`。
+
+也可以在终端或任何脚本/Agent 中直接调用 `terratty cli`：
+
+```bash
+# 添加带 {{service}} 参数的快捷脚本（自动提取占位符参数）
+terratty cli script upsert \
+  --name "Restart Service" \
+  --category "Systemd" \
+  --body "sudo systemctl restart {{service}} && sudo systemctl status {{service}} --no-pager"
+
+# 为已有主机别名添加本地（-L）或 SOCKS5（-D）端口转发
+terratty cli forward upsert \
+  --host prod-app \
+  --name "Grafana Tunnel" \
+  --kind local \
+  --bind-port 13000 \
+  --target-host 127.0.0.1 \
+  --target-port 3000
+
+# 查看配置库统计或输出当前二进制对应的 MCP 配置 JSON
+terratty cli info
+terratty cli mcp-config
 ```
 
 ## 安全与隐私设计

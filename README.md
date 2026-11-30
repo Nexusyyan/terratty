@@ -55,9 +55,15 @@ zero-idle-wakeup guardrails:
   - Live atomic TX/RX byte and active connection counters, clean port release on stop, and bounded exponential backoff auto-reconnect (`1s -> 2s -> 4s -> ... -> 30s`).
 - **Quick Scripts & Broadcast**:
   - Reusable command snippets with `{{param}}` parameter templates, insert vs. execute actions, and optional broadcast mode gated behind an explicit safety banner.
+- **Host OS Icons & Smart Organization**:
+  - Vector OS logos (`Ubuntu`, `Debian`, `Windows`, `macOS`, `OpenWrt`, `Linux`, `Alpine`, `Arch`, `Fedora`, `RHEL`, `FreeBSD`) rendered on every host card, list row, and monitor selector, with automatic remote OS detection on SSH connect and manual override in the Host Editor.
 - **Zero-Agent Host Monitor (`terratty-monitor`)**:
+  - Independent host selector strip with one-click on-demand SSH connect directly from the Monitor view, configurable sampling cadence (`1s` / `2s` / `5s` / `10s`), manual Pause/Resume, and Refresh Now.
   - Cross-platform automatic probe detection across **Linux** (`/proc` + `df -Pk`), **macOS / BSD** (`sysctl`, `vm_stat`, `df -Pk`), and **Windows** (direct PowerShell `pwsh`/`powershell` and stock OpenSSH `cmd.exe` via locale-independent CIM raw counters + .NET `DriveInfo`/`NetworkInterface`).
   - CPU, load average / Windows processor queue, memory/swap (pagefile), network throughput deltas, and pseudo-fs-filtered disk capacity charts.
+- **AI / MCP & Headless CLI Automation**:
+  - Built-in stdio JSON-RPC 2.0 MCP server (`terratty mcp`) and non-interactive JSON CLI (`terratty cli`) inside the single native binary.
+  - Allows AI assistants (Antigravity, Claude Code, Codex, Cursor) to create or update Quick Scripts (with automatic `{{var}}` parameter extraction), Port Forwards (`-L`/`-R`/`-D`), Hosts, and Groups. Changes persist to SQLite WAL and hot-reload live into open TerraTTY windows while never exposing passwords or private-key passphrases.
 - **Native Signed Auto-Updates (macOS & Windows)**:
   - One-click in-app update checks and streaming downloads backed by GitHub Releases (`latest.json` + `latest.json.sig`).
   - Mandatory **Ed25519 signature verification** + **SHA-256 payload verification** before atomic `.app` bundle (macOS) or `.exe` (Windows) swap and relaunch.
@@ -91,6 +97,48 @@ terratty/
 │   └── bundle/      # macOS Info.plist bundle metadata
 └── scripts/
     └── build-macos-app.sh
+```
+
+## AI / MCP & CLI Integration
+
+TerraTTY ships a built-in local **MCP (Model Context Protocol)** server and **headless CLI** in the same binary so AI coding agents can write Quick Scripts, configure Port Forwards, and organize Hosts on your behalf — without ever reading OS Keychain passwords or executing commands behind your back.
+
+Open **Settings -> AI & MCP Automation -> Copy MCP Config**, or paste the following into your MCP client config (Antigravity, Claude Code, Codex, Cursor):
+
+```json
+{
+  "mcpServers": {
+    "terratty": {
+      "command": "/Applications/TerraTTY.app/Contents/MacOS/terratty",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+On Windows, point `"command"` at your `terratty.exe` path. Exposed MCP tools include `vault_info`, `list_hosts`, `upsert_host`, `delete_host`, `list_groups`, `upsert_group`, `list_scripts`, `upsert_script`, `delete_script`, `list_forwards`, `upsert_forward`, `delete_forward`, and `list_known_hosts`.
+
+You can also automate TerraTTY directly from any shell or terminal agent via `terratty cli`:
+
+```bash
+# Add a parameterized Quick Script (auto-extracts {{service}})
+terratty cli script upsert \
+  --name "Restart Service" \
+  --category "Systemd" \
+  --body "sudo systemctl restart {{service}} && sudo systemctl status {{service}} --no-pager"
+
+# Add a Local (-L) or SOCKS5 (-D) port forward bound to a saved host alias
+terratty cli forward upsert \
+  --host prod-app \
+  --name "Grafana Tunnel" \
+  --kind local \
+  --bind-port 13000 \
+  --target-host 127.0.0.1 \
+  --target-port 3000
+
+# Inspect vault counts or print your machine's exact MCP JSON snippet
+terratty cli info
+terratty cli mcp-config
 ```
 
 ## Security & Privacy
