@@ -6,9 +6,9 @@ use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, img, px,
 };
-use terratty_core::{HostProfile, TagColor};
+use terratty_core::{HostOs, HostProfile, TagColor};
 
-use crate::assets::brand_logo_image;
+use crate::assets::{brand_logo_image, render_os_icon};
 use crate::state::KnownHostSource;
 use crate::theme::{
     FONT_BASE, FONT_LG, FONT_MD, FONT_SM, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
@@ -302,6 +302,9 @@ fn render_hosts_home(
 
     let mut present_tags: Vec<(TagColor, usize)> = Vec::new();
     for tag in TagColor::ALL {
+        if tag == TagColor::Gray {
+            continue;
+        }
         let count = state.hosts.iter().filter(|h| h.tag_color == tag).count();
         if count > 0 {
             present_tags.push((tag, count));
@@ -762,11 +765,10 @@ fn render_hosts_home(
                     .flex_col()
                     .overflow_hidden();
                 for (host, connected) in filtered_hosts {
-                    let tag_key = format!("host.tag.{}", host.tag_color.default_category());
-                    let tag_label = i18n.t(&tag_key).to_string();
+                    let badge = resolve_host_badge(&host, i18n);
                     table = table.child(render_host_list_row(
                         host,
-                        tag_label,
+                        badge,
                         selected_host_id,
                         connected,
                         palette,
@@ -787,12 +789,66 @@ fn render_hosts_home(
         .child(scroll_body)
 }
 
-fn host_tile_colors(color: TagColor, palette: WarmPalette) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
-    if color == TagColor::Gray {
-        // Warm signature terracotta badge for default/uncategorized servers
+/// Resolve the informative right-side pill for a host row, avoiding noisy "Other" placeholders.
+///
+/// Priority: explicit group name -> first non-"other" custom tag -> non-Gray tag category ->
+/// detected/inferred OS name -> omitted when unknown.
+fn resolve_host_badge(host: &HostProfile, i18n: terratty_core::I18n) -> Option<(String, TagColor)> {
+    if let Some(ref grp) = host.group_name {
+        let trimmed = grp.trim();
+        if !trimmed.is_empty() {
+            let color = if host.tag_color != TagColor::Gray {
+                host.tag_color
+            } else {
+                host.effective_os().accent_tag_color()
+            };
+            return Some((trimmed.to_string(), color));
+        }
+    }
+    if let Some(custom_tag) = host
+        .tags
+        .iter()
+        .map(|t| t.trim())
+        .find(|t| !t.is_empty() && !t.eq_ignore_ascii_case("other"))
+    {
+        let color = if host.tag_color != TagColor::Gray {
+            host.tag_color
+        } else {
+            host.effective_os().accent_tag_color()
+        };
+        return Some((custom_tag.to_string(), color));
+    }
+    if host.tag_color != TagColor::Gray {
+        let tag_key = format!("host.tag.{}", host.tag_color.default_category());
+        return Some((i18n.t(&tag_key).to_string(), host.tag_color));
+    }
+    let effective_os = host.effective_os();
+    if effective_os != HostOs::Auto {
+        return Some((
+            effective_os.display_name().to_string(),
+            effective_os.accent_tag_color(),
+        ));
+    }
+    None
+}
+
+fn host_tile_colors(
+    tag_color: TagColor,
+    effective_os: HostOs,
+    palette: WarmPalette,
+) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+    let resolved = if tag_color != TagColor::Gray {
+        tag_color
+    } else if effective_os != HostOs::Auto {
+        effective_os.accent_tag_color()
+    } else {
+        TagColor::Gray
+    };
+    if resolved == TagColor::Gray {
+        // Warm signature terracotta badge for completely uncategorized generic servers
         (rgb_hsla(palette.accent), rgb_hsla(palette.on_accent))
     } else {
-        palette.tag_pair_hsla(color)
+        palette.tag_pair_hsla(resolved)
     }
 }
 
@@ -805,8 +861,9 @@ fn render_host_card(
 ) -> impl IntoElement {
     let host_id = host.id;
     let is_selected = selected_host_id == Some(host_id);
-    let (tile_bg, tile_fg) = host_tile_colors(host.tag_color, palette);
-    let icon = icon_for_tag(host.tag_color);
+    let effective_os = host.effective_os();
+    let (tile_bg, tile_fg) = host_tile_colors(host.tag_color, effective_os, palette);
+    let fallback_icon = icon_for_tag(host.tag_color);
     let endpoint = host.endpoint_display();
     let host_for_dbl = host.clone();
     let host_for_connect = host.clone();
@@ -848,7 +905,7 @@ fn render_host_card(
                 }
             }),
         )
-        // Spacious 44x44 warm rounded icon tile
+        // Spacious 44x44 warm rounded OS logo tile
         .child(
             div()
                 .w(px(44.0))
@@ -860,7 +917,7 @@ fn render_host_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(icon).w(px(20.0)).h(px(20.0))),
+                .child(render_os_icon(effective_os, fallback_icon, 21.0, tile_fg)),
         )
         // Host title + endpoint
         .child(
@@ -963,7 +1020,7 @@ fn render_host_card(
 
 fn render_host_list_row(
     host: HostProfile,
-    tag_label: String,
+    badge: Option<(String, TagColor)>,
     selected_host_id: Option<uuid::Uuid>,
     is_connected: bool,
     palette: WarmPalette,
@@ -971,9 +1028,9 @@ fn render_host_list_row(
 ) -> impl IntoElement {
     let host_id = host.id;
     let is_selected = selected_host_id == Some(host_id);
-    let (tile_bg, tile_fg) = host_tile_colors(host.tag_color, palette);
-    let (pill_bg, pill_fg) = palette.tag_pair_hsla(host.tag_color);
-    let icon = icon_for_tag(host.tag_color);
+    let effective_os = host.effective_os();
+    let (tile_bg, tile_fg) = host_tile_colors(host.tag_color, effective_os, palette);
+    let fallback_icon = icon_for_tag(host.tag_color);
     let endpoint = host.endpoint_display();
     let host_for_dbl = host.clone();
     let host_for_connect = host.clone();
@@ -1024,7 +1081,7 @@ fn render_host_list_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Icon::new(icon).w(px(17.0)).h(px(17.0))),
+                        .child(render_os_icon(effective_os, fallback_icon, 18.0, tile_fg)),
                 )
                 .child(
                     div()
@@ -1059,7 +1116,8 @@ fn render_host_list_row(
                         .truncate()
                         .child(SharedString::from(endpoint)),
                 )
-                .child(
+                .children(badge.map(|(label, color)| {
+                    let (pill_bg, pill_fg) = palette.tag_pair_hsla(color);
                     div()
                         .px(px(8.0))
                         .py(px(2.0))
@@ -1068,8 +1126,8 @@ fn render_host_list_row(
                         .text_color(pill_fg)
                         .text_size(px(12.0))
                         .font_medium()
-                        .child(SharedString::from(tag_label)),
-                ),
+                        .child(SharedString::from(label))
+                })),
         )
         .child(
             div()

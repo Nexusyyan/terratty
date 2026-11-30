@@ -32,7 +32,58 @@ fn verify_engine_crates_linked() {
     assert!(terratty_term::crate_ready());
 }
 
+fn maybe_run_headless_subcommand() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first()?.as_str();
+    match first {
+        "--version" | "-V" => {
+            println!("TerraTTY {}", env!("CARGO_PKG_VERSION"));
+            Some(0)
+        }
+        "mcp" => {
+            let mut data_dir = terratty_core::default_vault_data_dir();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--data-dir" {
+                    if let Some(val) = args.get(i + 1) {
+                        data_dir = std::path::PathBuf::from(val);
+                        i += 2;
+                        continue;
+                    }
+                    eprintln!("error: --data-dir requires a path argument");
+                    return Some(2);
+                }
+                i += 1;
+            }
+            match terratty_core::run_mcp_stdio(data_dir) {
+                Ok(()) => Some(0),
+                Err(err) => {
+                    eprintln!("terratty mcp error: {err}");
+                    Some(1)
+                }
+            }
+        }
+        "cli" => {
+            let data_dir = terratty_core::default_vault_data_dir();
+            match terratty_core::run_cli(&args[1..], data_dir) {
+                Ok(out) => {
+                    println!("{out}");
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("terratty cli error: {err}");
+                    Some(1)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 fn main() {
+    if let Some(code) = maybe_run_headless_subcommand() {
+        std::process::exit(code);
+    }
     verify_engine_crates_linked();
     terratty_core::cleanup_stale_updater_files();
     let cli = CliOptions::parse_from_env();

@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use terratty_core::{
-    AppSettings, AuthMethod, AvailableUpdate, CoreResult, ForwardRule, HostGroup, HostProfile,
-    I18n, KeyringSecretStore, KnownHostEntry, Locale, MemorySecretStore, MemorySnapshot,
-    QuickScript, ScriptParam, SecretStore, SecretString, SharedRuntime, StagedUpdate, TagColor,
-    ThemeMode, Vault, current_memory_snapshot,
+    AppSettings, AuthMethod, AvailableUpdate, CoreResult, ForwardRule, HostGroup, HostOs,
+    HostProfile, I18n, KeyringSecretStore, KnownHostEntry, Locale, MemorySecretStore,
+    MemorySnapshot, QuickScript, ScriptParam, SecretStore, SecretString, SharedRuntime,
+    StagedUpdate, TagColor, ThemeMode, Vault, current_memory_snapshot, default_vault_data_dir,
 };
 use terratty_forward::ForwardManager;
 use terratty_ssh::{
@@ -194,6 +194,8 @@ pub struct AppState {
     pub forward_manager: Arc<ForwardManager>,
     /// Live cross-platform auto-updater state shared by top chrome and Settings modal.
     pub update_status: UpdateStatus,
+    /// Last observed SQLite `PRAGMA data_version` for cross-process CLI/MCP hot-reload.
+    pub last_vault_data_version: i64,
     host_key_tx: mpsc::Sender<HostKeyPromptRequest>,
     host_key_rx: Option<mpsc::Receiver<HostKeyPromptRequest>>,
     auth_prompt_tx: mpsc::Sender<SshAuthPromptRequest>,
@@ -237,6 +239,7 @@ impl AppState {
         let (host_key_tx, host_key_rx) = mpsc::channel(16);
         let (auth_prompt_tx, auth_prompt_rx) = mpsc::channel(16);
 
+        let initial_data_version = vault.data_version().unwrap_or(0);
         let mut state = Self {
             vault,
             secrets,
@@ -255,6 +258,7 @@ impl AppState {
             active_ssh_host_id: None,
             forward_manager: Arc::new(ForwardManager::new()),
             update_status: UpdateStatus::Idle,
+            last_vault_data_version: initial_data_version,
             host_key_tx,
             host_key_rx: Some(host_key_rx),
             auth_prompt_tx,
@@ -490,7 +494,46 @@ impl AppState {
         self.hosts = self.vault.list_hosts()?;
         self.forwards = self.vault.list_forwards()?;
         self.scripts = self.vault.list_scripts()?;
+        if let Ok(ver) = self.vault.data_version() {
+            self.last_vault_data_version = ver;
+        }
         Ok(())
+    }
+
+    /// Detect commits written by external `terratty cli` / `terratty mcp` processes
+    /// via SQLite `PRAGMA data_version` and hot-reload vault collections into memory.
+    pub fn sync_external_vault_changes(&mut self) -> bool {
+        let Ok(current) = self.vault.data_version() else {
+            return false;
+        };
+        if current == self.last_vault_data_version {
+            return false;
+        }
+        self.last_vault_data_version = current;
+        self.reload_all().is_ok()
+    }
+
+    /// Persist a detected remote OS for a host whose OS is still `HostOs::Auto`.
+    pub fn set_host_os_if_auto(&mut self, host_id: Uuid, detected: HostOs) -> bool {
+        if detected == HostOs::Auto {
+            return false;
+        }
+        let Some(host) = self.hosts.iter_mut().find(|h| h.id == host_id) else {
+            return false;
+        };
+        if host.os != HostOs::Auto {
+            return false;
+        }
+        if self
+            .vault
+            .update_host_os(host_id, detected)
+            .unwrap_or(false)
+        {
+            host.os = detected;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn save_settings(&mut self) -> CoreResult<()> {
@@ -514,6 +557,9 @@ impl AppState {
         {
             host.id = existing.id;
             host.created_at = existing.created_at;
+            if host.os == HostOs::Auto {
+                host.os = existing.os;
+            }
         }
         let id = host.id;
         self.vault.upsert_host(&host)?;
@@ -679,6 +725,7 @@ impl AppState {
         h_prod.group_id = Some(g_prod.id);
         h_prod.group_name = Some("Production".to_string());
         h_prod.tag_color = TagColor::Rose;
+        h_prod.os = HostOs::Ubuntu;
         h_prod.tags = vec!["prod".to_string(), "api".to_string()];
         h_prod.proxy_jump = vec!["bastion-edge".to_string()];
         h_prod.auth = AuthMethod::PrivateKey {
@@ -691,6 +738,7 @@ impl AppState {
         h_db.group_id = Some(g_prod.id);
         h_db.group_name = Some("Production".to_string());
         h_db.tag_color = TagColor::Teal;
+        h_db.os = HostOs::Debian;
         h_db.tags = vec!["db".to_string(), "prod".to_string()];
         h_db.proxy_jump = vec!["bastion-edge".to_string()];
 
@@ -699,6 +747,7 @@ impl AppState {
         h_bastion.group_id = Some(g_edge.id);
         h_bastion.group_name = Some("Edge & Bastion".to_string());
         h_bastion.tag_color = TagColor::Lilac;
+        h_bastion.os = HostOs::Alpine;
         h_bastion.tags = vec!["bastion".to_string()];
         h_bastion.forward_agent = true;
 
@@ -706,30 +755,35 @@ impl AppState {
         h_lab.group_id = Some(g_lab.id);
         h_lab.group_name = Some("Homelab".to_string());
         h_lab.tag_color = TagColor::Sage;
+        h_lab.os = HostOs::OpenWrt;
         h_lab.tags = vec!["homelab".to_string()];
 
         let mut h_stage = HostProfile::new("staging-worker", "10.24.8.21", "deploy");
         h_stage.group_id = Some(g_prod.id);
         h_stage.group_name = Some("Production".to_string());
         h_stage.tag_color = TagColor::Butter;
+        h_stage.os = HostOs::Rhel;
         h_stage.tags = vec!["staging".to_string()];
 
         let mut h_edge = HostProfile::new("edge-cdn-hk", "198.51.100.24", "ubuntu");
         h_edge.group_id = Some(g_edge.id);
         h_edge.group_name = Some("Edge & Bastion".to_string());
         h_edge.tag_color = TagColor::Sky;
+        h_edge.os = HostOs::Windows;
         h_edge.tags = vec!["edge".to_string()];
 
         let mut h_work = HostProfile::new("dev-workstation", "192.168.10.42", "dev");
         h_work.group_id = Some(g_lab.id);
         h_work.group_name = Some("Homelab".to_string());
         h_work.tag_color = TagColor::Sand;
+        h_work.os = HostOs::MacOs;
         h_work.tags = vec!["local".to_string()];
 
         let mut h_relay = HostProfile::new("relay-tunnel-01", "203.0.113.45", "ubuntu");
         h_relay.group_id = Some(g_edge.id);
         h_relay.group_name = Some("Edge & Bastion".to_string());
         h_relay.tag_color = TagColor::Peach;
+        h_relay.os = HostOs::Linux;
         h_relay.tags = vec!["tunnel".to_string()];
 
         for host in [
@@ -897,31 +951,7 @@ pub fn parse_jump_spec(spec: &str, default_user: &str) -> (String, String, u16) 
 
 /// Platform-standard application data directory for storing the SQLite vault.
 pub fn default_app_data_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("com.nexusyyan.terratty");
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("TerraTTY");
-        }
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("terratty");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("terratty");
-    }
-    std::env::temp_dir().join("terratty")
+    default_vault_data_dir()
 }
 
 #[cfg(test)]
