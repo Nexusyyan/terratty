@@ -1,3 +1,5 @@
+mod elevated;
+
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::path::Path;
@@ -6,6 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+pub use elevated::{
+    ElevatedPty, ElevatedPtySpec, is_current_process_elevated, run_elevated_pty_helper,
+};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
 use tokio::sync::mpsc;

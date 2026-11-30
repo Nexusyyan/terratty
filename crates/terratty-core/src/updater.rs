@@ -658,6 +658,10 @@ fn prepare_macos_app_zip(_staging_dir: &Path, zip_path: &Path) -> UpdaterResult<
 
 #[cfg(target_os = "windows")]
 fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterResult<PathBuf> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let extracted_dir = staging_dir.join("extracted");
     fs::create_dir_all(&extracted_dir)?;
 
@@ -667,6 +671,7 @@ fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterR
         "$ProgressPreference='SilentlyContinue'; Expand-Archive -LiteralPath '{zip_arg}' -DestinationPath '{dst_arg}' -Force"
     );
     let status = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -675,6 +680,9 @@ fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterR
             "-Command",
             &ps_cmd,
         ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()?;
     if !status.success() {
         return Err(UpdaterError::VerificationFailed(format!(
