@@ -604,6 +604,11 @@ impl SshSession {
         self.inner.connected.load(Ordering::Acquire) && !self.inner.handle.is_closed()
     }
 
+    /// Returns true if both handles reference the exact same underlying SSH transport session.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Subscribe to session lifecycle events (disconnect notices and auth banners).
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
         self.inner.events_tx.subscribe()
