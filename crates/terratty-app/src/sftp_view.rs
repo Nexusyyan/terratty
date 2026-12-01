@@ -1183,6 +1183,7 @@ impl Render for SftpPanel {
                         format!("{pct:.0}% ({}/s)", format_bytes(speed as u64))
                     }
                     TransferStatus::Completed => "Done".to_string(),
+                    TransferStatus::Skipped => "Skipped".to_string(),
                     TransferStatus::Cancelled => "Cancelled".to_string(),
                     TransferStatus::Failed(e) => format!("Err: {e}"),
                 };
