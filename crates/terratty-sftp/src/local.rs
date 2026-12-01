@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::error::{SftpError, SftpResult};
-use crate::model::{FileEntry, sort_file_entries};
+use crate::model::{FileEntry, FileVersionFingerprint, TargetSnapshot, sort_file_entries};
 
 /// List entries in a local directory using the same [`FileEntry`] schema as remote SFTP panes.
 pub fn list_local_dir(path: &Path) -> SftpResult<Vec<FileEntry>> {
@@ -33,6 +33,51 @@ pub fn stat_local(path: &Path) -> SftpResult<FileEntry> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     Ok(metadata_to_entry(path, name, &meta))
+}
+
+/// Capture a local file's version fingerprint (`size` + `modified_unix` + sub-second nanos).
+pub fn stat_local_fingerprint(path: &Path) -> SftpResult<FileVersionFingerprint> {
+    let meta = fs::metadata(path)?;
+    Ok(metadata_to_fingerprint(&meta))
+}
+
+/// Inspect a local destination path to determine whether it exists and capture its fingerprint.
+pub fn snapshot_local_target(path: &Path) -> SftpResult<TargetSnapshot> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let is_dir = if meta.file_type().is_symlink() {
+                fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+            } else {
+                meta.is_dir()
+            };
+            let fingerprint = if is_dir {
+                None
+            } else {
+                Some(metadata_to_fingerprint(&meta))
+            };
+            Ok(TargetSnapshot {
+                exists: true,
+                is_dir,
+                fingerprint,
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TargetSnapshot::absent()),
+        Err(err) => Err(SftpError::Io(err)),
+    }
+}
+
+fn metadata_to_fingerprint(meta: &fs::Metadata) -> FileVersionFingerprint {
+    let (modified_unix, modified_subsec_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (Some(d.as_secs() as i64), Some(d.subsec_nanos())))
+        .unwrap_or((None, None));
+    FileVersionFingerprint {
+        size: meta.len(),
+        modified_unix,
+        modified_subsec_nanos,
+    }
 }
 
 /// Create a local directory (including missing parent directories).

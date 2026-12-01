@@ -7620,6 +7620,7 @@ version = "0.2.2"
 dependencies = [
  "russh-sftp",
  "serde",
+ "serde_json",
  "terratty-core",
  "terratty-ssh",
  "thiserror 2.0.21",

@@ -11,9 +11,18 @@ pub use client::{
     DEFAULT_TEXT_MAX_BYTES, DEFAULT_TRANSFER_CHUNK_SIZE, SftpClient, join_remote_path,
 };
 pub use error::{SftpError, SftpResult};
-pub use local::{delete_local, list_local_dir, mkdir_local, rename_local, stat_local};
+pub use local::{
+    delete_local, list_local_dir, mkdir_local, rename_local, snapshot_local_target, stat_local,
+    stat_local_fingerprint,
+};
 pub use model::{
-    CancellationToken, FileEntry, TransferDirection, TransferJob, TransferProgress, TransferStatus,
+    BatchId, BatchPreflightPreview, CancellationToken, ConflictResolution,
+    DirectoryTransferFailure, DirectoryTransferReport, DirectoryTransferState, ExpectedTargetState,
+    FileEntry, FileVersionFingerprint, OverwritePolicy, PreflightTransferItem,
+    RetryExecutionResult, RetryPreflightItem, RetryPreflightReport, SourceCheckStatus,
+    TargetSnapshot, TaskId, TransferAttemptRecord, TransferBatch, TransferBatchCounts,
+    TransferDirection, TransferFailureKind, TransferJob, TransferProgress, TransferReceipt,
+    TransferStatus, TransferTask, disambiguate_filename,
 };
 pub use queue::{DEFAULT_MAX_CONCURRENCY, DEFAULT_PROGRESS_THROTTLE, TransferQueue};
 
