@@ -14,6 +14,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build-macos:
     name: Build macOS (arm64)
@@ -25,16 +32,67 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "terratty-macos-arm64"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run quality gate (fmt, clippy, test)
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # keep release.yml lean so hosted runners compile only the Release target graph.
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          if not re.match(r"^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$", tag):
+              sys.exit(f"ERROR: invalid release tag '{tag}' (expected vX.Y.Z)")
+          expected_version = tag[1:]
+
+          cargo_toml = Path("Cargo.toml").read_text(encoding="utf-8")
+          match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not match:
+              sys.exit("ERROR: failed to read workspace version from Cargo.toml")
+          cargo_version = match.group(1)
+          if cargo_version != expected_version:
+              sys.exit(f"ERROR: tag '{tag}' does not match Cargo.toml version '{cargo_version}'")
+
+          plist = plistlib.loads(Path("assets/bundle/Info.plist").read_bytes())
+          plist_version = str(plist.get("CFBundleShortVersionString", ""))
+          base_version = expected_version.split("-", 1)[0]
+          if plist_version not in (expected_version, base_version):
+              sys.exit(
+                  f"ERROR: assets/bundle/Info.plist CFBundleShortVersionString '{plist_version}' "
+                  f"does not match release version '{expected_version}'"
+              )
+
+          exts = {".rs", ".toml", ".yml", ".yaml", ".sh", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".ps1"}
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          non_ascii = []
+          for rel in tracked:
+              p = Path(rel)
+              if p.suffix.lower() in exts and p.is_file():
+                  if any(b > 127 for b in p.read_bytes()):
+                      non_ascii.append(rel)
+          if non_ascii:
+              sys.exit("ERROR: non-ASCII bytes found in: " + ", ".join(non_ascii))
+          print(
+              f"OK: tag {tag} aligned with Cargo.toml ({cargo_version}) and Info.plist ({plist_version}); "
+              "tracked source files are pure 7-bit ASCII."
+          )
+          PY
 
       - name: Build and ad-hoc sign TerraTTY.app
         run: |
@@ -58,21 +116,58 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "terratty-win-release"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run quality gate (fmt, clippy, test)
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # keep release.yml lean so hosted runners compile only the Release target graph.
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets -- -D warnings
+
+          $tag = $env:RELEASE_TAG.Trim()
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release tag '$tag' (expected vX.Y.Z)"
+          }
+          $expectedVersion = $tag.Substring(1)
+
+          $cargoToml = Get-Content -Raw -Path "Cargo.toml"
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+          } else {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+          if ($cargoVersion -ne $expectedVersion) {
+            throw "Release tag '$tag' does not match Cargo.toml version '$cargoVersion'"
+          }
+
+          $exts = @(".rs", ".toml", ".yml", ".yaml", ".sh", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".ps1")
+          $tracked = git ls-files
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nonAscii = @()
+          foreach ($rel in $tracked) {
+            $ext = [System.IO.Path]::GetExtension($rel).ToLowerInvariant()
+            if (($exts -contains $ext) -and (Test-Path -LiteralPath $rel -PathType Leaf)) {
+              $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $rel).Path)
+              if ([System.Text.Encoding]::Latin1.GetString($bytes) -match '[^\x00-\x7F]') {
+                $nonAscii += $rel
+              }
+            }
+          }
+          if ($nonAscii.Count -gt 0) {
+            throw ("Non-ASCII bytes found in: " + ($nonAscii -join ", "))
+          }
+          Write-Host "OK: tag $tag aligned with Cargo.toml ($cargoVersion); tracked source files are pure 7-bit ASCII."
 
       - name: Build Windows portable package
         shell: pwsh
