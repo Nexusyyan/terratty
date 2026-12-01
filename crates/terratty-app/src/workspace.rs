@@ -522,7 +522,9 @@ impl WorkspaceView {
                 TerminalViewEvent::Connected => {
                     this.monitor_panel
                         .update(cx, |m, cx| m.sync_active_session(cx));
-                    if this.active_tab == TopTab::Sftp {
+                    let should_sync_sftp = this.active_tab == TopTab::Sftp
+                        || this.sftp_panel.read(cx).is_tracking_host(host_id);
+                    if should_sync_sftp {
                         this.sftp_panel
                             .update(cx, |s, cx| s.sync_from_active_session(window, cx));
                     }
