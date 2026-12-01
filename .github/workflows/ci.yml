@@ -37,6 +37,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.os == 'macos-latest' && 'terratty-macos-arm64' || 'terratty-win-release' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Pure 7-bit ASCII source audit
         shell: bash
