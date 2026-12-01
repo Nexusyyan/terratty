@@ -13,7 +13,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 use terratty_core::{ForwardKind, ForwardRule, HostProfile, SharedRuntime, TagColor};
-use terratty_forward::{ForwardState, ForwardStatus, SshTunnelTransport};
+use terratty_forward::{ForwardState, ForwardStatus};
 use terratty_ssh::SshSession;
 use uuid::Uuid;
 
@@ -231,6 +231,12 @@ impl ForwardPanel {
             draft.awaiting_new_host = false;
             draft.host_picker_open = false;
         }
+        cx.notify();
+    }
+
+    pub fn refresh_statuses(&mut self, cx: &mut Context<Self>) {
+        self.refresh_statuses_inner(cx);
+        self.sync_refresh_timer(cx);
         cx.notify();
     }
 
@@ -517,83 +523,83 @@ impl ForwardPanel {
 
     fn start_rule(&mut self, rule: ForwardRule, cx: &mut Context<Self>) {
         let host_id = rule.host_id;
-        let (existing_session, connect_cfg, manager) = {
-            let st = self.app_state.read(cx);
-            let existing = st.get_live_ssh_session(host_id);
-            let cfg = st
-                .hosts
-                .iter()
-                .find(|h| h.id == host_id)
-                .map(|h| st.build_ssh_connect_config(h));
-            (existing, cfg, Arc::clone(&st.forward_manager))
-        };
+        let (conn_tx, mut conn_rx) = tokio::sync::mpsc::unbounded_channel::<SshSession>();
+        let on_connected: terratty_forward::SshSessionConnectedCallback =
+            Arc::new(move |session| {
+                let _ = conn_tx.send(session);
+            });
 
-        if let Some(session) = existing_session {
-            let transport = Arc::new(SshTunnelTransport::new(session));
-            let res = {
-                let _guard = SharedRuntime::global().handle().enter();
-                manager.start_rule(rule.clone(), transport)
-            };
-            match res {
-                Ok(_handle) => {
-                    self.refresh_statuses_inner(cx);
-                    self.sync_refresh_timer(cx);
-                    cx.notify();
-                }
-                Err(err) => {
-                    cx.emit(ForwardPanelEvent::Toast(format!(
-                        "Failed to start tunnel: {err}"
-                    )));
-                }
+        let start_res = self
+            .app_state
+            .read(cx)
+            .start_forward_rule(rule, Some(on_connected));
+
+        let handle = match start_res {
+            Ok(handle) => handle,
+            Err(err) => {
+                cx.emit(ForwardPanelEvent::Toast(err));
+                self.refresh_statuses_inner(cx);
+                cx.notify();
+                return;
             }
-            return;
-        }
-
-        let Some(cfg) = connect_cfg else {
-            cx.emit(ForwardPanelEvent::Toast(
-                "Target SSH host no longer exists in vault".to_string(),
-            ));
-            return;
         };
 
-        // Auto-connect SSH host asynchronously, then launch the tunnel on SharedRuntime.
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let rule_clone = rule.clone();
-        SharedRuntime::global().spawn(async move {
-            let res = match SshSession::connect(cfg).await {
-                Ok(session) => {
-                    let transport = Arc::new(SshTunnelTransport::new(session.clone()));
-                    manager
-                        .start_rule(rule_clone, transport)
-                        .map(|_| session)
-                        .map_err(|e| e.to_string())
-                }
-                Err(err) => Err(format!("SSH connect failed: {err}")),
-            };
-            let _ = tx.send(res);
-        });
+        self.refresh_statuses_inner(cx);
+        self.sync_refresh_timer(cx);
+        cx.notify();
 
         let app_state = self.app_state.clone();
+        let mut state_rx = handle.subscribe_state();
         cx.spawn(async move |this, cx| {
-            let Ok(outcome) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |panel, cx| match outcome {
-                Ok(session) => {
-                    app_state.update(cx, |st, _| {
-                        st.register_ssh_session(host_id, session);
-                    });
-                    cx.emit(ForwardPanelEvent::SessionConnected);
-                    panel.refresh_statuses_inner(cx);
-                    panel.sync_refresh_timer(cx);
-                    cx.notify();
+            loop {
+                tokio::select! {
+                    maybe_sess = conn_rx.recv() => {
+                        match maybe_sess {
+                            Some(session) => {
+                                let ok = this
+                                    .update(cx, |panel, cx| {
+                                        app_state.update(cx, |st, _| {
+                                            st.register_ssh_session(host_id, session);
+                                        });
+                                        cx.emit(ForwardPanelEvent::SessionConnected);
+                                        panel.refresh_statuses_inner(cx);
+                                        panel.sync_refresh_timer(cx);
+                                        cx.notify();
+                                    })
+                                    .is_ok();
+                                if !ok {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    changed = state_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let st = state_rx.borrow_and_update().clone();
+                        let should_stop = matches!(st, ForwardState::Stopped);
+                        let err_toast = match &st {
+                            ForwardState::Error(msg) => Some(msg.clone()),
+                            _ => None,
+                        };
+                        let ok = this
+                            .update(cx, |panel, cx| {
+                                if let Some(msg) = err_toast {
+                                    cx.emit(ForwardPanelEvent::Toast(msg));
+                                }
+                                panel.refresh_statuses_inner(cx);
+                                panel.sync_refresh_timer(cx);
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !ok || should_stop {
+                            break;
+                        }
+                    }
                 }
-                Err(err) => {
-                    cx.emit(ForwardPanelEvent::Toast(err));
-                    panel.refresh_statuses_inner(cx);
-                    cx.notify();
-                }
-            });
+            }
         })
         .detach();
     }
@@ -1813,13 +1819,7 @@ impl Render for ForwardPanel {
             let online: HashMap<Uuid, bool> = state
                 .hosts
                 .iter()
-                .map(|h| {
-                    let is_up = state
-                        .active_ssh_sessions
-                        .get(&h.id)
-                        .is_some_and(SshSession::is_connected);
-                    (h.id, is_up)
-                })
+                .map(|h| (h.id, state.is_host_connected(h.id)))
                 .collect();
             (
                 state.palette(system_dark),

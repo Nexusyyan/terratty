@@ -402,10 +402,7 @@ impl Render for MonitorPanel {
                 .hosts
                 .iter()
                 .map(|h| {
-                    let online = state
-                        .active_ssh_sessions
-                        .get(&h.id)
-                        .is_some_and(SshSession::is_connected);
+                    let online = state.is_host_connected(h.id);
                     (h.id, h.name.clone(), h.effective_os(), online)
                 })
                 .collect();

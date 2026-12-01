@@ -29,3 +29,6 @@ raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+terratty-ssh = { workspace = true, features = ["test-harness"] }
