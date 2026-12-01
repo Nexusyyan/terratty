@@ -1,6 +1,9 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::Range;
 use std::panic::Location;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,13 +27,13 @@ use terratty_core::{HostProfile, SharedRuntime};
 #[cfg(target_os = "windows")]
 use terratty_pty::ElevatedPty;
 use terratty_pty::{LocalPty, PtyConfig, PtyEvent, is_current_process_elevated};
-use terratty_ssh::{SessionEvent, SshSession, SshShellEvent};
+use terratty_ssh::{SessionEvent, SshSession, SshShellEvent, SshShellWriter};
 use terratty_term::{
     CursorKind, DEFAULT_SCROLLBACK_LINES, FrameCoalescer, KeyInput, Modifiers as TermModifiers,
     MouseButton as TermMouseButton, MouseEventKind, MouseInput, RenderSnapshot, SearchHighlight,
     SelectionMode, TerminalEngine, WarmTermPalette, encode_key, encode_mouse, encode_paste,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -54,16 +57,310 @@ pub enum TerminalSessionKind {
     Ssh { host: Box<HostProfile> },
 }
 
-enum SshWriterCmd {
+const SSH_WRITE_HIGH_WATER_CHUNKS: usize = 256;
+const SSH_WRITE_HIGH_WATER_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SshWriteError {
+    Disconnected(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WriteEnqueueStatus {
+    backpressured: bool,
+    queued_chunks: usize,
+    queued_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteCloseMode {
+    Open,
+    DrainThenClose,
+    Immediate,
+}
+
+struct SshWriteQueueState {
+    writes: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    pending_resize: Option<(u32, u32)>,
+    close_mode: WriteCloseMode,
+    closed_reason: Option<String>,
+}
+
+struct SshWriteQueueInner {
+    state: Mutex<SshWriteQueueState>,
+    data_notify: Notify,
+    space_notify: Notify,
+    async_send_lock: AsyncMutex<()>,
+    high_water_chunks: usize,
+    high_water_bytes: usize,
+}
+
+/// Ordered SSH terminal writer queue providing backpressure without silent drops,
+/// latest-wins terminal resize coalescing, and immediate disconnect notification.
+#[derive(Clone)]
+struct SshWriteQueue {
+    inner: Arc<SshWriteQueueInner>,
+}
+
+trait SshShellSink: Send + 'static {
+    fn write_chunk<'a>(
+        &'a self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn resize_pty<'a>(
+        &'a self,
+        cols: u32,
+        rows: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn close_shell<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+impl SshShellSink for SshShellWriter {
+    fn write_chunk<'a>(
+        &'a self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { self.write(data).await.map_err(|err| err.to_string()) })
+    }
+
+    fn resize_pty<'a>(
+        &'a self,
+        cols: u32,
+        rows: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { self.resize(cols, rows).await.map_err(|err| err.to_string()) })
+    }
+
+    fn close_shell<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { self.close().await.map_err(|err| err.to_string()) })
+    }
+}
+
+enum NextWriteAction {
     Write(Vec<u8>),
     Resize { cols: u32, rows: u32 },
     Close,
+    Wait,
+}
+
+impl SshWriteQueue {
+    fn new() -> Self {
+        Self::with_high_water(SSH_WRITE_HIGH_WATER_CHUNKS, SSH_WRITE_HIGH_WATER_BYTES)
+    }
+
+    fn with_high_water(high_water_chunks: usize, high_water_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(SshWriteQueueInner {
+                state: Mutex::new(SshWriteQueueState {
+                    writes: VecDeque::new(),
+                    queued_bytes: 0,
+                    pending_resize: None,
+                    close_mode: WriteCloseMode::Open,
+                    closed_reason: None,
+                }),
+                data_notify: Notify::new(),
+                space_notify: Notify::new(),
+                async_send_lock: AsyncMutex::new(()),
+                high_water_chunks: high_water_chunks.max(1),
+                high_water_bytes: high_water_bytes.max(1),
+            }),
+        }
+    }
+
+    fn closed_error(state: &SshWriteQueueState) -> SshWriteError {
+        let reason = state
+            .closed_reason
+            .clone()
+            .unwrap_or_else(|| "Remote SSH channel closed".to_string());
+        SshWriteError::Disconnected(reason)
+    }
+
+    /// Enqueue terminal input bytes in strict FIFO order without blocking the UI thread.
+    ///
+    /// Never silently drops bytes; reports backpressure status and returns
+    /// `Err(SshWriteError::Disconnected)` once the remote channel is closed.
+    fn enqueue_write(&self, data: Vec<u8>) -> Result<WriteEnqueueStatus, SshWriteError> {
+        let status = {
+            let mut state = self.inner.state.lock().expect("ssh write queue poisoned");
+            if state.closed_reason.is_some() || state.close_mode != WriteCloseMode::Open {
+                return Err(Self::closed_error(&state));
+            }
+            if !data.is_empty() {
+                state.queued_bytes = state.queued_bytes.saturating_add(data.len());
+                state.writes.push_back(data);
+            }
+            let queued_chunks = state.writes.len();
+            let queued_bytes = state.queued_bytes;
+            let backpressured = queued_chunks >= self.inner.high_water_chunks
+                || queued_bytes >= self.inner.high_water_bytes;
+            WriteEnqueueStatus {
+                backpressured,
+                queued_chunks,
+                queued_bytes,
+            }
+        };
+        self.inner.data_notify.notify_one();
+        Ok(status)
+    }
+
+    /// Enqueue terminal input bytes asynchronously with ordered backpressure once the
+    /// high-water mark is reached.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn send_write(&self, data: Vec<u8>) -> Result<(), SshWriteError> {
+        let _order_guard = self.inner.async_send_lock.lock().await;
+        loop {
+            let notified = self.inner.space_notify.notified();
+            tokio::pin!(notified);
+            {
+                let mut state = self.inner.state.lock().expect("ssh write queue poisoned");
+                if state.closed_reason.is_some() || state.close_mode != WriteCloseMode::Open {
+                    return Err(Self::closed_error(&state));
+                }
+                let below_high_water = state.writes.len() < self.inner.high_water_chunks
+                    && state.queued_bytes < self.inner.high_water_bytes;
+                if below_high_water || state.writes.is_empty() {
+                    if !data.is_empty() {
+                        state.queued_bytes = state.queued_bytes.saturating_add(data.len());
+                        state.writes.push_back(data);
+                    }
+                    drop(state);
+                    self.inner.data_notify.notify_one();
+                    return Ok(());
+                }
+                notified.as_mut().enable();
+            }
+            notified.await;
+        }
+    }
+
+    /// Record the latest terminal dimensions, coalescing any earlier unsent resize update.
+    fn enqueue_resize(&self, cols: u32, rows: u32) -> Result<(), SshWriteError> {
+        {
+            let mut state = self.inner.state.lock().expect("ssh write queue poisoned");
+            if state.closed_reason.is_some() || state.close_mode != WriteCloseMode::Open {
+                return Err(Self::closed_error(&state));
+            }
+            state.pending_resize = Some((cols, rows));
+        }
+        self.inner.data_notify.notify_one();
+        Ok(())
+    }
+
+    /// Immediately request writer shutdown (never dropped even under full input backlog).
+    fn request_close(&self) {
+        {
+            let mut state = self.inner.state.lock().expect("ssh write queue poisoned");
+            state.close_mode = WriteCloseMode::Immediate;
+            if state.closed_reason.is_none() {
+                state.closed_reason = Some("Remote SSH channel closed".to_string());
+            }
+        }
+        self.inner.data_notify.notify_waiters();
+        self.inner.space_notify.notify_waiters();
+    }
+
+    /// Drain all currently queued writes and the latest resize, then close the writer cleanly.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn finish_and_close(&self) {
+        {
+            let mut state = self.inner.state.lock().expect("ssh write queue poisoned");
+            if state.close_mode == WriteCloseMode::Open {
+                state.close_mode = WriteCloseMode::DrainThenClose;
+            }
+        }
+        self.inner.data_notify.notify_waiters();
+        self.inner.space_notify.notify_waiters();
+    }
+
+    /// Mark the channel disconnected with a user-visible reason and wake any waiting producers.
+    fn mark_disconnected(&self, reason: String) {
+        {
+            let mut state = self.inner.state.lock().expect("ssh write queue poisoned");
+            if state.closed_reason.is_none() {
+                state.closed_reason = Some(reason);
+            }
+            state.close_mode = WriteCloseMode::Immediate;
+        }
+        self.inner.data_notify.notify_waiters();
+        self.inner.space_notify.notify_waiters();
+    }
+
+    fn spawn_writer_task<S, F>(self, sink: S, on_error: F) -> tokio::task::JoinHandle<()>
+    where
+        S: SshShellSink,
+        F: FnOnce(String) + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let mut on_error = Some(on_error);
+            loop {
+                let notified = self.inner.data_notify.notified();
+                tokio::pin!(notified);
+
+                let (action, notify_space) = {
+                    let mut state = self.inner.state.lock().expect("ssh write queue poisoned");
+                    if state.close_mode == WriteCloseMode::Immediate {
+                        (NextWriteAction::Close, true)
+                    } else if let Some((cols, rows)) = state.pending_resize.take() {
+                        (NextWriteAction::Resize { cols, rows }, false)
+                    } else if let Some(bytes) = state.writes.pop_front() {
+                        state.queued_bytes = state.queued_bytes.saturating_sub(bytes.len());
+                        let has_space = state.writes.len() < self.inner.high_water_chunks
+                            && state.queued_bytes < self.inner.high_water_bytes;
+                        (NextWriteAction::Write(bytes), has_space)
+                    } else if state.close_mode == WriteCloseMode::DrainThenClose {
+                        (NextWriteAction::Close, true)
+                    } else {
+                        notified.as_mut().enable();
+                        (NextWriteAction::Wait, false)
+                    }
+                };
+
+                if notify_space {
+                    self.inner.space_notify.notify_waiters();
+                }
+
+                match action {
+                    NextWriteAction::Write(bytes) => {
+                        if let Err(err) = sink.write_chunk(&bytes).await {
+                            let reason = format!("SSH write failed (disconnected): {err}");
+                            self.mark_disconnected(reason.clone());
+                            if let Some(cb) = on_error.take() {
+                                cb(reason);
+                            }
+                            break;
+                        }
+                    }
+                    NextWriteAction::Resize { cols, rows } => {
+                        if let Err(err) = sink.resize_pty(cols, rows).await {
+                            let reason = format!("SSH resize failed (disconnected): {err}");
+                            self.mark_disconnected(reason.clone());
+                            if let Some(cb) = on_error.take() {
+                                cb(reason);
+                            }
+                            break;
+                        }
+                    }
+                    NextWriteAction::Close => {
+                        let _ = sink.close_shell().await;
+                        self.mark_disconnected("Remote SSH channel closed".to_string());
+                        break;
+                    }
+                    NextWriteAction::Wait => {
+                        notified.await;
+                    }
+                }
+            }
+        })
+    }
 }
 
 enum SshBridgeEvent {
     Connected {
         session: SshSession,
-        writer_tx: mpsc::Sender<SshWriterCmd>,
+        writer: SshWriteQueue,
     },
     Banner(String),
     Data(Vec<u8>),
@@ -78,7 +375,7 @@ enum TerminalBackend {
     Connecting,
     Ssh {
         _session: SshSession,
-        writer_tx: mpsc::Sender<SshWriterCmd>,
+        writer: SshWriteQueue,
     },
     Disconnected,
 }
@@ -375,8 +672,21 @@ impl TerminalView {
         self.title.clone()
     }
 
+    fn handle_ssh_write_disconnect(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.exited_banner = Some(reason);
+        self.backend = TerminalBackend::Disconnected;
+        if let TerminalSessionKind::Ssh { host } = &self.kind {
+            let host_id = host.id;
+            self.app_state.update(cx, |st, _| {
+                st.remove_ssh_session_if_disconnected(host_id);
+            });
+        }
+        cx.emit(TerminalViewEvent::Disconnected);
+        cx.notify();
+    }
+
     /// Write raw bytes to the active PTY/SSH backend.
-    pub fn write_bytes(&mut self, bytes: &[u8]) {
+    pub fn write_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if bytes.is_empty() {
             return;
         }
@@ -392,10 +702,27 @@ impl TerminalView {
                     tracing::warn!(error = %err, "failed to write to elevated pty");
                 }
             }
-            TerminalBackend::Ssh { writer_tx, .. } => {
-                let _ = writer_tx.try_send(SshWriterCmd::Write(bytes.to_vec()));
+            TerminalBackend::Ssh { writer, .. } => match writer.enqueue_write(bytes.to_vec()) {
+                Ok(status) => {
+                    if status.backpressured {
+                        tracing::debug!(
+                            queued_chunks = status.queued_chunks,
+                            queued_bytes = status.queued_bytes,
+                            "ssh write queue under backpressure; preserving ordered input"
+                        );
+                    }
+                }
+                Err(SshWriteError::Disconnected(reason)) => {
+                    self.handle_ssh_write_disconnect(reason, cx);
+                }
+            },
+            TerminalBackend::Connecting => {}
+            TerminalBackend::Disconnected => {
+                if self.exited_banner.is_none() {
+                    self.exited_banner = Some("Terminal session is disconnected".to_string());
+                    cx.notify();
+                }
             }
-            TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
         }
     }
 
@@ -408,7 +735,7 @@ impl TerminalView {
         if execute && !text.ends_with('\r') && !text.ends_with('\n') {
             payload.push(b'\r');
         }
-        self.write_bytes(&payload);
+        self.write_bytes(&payload, cx);
         cx.notify();
     }
 
@@ -809,8 +1136,8 @@ impl TerminalView {
         let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
 
         // Close any previous SSH writer channel cleanly without dropping scrollback.
-        if let TerminalBackend::Ssh { writer_tx, .. } = &self.backend {
-            let _ = writer_tx.try_send(SshWriterCmd::Close);
+        if let TerminalBackend::Ssh { writer, .. } = &self.backend {
+            writer.request_close();
         }
 
         self.backend = TerminalBackend::Connecting;
@@ -876,39 +1203,34 @@ impl TerminalView {
             };
 
             let (writer, mut shell_rx) = shell.split();
-            let (writer_tx, mut writer_rx) = mpsc::channel::<SshWriterCmd>(256);
-
-            // Single ordered writer task per shell guarantees FIFO delivery of keystrokes & resizes.
-            tokio::spawn(async move {
-                while let Some(cmd) = writer_rx.recv().await {
-                    match cmd {
-                        SshWriterCmd::Write(bytes) => {
-                            if writer.write(&bytes).await.is_err() {
-                                break;
-                            }
-                        }
-                        SshWriterCmd::Resize { cols, rows } => {
-                            let _ = writer.resize(cols, rows).await;
-                        }
-                        SshWriterCmd::Close => {
-                            let _ = writer.close().await;
-                            break;
-                        }
-                    }
-                }
-            });
+            let write_queue = SshWriteQueue::new();
+            let bridge_tx_for_writer = bridge_tx.clone();
+            write_queue
+                .clone()
+                .spawn_writer_task(writer, move |reason| {
+                    tokio::spawn(async move {
+                        let _ = bridge_tx_for_writer
+                            .send(SshBridgeEvent::Disconnected(reason))
+                            .await;
+                    });
+                });
 
             let mut session_events = session.subscribe_events();
             if bridge_tx
-                .send(SshBridgeEvent::Connected { session, writer_tx })
+                .send(SshBridgeEvent::Connected {
+                    session,
+                    writer: write_queue.clone(),
+                })
                 .await
                 .is_err()
             {
+                write_queue.request_close();
                 return;
             }
 
             loop {
                 if closed_for_rt.load(Ordering::Acquire) {
+                    write_queue.request_close();
                     break;
                 }
                 tokio::select! {
@@ -917,14 +1239,15 @@ impl TerminalView {
                             Some(SshShellEvent::Data(bytes))
                             | Some(SshShellEvent::ExtendedData { data: bytes, .. }) => {
                                 if bridge_tx.send(SshBridgeEvent::Data(bytes)).await.is_err() {
+                                    write_queue.request_close();
                                     break;
                                 }
                             }
                             Some(SshShellEvent::ExitStatus(code)) => {
+                                let msg = format!("Remote shell exited (status {code})");
+                                write_queue.mark_disconnected(msg.clone());
                                 let _ = bridge_tx
-                                    .send(SshBridgeEvent::Disconnected(format!(
-                                        "Remote shell exited (status {code})"
-                                    )))
+                                    .send(SshBridgeEvent::Disconnected(msg))
                                     .await;
                                 break;
                             }
@@ -934,15 +1257,16 @@ impl TerminalView {
                                 } else {
                                     format!("Remote shell killed by {signal}: {message}")
                                 };
+                                write_queue.mark_disconnected(msg.clone());
                                 let _ = bridge_tx.send(SshBridgeEvent::Disconnected(msg)).await;
                                 break;
                             }
                             Some(SshShellEvent::Eof) => {}
                             Some(SshShellEvent::Closed) | None => {
+                                let msg = "Remote SSH channel closed".to_string();
+                                write_queue.mark_disconnected(msg.clone());
                                 let _ = bridge_tx
-                                    .send(SshBridgeEvent::Disconnected(
-                                        "Remote SSH channel closed".to_string(),
-                                    ))
+                                    .send(SshBridgeEvent::Disconnected(msg))
                                     .await;
                                 break;
                             }
@@ -954,15 +1278,18 @@ impl TerminalView {
                                 let _ = bridge_tx.send(SshBridgeEvent::Banner(text)).await;
                             }
                             Ok(SessionEvent::Disconnected { reason }) => {
+                                let msg = format!("SSH disconnected: {reason}");
+                                write_queue.mark_disconnected(msg.clone());
                                 let _ = bridge_tx
-                                    .send(SshBridgeEvent::Disconnected(format!(
-                                        "SSH disconnected: {reason}"
-                                    )))
+                                    .send(SshBridgeEvent::Disconnected(msg))
                                     .await;
                                 break;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                write_queue.mark_disconnected("SSH session closed".to_string());
+                                break;
+                            }
                         }
                     }
                 }
@@ -975,7 +1302,7 @@ impl TerminalView {
 
         let task = cx.spawn(async move |this, cx| {
             let mut coalescer = FrameCoalescer::default();
-            let mut active_writer: Option<mpsc::Sender<SshWriterCmd>> = None;
+            let mut active_writer: Option<SshWriteQueue> = None;
 
             loop {
                 if closed.load(Ordering::Acquire) {
@@ -986,13 +1313,13 @@ impl TerminalView {
 
                 if coalescer.is_empty() {
                     match bridge_rx.recv().await {
-                        Some(SshBridgeEvent::Connected { session, writer_tx }) => {
-                            active_writer = Some(writer_tx.clone());
+                        Some(SshBridgeEvent::Connected { session, writer }) => {
+                            active_writer = Some(writer.clone());
                             let ok = this
                                 .update(cx, |view, cx| {
                                     view.backend = TerminalBackend::Ssh {
                                         _session: session.clone(),
-                                        writer_tx: writer_tx.clone(),
+                                        writer: writer.clone(),
                                     };
                                     view.exited_banner = None;
                                     app_state.update(cx, |st, _| {
@@ -1007,10 +1334,7 @@ impl TerminalView {
                             }
                             // Sync current viewport size immediately after shell attach.
                             let (c, r) = engine.lock().map(|e| e.size()).unwrap_or((80, 24));
-                            let _ = writer_tx.try_send(SshWriterCmd::Resize {
-                                cols: c as u32,
-                                rows: r as u32,
-                            });
+                            let _ = writer.enqueue_resize(c as u32, r as u32);
                             continue;
                         }
                         Some(SshBridgeEvent::Banner(banner)) => {
@@ -1046,12 +1370,12 @@ impl TerminalView {
                                     break;
                                 }
                             }
-                            Ok(SshBridgeEvent::Connected { session, writer_tx }) => {
-                                active_writer = Some(writer_tx.clone());
+                            Ok(SshBridgeEvent::Connected { session, writer }) => {
+                                active_writer = Some(writer.clone());
                                 let _ = this.update(cx, |view, cx| {
                                     view.backend = TerminalBackend::Ssh {
                                         _session: session.clone(),
-                                        writer_tx,
+                                        writer,
                                     };
                                     app_state.update(cx, |st, _| {
                                         st.register_ssh_session(host_id, session);
@@ -1082,9 +1406,14 @@ impl TerminalView {
                             (Vec::new(), Vec::new())
                         }
                     };
-                    if let Some(ref writer_tx) = active_writer {
+                    if let Some(ref writer) = active_writer {
                         for reply in pty_writes {
-                            let _ = writer_tx.try_send(SshWriterCmd::Write(reply));
+                            if let Err(SshWriteError::Disconnected(reason)) =
+                                writer.enqueue_write(reply)
+                            {
+                                disconnect_reason.get_or_insert(reason);
+                                break;
+                            }
                         }
                     }
 
@@ -1172,7 +1501,7 @@ impl TerminalView {
         self._blink_task = Some(task);
     }
 
-    fn sync_resize(&mut self, cols: usize, rows: usize) {
+    fn sync_resize(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
         let cols = cols.max(terratty_term::MIN_COLS);
         let rows = rows.max(terratty_term::MIN_ROWS);
         let changed = {
@@ -1196,11 +1525,12 @@ impl TerminalView {
                 TerminalBackend::ElevatedLocal(pty) => {
                     let _ = pty.resize(cols as u16, rows as u16);
                 }
-                TerminalBackend::Ssh { writer_tx, .. } => {
-                    let _ = writer_tx.try_send(SshWriterCmd::Resize {
-                        cols: cols as u32,
-                        rows: rows as u32,
-                    });
+                TerminalBackend::Ssh { writer, .. } => {
+                    if let Err(SshWriteError::Disconnected(reason)) =
+                        writer.enqueue_resize(cols as u32, rows as u32)
+                    {
+                        self.handle_ssh_write_disconnect(reason, cx);
+                    }
                 }
                 TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
             }
@@ -1246,7 +1576,7 @@ impl TerminalView {
                     .map(|e| e.input_modes())
                     .unwrap_or_default();
                 let bytes = encode_paste(&text, modes);
-                self.write_bytes(&bytes);
+                self.write_bytes(&bytes, cx);
                 if let Ok(mut eng) = self.engine.lock() {
                     eng.scroll_to_bottom();
                 }
@@ -1322,7 +1652,7 @@ impl TerminalView {
                     eng.scroll_to_bottom();
                 }
                 self.cursor_blink_on = true;
-                self.write_bytes(&encoded);
+                self.write_bytes(&encoded, cx);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1371,7 +1701,7 @@ impl TerminalView {
                 },
             };
             if let Some(bytes) = encode_mouse(input, modes) {
-                self.write_bytes(&bytes);
+                self.write_bytes(&bytes, cx);
                 return;
             }
         }
@@ -1426,7 +1756,7 @@ impl TerminalView {
                 },
             };
             if let Some(bytes) = encode_mouse(input, modes) {
-                self.write_bytes(&bytes);
+                self.write_bytes(&bytes, cx);
                 return;
             }
         }
@@ -1465,7 +1795,7 @@ impl TerminalView {
                 },
             };
             if let Some(bytes) = encode_mouse(input, modes) {
-                self.write_bytes(&bytes);
+                self.write_bytes(&bytes, cx);
                 return;
             }
         }
@@ -1514,7 +1844,7 @@ impl TerminalView {
                     mods: TermModifiers::NONE,
                 };
                 if let Some(bytes) = encode_mouse(input, modes) {
-                    self.write_bytes(&bytes);
+                    self.write_bytes(&bytes, cx);
                 }
             }
             return;
@@ -1623,8 +1953,8 @@ impl Drop for TerminalView {
             TerminalBackend::ElevatedLocal(pty) => {
                 let _ = pty.kill();
             }
-            TerminalBackend::Ssh { writer_tx, .. } => {
-                let _ = writer_tx.try_send(SshWriterCmd::Close);
+            TerminalBackend::Ssh { writer, .. } => {
+                writer.request_close();
             }
             TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
         }
@@ -1677,8 +2007,8 @@ impl BasePanel for TerminalView {
             TerminalBackend::ElevatedLocal(pty) => {
                 let _ = pty.kill();
             }
-            TerminalBackend::Ssh { writer_tx, .. } => {
-                let _ = writer_tx.try_send(SshWriterCmd::Close);
+            TerminalBackend::Ssh { writer, .. } => {
+                writer.request_close();
             }
             TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
         }
@@ -1762,7 +2092,7 @@ impl EntityInputHandler for TerminalView {
                 eng.scroll_to_bottom();
             }
             self.cursor_blink_on = true;
-            self.write_bytes(text.as_bytes());
+            self.write_bytes(text.as_bytes(), cx);
         }
         cx.notify();
     }
@@ -2054,8 +2384,8 @@ impl Element for TerminalElement {
         let cols = ((inner_w / cell_width).floor() as usize).max(terratty_term::MIN_COLS);
         let rows = ((inner_h / cell_height).floor() as usize).max(terratty_term::MIN_ROWS);
 
-        self.view.update(cx, |view, _| {
-            view.sync_resize(cols, rows);
+        self.view.update(cx, |view, cx| {
+            view.sync_resize(cols, rows, cx);
         });
 
         let snapshot = self
@@ -2793,6 +3123,248 @@ mod tests {
         assert_eq!(
             find_installed_nerd_font("Cascadia Mono", &installed).as_deref(),
             Some("Symbols Nerd Font Mono")
+        );
+    }
+
+    struct SlowShellSink {
+        received: Arc<Mutex<Vec<u8>>>,
+        resizes: Arc<Mutex<Vec<(u32, u32)>>>,
+        first_write_entered: Arc<Notify>,
+        release_first_write: Arc<Notify>,
+        first_write_seen: Arc<AtomicBool>,
+        per_write_delay: Duration,
+    }
+
+    impl SshShellSink for SlowShellSink {
+        fn write_chunk<'a>(
+            &'a self,
+            data: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let chunk = data.to_vec();
+            let received = Arc::clone(&self.received);
+            let first_entered = Arc::clone(&self.first_write_entered);
+            let release_first = Arc::clone(&self.release_first_write);
+            let first_seen = Arc::clone(&self.first_write_seen);
+            let delay = self.per_write_delay;
+            Box::pin(async move {
+                if !first_seen.swap(true, Ordering::AcqRel) {
+                    first_entered.notify_waiters();
+                    release_first.notified().await;
+                } else if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                received.lock().unwrap().extend_from_slice(&chunk);
+                Ok(())
+            })
+        }
+
+        fn resize_pty<'a>(
+            &'a self,
+            cols: u32,
+            rows: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let resizes = Arc::clone(&self.resizes);
+            let delay = self.per_write_delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                resizes.lock().unwrap().push((cols, rows));
+                Ok(())
+            })
+        }
+
+        fn close_shell<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_write_queue_slow_writer_preserves_all_ordered_input_and_coalesces_final_resize() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let resizes = Arc::new(Mutex::new(Vec::new()));
+        let first_write_entered = Arc::new(Notify::new());
+        let release_first_write = Arc::new(Notify::new());
+
+        let sink = SlowShellSink {
+            received: Arc::clone(&received),
+            resizes: Arc::clone(&resizes),
+            first_write_entered: Arc::clone(&first_write_entered),
+            release_first_write: Arc::clone(&release_first_write),
+            first_write_seen: Arc::new(AtomicBool::new(false)),
+            per_write_delay: Duration::from_micros(200),
+        };
+
+        // Use a small high-water threshold to verify backpressure engagement cleanly.
+        let queue = SshWriteQueue::with_high_water(16, 1024);
+        let error_seen = Arc::new(Mutex::new(None::<String>));
+        let err_slot = Arc::clone(&error_seen);
+        let writer_handle = queue.clone().spawn_writer_task(sink, move |reason| {
+            *err_slot.lock().unwrap() = Some(reason);
+        });
+
+        let mut expected = Vec::new();
+        let first_chunk = b"chunk-0000\n".to_vec();
+        expected.extend_from_slice(&first_chunk);
+        queue.enqueue_write(first_chunk).unwrap();
+        first_write_entered.notified().await;
+
+        // While the slow writer is stalled on chunk 0, push 400 more writes (exceeding legacy 256 cap)
+        // and 60 rapid resize updates; none of the input may be dropped and resizes must coalesce.
+        let mut saw_backpressure = false;
+        for i in 1..=400usize {
+            let chunk = format!("chunk-{i:04}\n").into_bytes();
+            expected.extend_from_slice(&chunk);
+            let status = queue.enqueue_write(chunk).unwrap();
+            if status.backpressured {
+                saw_backpressure = true;
+            }
+            if i <= 60 {
+                queue
+                    .enqueue_resize(80 + i as u32, 24 + (i % 25) as u32)
+                    .unwrap();
+            }
+        }
+        queue.enqueue_resize(142, 46).unwrap();
+        assert!(
+            saw_backpressure,
+            "expected backpressure indicator while slow writer was stalled"
+        );
+
+        // Unblock the slow writer and continue streaming via async backpressured send_write
+        // interleaved with another burst of resize updates ending at (188, 60).
+        release_first_write.notify_waiters();
+        for i in 401..=600usize {
+            let chunk = format!("chunk-{i:04}\n").into_bytes();
+            expected.extend_from_slice(&chunk);
+            queue.send_write(chunk).await.unwrap();
+            if i % 5 == 0 {
+                queue
+                    .enqueue_resize(140 + (i % 40) as u32, 40 + (i % 15) as u32)
+                    .unwrap();
+            }
+        }
+        queue.enqueue_resize(188, 60).unwrap();
+
+        queue.finish_and_close();
+        writer_handle.await.unwrap();
+
+        assert!(
+            error_seen.lock().unwrap().is_none(),
+            "unexpected writer error: {:?}",
+            error_seen.lock().unwrap()
+        );
+        assert_eq!(
+            *received.lock().unwrap(),
+            expected,
+            "slow writer must receive every single input byte in exact FIFO order"
+        );
+
+        let recorded_resizes = resizes.lock().unwrap().clone();
+        assert!(
+            !recorded_resizes.is_empty(),
+            "expected at least one resize call"
+        );
+        assert!(
+            recorded_resizes.len() < 100,
+            "expected intermediate resizes to coalesce, got {} calls",
+            recorded_resizes.len()
+        );
+        assert_eq!(
+            recorded_resizes.last().copied(),
+            Some((188, 60)),
+            "final terminal size must match the latest resize update"
+        );
+    }
+
+    struct FailingShellSink {
+        fail_after: usize,
+        writes: Arc<Mutex<usize>>,
+    }
+
+    impl SshShellSink for FailingShellSink {
+        fn write_chunk<'a>(
+            &'a self,
+            _data: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let writes = Arc::clone(&self.writes);
+            let fail_after = self.fail_after;
+            Box::pin(async move {
+                let mut count = writes.lock().unwrap();
+                *count += 1;
+                if *count > fail_after {
+                    Err("broken pipe".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn resize_pty<'a>(
+            &'a self,
+            _cols: u32,
+            _rows: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Err("broken pipe".to_string()) })
+        }
+
+        fn close_shell<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_write_queue_surfaces_disconnect_notice_when_channel_fails() {
+        let sink = FailingShellSink {
+            fail_after: 2,
+            writes: Arc::new(Mutex::new(0)),
+        };
+        let queue = SshWriteQueue::new();
+        let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+        let writer_handle = queue.clone().spawn_writer_task(sink, move |reason| {
+            let _ = err_tx.send(reason);
+        });
+
+        queue.enqueue_write(b"one".to_vec()).unwrap();
+        queue.enqueue_write(b"two".to_vec()).unwrap();
+        queue.enqueue_write(b"three-fails".to_vec()).unwrap();
+
+        let disconnect_notice = tokio::time::timeout(Duration::from_secs(2), err_rx)
+            .await
+            .expect("disconnect notification must arrive promptly")
+            .expect("error callback must fire");
+        assert!(
+            disconnect_notice.contains("broken pipe"),
+            "got {disconnect_notice:?}"
+        );
+        writer_handle.await.unwrap();
+
+        // Subsequent writes and resizes must report Disconnected instead of silently dropping.
+        let write_err = queue
+            .enqueue_write(b"after-close".to_vec())
+            .expect_err("write after close must fail");
+        assert!(
+            matches!(write_err, SshWriteError::Disconnected(ref msg) if msg.contains("broken pipe")),
+            "got {write_err:?}"
+        );
+        let resize_err = queue
+            .enqueue_resize(120, 40)
+            .expect_err("resize after close must fail");
+        assert!(
+            matches!(resize_err, SshWriteError::Disconnected(ref msg) if msg.contains("broken pipe")),
+            "got {resize_err:?}"
+        );
+        let async_err = queue
+            .send_write(b"async-after-close".to_vec())
+            .await
+            .expect_err("async write after close must fail");
+        assert!(
+            matches!(async_err, SshWriteError::Disconnected(ref msg) if msg.contains("broken pipe")),
+            "got {async_err:?}"
         );
     }
 }
