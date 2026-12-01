@@ -1108,13 +1108,7 @@ impl TerminalView {
                         view.exited_banner = Some(reason.clone());
                         view.backend = TerminalBackend::Disconnected;
                         app_state.update(cx, |st, _| {
-                            if st
-                                .active_ssh_sessions
-                                .get(&host_id)
-                                .is_some_and(|s| !s.is_connected())
-                            {
-                                st.remove_ssh_session(host_id);
-                            }
+                            st.remove_ssh_session_if_disconnected(host_id);
                         });
                         cx.emit(TerminalViewEvent::Disconnected);
                         cx.notify();

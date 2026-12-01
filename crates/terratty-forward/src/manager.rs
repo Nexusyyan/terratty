@@ -264,6 +264,73 @@ impl ForwardManager {
         Ok(())
     }
 
+    /// Stop and remove all managed forwarding rules belonging to `host_id`, awaiting
+    /// full listener shutdown and port release before returning.
+    pub async fn remove_rules_for_host(&self, host_id: Uuid) -> Vec<Uuid> {
+        struct StopTarget {
+            rule_id: Uuid,
+            cancel: CancellationToken,
+            task: Option<JoinHandle<()>>,
+            state_tx: watch::Sender<ForwardState>,
+            bound: Arc<RwLock<BoundEndpoint>>,
+        }
+
+        let to_stop: Vec<StopTarget> = {
+            let mut map = self.entries.write().expect("forward manager lock poisoned");
+            let matching_ids: Vec<Uuid> = map
+                .iter()
+                .filter(|(_, entry)| entry.rule.host_id == host_id)
+                .map(|(id, _)| *id)
+                .collect();
+
+            let mut extracted = Vec::with_capacity(matching_ids.len());
+            for id in matching_ids {
+                if let Some(entry) = map.get_mut(&id) {
+                    entry.cancel.cancel();
+                    extracted.push(StopTarget {
+                        rule_id: id,
+                        cancel: entry.cancel.clone(),
+                        task: entry.task.take(),
+                        state_tx: entry.state_tx.clone(),
+                        bound: Arc::clone(&entry.bound),
+                    });
+                }
+            }
+            extracted
+        };
+
+        let mut removed_ids = Vec::with_capacity(to_stop.len());
+        for target in to_stop {
+            target.cancel.cancel();
+            if let Some(handle) = target.task {
+                let _ = handle.await;
+            }
+            if let Ok(mut b) = target.bound.write() {
+                b.addr = None;
+                b.port = None;
+            }
+            let _ = target.state_tx.send_replace(ForwardState::Stopped);
+            removed_ids.push(target.rule_id);
+        }
+
+        if !removed_ids.is_empty() {
+            let mut map = self.entries.write().expect("forward manager lock poisoned");
+            for rule_id in &removed_ids {
+                map.remove(rule_id);
+            }
+        }
+        removed_ids
+    }
+
+    /// Return all managed rule IDs currently registered for `host_id`.
+    pub fn rule_ids_for_host(&self, host_id: Uuid) -> Vec<Uuid> {
+        let map = self.entries.read().expect("forward manager lock poisoned");
+        map.iter()
+            .filter(|(_, entry)| entry.rule.host_id == host_id)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Stop every managed rule and await full port release / remote cancellation.
     pub async fn stop_all(&self) {
         let ids: Vec<Uuid> = {
@@ -799,9 +866,11 @@ where
     };
 
     conn_cancel.cancel();
-    let _ = transport
-        .cancel_tcpip_forward(&rule.bind_host, bound_port)
-        .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.cancel_tcpip_forward(&rule.bind_host, bound_port),
+    )
+    .await;
     drain_connections(&mut conns).await;
     result
 }
@@ -1429,6 +1498,222 @@ mod tests {
 
         manager.stop_all().await;
         session.disconnect().await.unwrap();
+        echo_stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn remove_rules_for_host_stops_only_target_host_and_releases_ports() {
+        let (echo_addr, echo_stop) = spawn_echo_server().await;
+        let transport = Arc::new(LoopbackTransport::new());
+        let manager = ForwardManager::new();
+
+        let host_a = Uuid::new_v4();
+        let host_b = Uuid::new_v4();
+
+        let rule_a1 = ForwardRule::new_local(
+            host_a,
+            "Host A Tunnel 1",
+            "127.0.0.1",
+            0,
+            "127.0.0.1",
+            echo_addr.port(),
+        );
+        let rule_a2 = ForwardRule::new_local(
+            host_a,
+            "Host A Tunnel 2",
+            "127.0.0.1",
+            0,
+            "127.0.0.1",
+            echo_addr.port(),
+        );
+        let rule_b = ForwardRule::new_local(
+            host_b,
+            "Host B Tunnel",
+            "127.0.0.1",
+            0,
+            "127.0.0.1",
+            echo_addr.port(),
+        );
+        let id_a1 = rule_a1.id;
+        let id_a2 = rule_a2.id;
+        let id_b = rule_b.id;
+
+        let handle_a1 = manager
+            .start_rule(rule_a1, Arc::clone(&transport) as Arc<dyn TunnelTransport>)
+            .unwrap();
+        let handle_a2 = manager
+            .start_rule(rule_a2, Arc::clone(&transport) as Arc<dyn TunnelTransport>)
+            .unwrap();
+        let handle_b = manager
+            .start_rule(rule_b, Arc::clone(&transport) as Arc<dyn TunnelTransport>)
+            .unwrap();
+
+        let port_a1 = handle_a1.wait_active(Duration::from_secs(2)).await.unwrap();
+        let port_a2 = handle_a2.wait_active(Duration::from_secs(2)).await.unwrap();
+        let port_b = handle_b.wait_active(Duration::from_secs(2)).await.unwrap();
+
+        // Confirm ports are actively bound before removing host A's rules.
+        assert!(TcpListener::bind(("127.0.0.1", port_a1)).await.is_err());
+        assert!(TcpListener::bind(("127.0.0.1", port_a2)).await.is_err());
+        assert!(TcpListener::bind(("127.0.0.1", port_b)).await.is_err());
+
+        let removed = manager.remove_rules_for_host(host_a).await;
+        assert_eq!(removed.len(), 2);
+        assert!(removed.contains(&id_a1));
+        assert!(removed.contains(&id_a2));
+        assert!(manager.status(id_a1).is_none());
+        assert!(manager.status(id_a2).is_none());
+
+        // Host A ports must be immediately released and bindable.
+        let rebind_a1 = TcpListener::bind(("127.0.0.1", port_a1)).await;
+        let rebind_a2 = TcpListener::bind(("127.0.0.1", port_a2)).await;
+        assert!(
+            rebind_a1.is_ok(),
+            "port {port_a1} still bound after remove_rules_for_host"
+        );
+        assert!(
+            rebind_a2.is_ok(),
+            "port {port_a2} still bound after remove_rules_for_host"
+        );
+        drop(rebind_a1);
+        drop(rebind_a2);
+
+        // Host B's forward must remain unaffected and pass traffic.
+        assert_eq!(manager.status(id_b).unwrap().state, ForwardState::Active);
+        let mut client_b = TcpStream::connect(("127.0.0.1", port_b)).await.unwrap();
+        client_b.write_all(b"host-b-alive").await.unwrap();
+        let mut buf = [0u8; 12];
+        client_b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"host-b-alive");
+        drop(client_b);
+
+        manager.stop_all().await;
+        echo_stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn ssh_transport_provider_reestablishes_dropped_ssh_session_and_forwards_traffic() {
+        use std::sync::RwLock as StdRwLock;
+
+        use terratty_core::SecretString;
+        use terratty_ssh::test_harness::{TestServerConfig, TestSshServer};
+        use terratty_ssh::{
+            HostKeyDecision, KnownHostsStore, SshAuthMethod, SshConnectConfig, SshSession,
+        };
+
+        use crate::transport::SshTransportProvider;
+
+        let server = TestSshServer::start(TestServerConfig::new().with_password("tester", "pass"))
+            .await
+            .expect("start test ssh server");
+        let (echo_addr, echo_stop) = spawn_echo_server().await;
+
+        let server_host = server.host().to_string();
+        let server_port = server.port();
+        let make_cfg = move || {
+            let accept_once: terratty_ssh::HostKeyVerifierFn =
+                Arc::new(|_challenge| Box::pin(async { HostKeyDecision::AcceptOnce }));
+            Ok(
+                SshConnectConfig::new(server_host.clone(), server_port, "tester")
+                    .with_auth(vec![SshAuthMethod::Password(SecretString::new("pass"))])
+                    .with_known_hosts(KnownHostsStore::empty())
+                    .with_host_key_verifier(accept_once),
+            )
+        };
+
+        // Pre-establish initial SSH session, mirroring desktop reuse of an active host session.
+        let initial_session = SshSession::connect(make_cfg().unwrap())
+            .await
+            .expect("initial ssh connect");
+        let shared_session: Arc<StdRwLock<Option<SshSession>>> =
+            Arc::new(StdRwLock::new(Some(initial_session.clone())));
+        let reconnect_count = Arc::new(AtomicU32::new(0));
+
+        let lookup_slot = Arc::clone(&shared_session);
+        let update_slot = Arc::clone(&shared_session);
+        let counter = Arc::clone(&reconnect_count);
+
+        let provider: Arc<dyn TransportProvider> = Arc::new(
+            SshTransportProvider::new(Arc::new(make_cfg))
+                .with_live_session_lookup(Arc::new(move || {
+                    lookup_slot
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .filter(SshSession::is_connected)
+                }))
+                .with_on_connected(Arc::new(move |new_session| {
+                    if let Ok(mut g) = update_slot.write() {
+                        *g = Some(new_session);
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+        );
+
+        // Reserve a free explicit local port so the same endpoint is used before and after reconnect.
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let manager = ForwardManager::with_backoff(BackoffPolicy::new(
+            Duration::from_millis(25),
+            Duration::from_millis(100),
+        ));
+        let mut rule = ForwardRule::new_local(
+            Uuid::new_v4(),
+            "SSH Reconnect Local",
+            "127.0.0.1",
+            fixed_port,
+            "127.0.0.1",
+            echo_addr.port(),
+        );
+        rule.auto_reconnect = true;
+
+        let handle = manager.start_rule_with_provider(rule, provider).unwrap();
+        let bound_port = handle.wait_active(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(bound_port, fixed_port);
+        assert_eq!(reconnect_count.load(Ordering::SeqCst), 0);
+
+        // 1. First transfer over original SSH session succeeds.
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", fixed_port)).await.unwrap();
+            let msg = b"before-ssh-drop";
+            client.write_all(msg).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, msg);
+        }
+
+        // 2. Kill the original SSH session.
+        initial_session.disconnect().await.unwrap();
+        assert!(!initial_session.is_connected());
+
+        // Wait for provider to dial a fresh session and rule to return to Active.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reconnect_count.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for SshTransportProvider to reconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let recovered_port = handle.wait_active(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(recovered_port, fixed_port);
+
+        // 3. Subsequent transfer through the exact same rule succeeds over the new session.
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", fixed_port)).await.unwrap();
+            let msg = b"after-ssh-reconnect-ok";
+            client.write_all(msg).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, msg);
+        }
+
+        manager.stop_all().await;
+        if let Some(sess) = shared_session.read().ok().and_then(|g| g.clone()) {
+            let _ = sess.disconnect().await;
+        }
         echo_stop.cancel();
     }
 }

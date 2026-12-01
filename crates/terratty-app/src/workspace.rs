@@ -824,6 +824,9 @@ impl WorkspaceView {
         self.app_state.update(cx, |st, _| {
             let _ = st.delete_host(id);
         });
+        self.forward_panel.update(cx, |panel, cx| {
+            panel.refresh_statuses(cx);
+        });
         if self.selected_host_id == Some(id) {
             self.selected_host_id = None;
         }

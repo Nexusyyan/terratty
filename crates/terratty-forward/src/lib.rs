@@ -17,7 +17,8 @@ pub use stats::{
     ForwardMetricsSnapshot, ForwardState,
 };
 pub use transport::{
-    AsyncStream, BoxFuture, BoxedStream, ForwardedConnection, SshTunnelTransport,
+    AsyncStream, BoxFuture, BoxedStream, ForwardedConnection, LiveSshSessionLookup,
+    SshConnectConfigFactory, SshSessionConnectedCallback, SshTransportProvider, SshTunnelTransport,
     StaticTransportProvider, TransportProvider, TunnelTransport, box_stream,
 };
 

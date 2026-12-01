@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use terratty_ssh::{ForwardedTcpipConnection, SessionEvent, SshSession};
+use terratty_ssh::{ForwardedTcpipConnection, SessionEvent, SshConnectConfig, SshSession};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 
@@ -105,6 +105,84 @@ impl TransportProvider for StaticTransportProvider {
     fn acquire(&self) -> BoxFuture<'_, ForwardResult<Arc<dyn TunnelTransport>>> {
         let transport = Arc::clone(&self.transport);
         Box::pin(async move { Ok(transport) })
+    }
+}
+
+/// Callback returning an already-live multiplexed [`SshSession`] if one is currently healthy.
+pub type LiveSshSessionLookup = Arc<dyn Fn() -> Option<SshSession> + Send + Sync>;
+/// Factory producing a fresh [`SshConnectConfig`] for establishing or re-establishing an SSH session.
+pub type SshConnectConfigFactory = Arc<dyn Fn() -> ForwardResult<SshConnectConfig> + Send + Sync>;
+/// Callback invoked whenever [`SshTransportProvider`] establishes a fresh [`SshSession`].
+pub type SshSessionConnectedCallback = Arc<dyn Fn(SshSession) + Send + Sync>;
+
+/// Reconnecting [`TransportProvider`] backed by [`terratty_ssh::SshSession`].
+///
+/// Reuses an existing healthy session when available and dials a brand-new SSH session using
+/// `config_factory` whenever the previous session has disconnected or closed.
+pub struct SshTransportProvider {
+    live_session: Option<LiveSshSessionLookup>,
+    config_factory: SshConnectConfigFactory,
+    on_connected: Option<SshSessionConnectedCallback>,
+    connect_lock: Arc<AsyncMutex<()>>,
+}
+
+impl SshTransportProvider {
+    /// Create a provider that builds a fresh [`SshConnectConfig`] for each reconnect attempt.
+    pub fn new(config_factory: SshConnectConfigFactory) -> Self {
+        Self {
+            live_session: None,
+            config_factory,
+            on_connected: None,
+            connect_lock: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    /// Attach a lookup callback that supplies an already-connected [`SshSession`] if healthy.
+    pub fn with_live_session_lookup(mut self, lookup: LiveSshSessionLookup) -> Self {
+        self.live_session = Some(lookup);
+        self
+    }
+
+    /// Attach a callback invoked whenever a fresh [`SshSession`] is established.
+    pub fn with_on_connected(mut self, callback: SshSessionConnectedCallback) -> Self {
+        self.on_connected = Some(callback);
+        self
+    }
+
+    /// Share a per-host async lock across rules targeting the same host to coalesce reconnects.
+    pub fn with_connect_lock(mut self, lock: Arc<AsyncMutex<()>>) -> Self {
+        self.connect_lock = lock;
+        self
+    }
+}
+
+impl TransportProvider for SshTransportProvider {
+    fn acquire(&self) -> BoxFuture<'_, ForwardResult<Arc<dyn TunnelTransport>>> {
+        Box::pin(async move {
+            if let Some(ref lookup) = self.live_session
+                && let Some(session) = lookup()
+                && session.is_connected()
+            {
+                return Ok(Arc::new(SshTunnelTransport::new(session)) as Arc<dyn TunnelTransport>);
+            }
+
+            let _guard = self.connect_lock.lock().await;
+
+            // Re-check after acquiring the lock in case another tunnel for the same host just reconnected.
+            if let Some(ref lookup) = self.live_session
+                && let Some(session) = lookup()
+                && session.is_connected()
+            {
+                return Ok(Arc::new(SshTunnelTransport::new(session)) as Arc<dyn TunnelTransport>);
+            }
+
+            let cfg = (self.config_factory)()?;
+            let session = SshSession::connect(cfg).await?;
+            if let Some(ref cb) = self.on_connected {
+                cb(session.clone());
+            }
+            Ok(Arc::new(SshTunnelTransport::new(session)) as Arc<dyn TunnelTransport>)
+        })
     }
 }
 

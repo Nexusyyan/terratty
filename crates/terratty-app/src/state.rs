@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use terratty_core::{
@@ -9,14 +10,17 @@ use terratty_core::{
     MemorySnapshot, QuickScript, ScriptParam, SecretStore, SecretString, SharedRuntime,
     StagedUpdate, TagColor, ThemeMode, Vault, current_memory_snapshot, default_vault_data_dir,
 };
-use terratty_forward::ForwardManager;
+use terratty_forward::{
+    ForwardError, ForwardHandle, ForwardManager, ForwardResult, SshSessionConnectedCallback,
+    SshTransportProvider, TransportProvider,
+};
 use terratty_ssh::{
     AuthCallbacks, HostKeyPromptRequest, KeyboardInteractiveChallenge, KnownHostsStore,
     SshAuthMethod, SshConnectConfig, SshSession, default_known_hosts_path,
     host_key_verifier_from_channel, parse_known_hosts_str, public_key_fingerprint_sha256,
 };
 use terratty_term::WarmTermPalette;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::theme::{WarmPalette, resolve_is_dark};
@@ -198,8 +202,10 @@ pub struct AppState {
     pub demo_workspace: bool,
     pub startup_panel: Option<StartupPanel>,
     pub data_dir: PathBuf,
-    /// Multiplexed live SSH sessions indexed by `HostProfile::id`.
-    pub active_ssh_sessions: HashMap<Uuid, SshSession>,
+    /// Multiplexed live SSH sessions indexed by `HostProfile::id` (shared with reconnect providers).
+    shared_ssh_sessions: Arc<StdRwLock<HashMap<Uuid, SshSession>>>,
+    /// Per-host async connect locks preventing duplicate handshakes during simultaneous reconnects.
+    ssh_connect_locks: Arc<StdMutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>>,
     /// Currently focused/active SSH host for Monitor and SFTP auto-binding.
     pub active_ssh_host_id: Option<Uuid>,
     /// Shared port-forwarding supervisor (`-L`, `-R`, `-D` SOCKS5).
@@ -212,6 +218,195 @@ pub struct AppState {
     host_key_rx: Option<mpsc::Receiver<HostKeyPromptRequest>>,
     auth_prompt_tx: mpsc::Sender<SshAuthPromptRequest>,
     auth_prompt_rx: Option<mpsc::Receiver<SshAuthPromptRequest>>,
+}
+
+/// Reusable builder capturing vault, secrets, host-key verification, and interactive auth channels
+/// so both initial desktop connections and background port-forward reconnects share one code path.
+#[derive(Clone)]
+struct SshConfigBuilder {
+    vault: Arc<Vault>,
+    secrets: Arc<dyn SecretStore>,
+    audit_mode: bool,
+    default_keepalive_secs: u32,
+    host_key_tx: mpsc::Sender<HostKeyPromptRequest>,
+    auth_prompt_tx: mpsc::Sender<SshAuthPromptRequest>,
+}
+
+impl SshConfigBuilder {
+    fn build_for_profile(
+        &self,
+        profile: &HostProfile,
+        all_hosts: &[HostProfile],
+    ) -> SshConnectConfig {
+        let mut visited = HashSet::new();
+        visited.insert(profile.name.to_ascii_lowercase());
+        visited.insert(profile.hostname.to_ascii_lowercase());
+        self.build_recursive(profile, all_hosts, &mut visited)
+    }
+
+    fn build_for_host_id(&self, host_id: Uuid) -> ForwardResult<SshConnectConfig> {
+        let hosts = self.vault.list_hosts().map_err(|err| {
+            ForwardError::Transport(format!("failed to load hosts from vault: {err}"))
+        })?;
+        let profile = hosts.iter().find(|h| h.id == host_id).ok_or_else(|| {
+            ForwardError::Transport("target SSH host no longer exists in vault".to_string())
+        })?;
+        Ok(self.build_for_profile(profile, &hosts))
+    }
+
+    fn build_recursive(
+        &self,
+        profile: &HostProfile,
+        all_hosts: &[HostProfile],
+        visited: &mut HashSet<String>,
+    ) -> SshConnectConfig {
+        let known_hosts = if self.audit_mode {
+            KnownHostsStore::empty().with_vault(Arc::clone(&self.vault))
+        } else {
+            KnownHostsStore::system().with_vault(Arc::clone(&self.vault))
+        };
+        let verifier = host_key_verifier_from_channel(self.host_key_tx.clone());
+        let auth_callbacks = build_auth_callbacks_from_tx(&self.auth_prompt_tx);
+
+        let keepalive_secs = profile
+            .keepalive_secs
+            .unwrap_or(self.default_keepalive_secs);
+        let keepalive = if keepalive_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(u64::from(keepalive_secs)))
+        };
+
+        let mut jump_chain = Vec::new();
+        for hop_spec in &profile.proxy_jump {
+            let trimmed = hop_spec.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = trimmed.to_ascii_lowercase();
+            if !visited.insert(norm) {
+                tracing::warn!(hop = %trimmed, "skipping cyclic ProxyJump hop");
+                continue;
+            }
+
+            if let Some(hop_profile) = all_hosts.iter().find(|h| {
+                h.name.eq_ignore_ascii_case(trimmed) || h.hostname.eq_ignore_ascii_case(trimmed)
+            }) {
+                let mut hop_cfg = self.build_recursive(hop_profile, all_hosts, visited);
+                // Flatten nested hops outer-to-inner so SshSession traverses sequentially.
+                let nested = std::mem::take(&mut hop_cfg.jump_chain);
+                jump_chain.extend(nested);
+                jump_chain.push(hop_cfg);
+            } else {
+                let (user, host, port) = parse_jump_spec(trimmed, &profile.username);
+                let hop_cfg = SshConnectConfig::new(host, port, user)
+                    .with_auth(vec![
+                        SshAuthMethod::Agent,
+                        SshAuthMethod::KeyboardInteractive,
+                    ])
+                    .with_known_hosts(known_hosts.clone())
+                    .with_host_key_verifier(verifier.clone())
+                    .with_secret_store(Arc::clone(&self.secrets))
+                    .with_auth_callbacks(auth_callbacks.clone())
+                    .with_keepalive(keepalive, terratty_ssh::DEFAULT_KEEPALIVE_MAX);
+                jump_chain.push(hop_cfg);
+            }
+        }
+
+        let mut cfg = SshConnectConfig::from_host_profile(profile)
+            .with_jump_chain(jump_chain)
+            .with_known_hosts(known_hosts)
+            .with_host_key_verifier(verifier)
+            .with_secret_store(Arc::clone(&self.secrets))
+            .with_auth_callbacks(auth_callbacks)
+            .with_keepalive(keepalive, terratty_ssh::DEFAULT_KEEPALIVE_MAX);
+
+        // If configured auth is Agent or PrivateKey, keep KeyboardInteractive as fallback
+        // only when explicitly configured; Password profiles already prompt via PasswordCallback.
+        if cfg.auth.is_empty() {
+            cfg.auth.push(SshAuthMethod::Agent);
+        }
+        cfg
+    }
+}
+
+fn build_auth_callbacks_from_tx(
+    auth_prompt_tx: &mpsc::Sender<SshAuthPromptRequest>,
+) -> AuthCallbacks {
+    let tx_passphrase = auth_prompt_tx.clone();
+    let tx_password = auth_prompt_tx.clone();
+    let tx_kbd = auth_prompt_tx.clone();
+
+    AuthCallbacks {
+        passphrase: Some(Arc::new(move |key_path: PathBuf| {
+            let tx = tx_passphrase.clone();
+            Box::pin(async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                if tx
+                    .send(SshAuthPromptRequest::Passphrase {
+                        key_path,
+                        responder: resp_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+                resp_rx.await.ok().flatten()
+            })
+        })),
+        password: Some(Arc::new(move |username: String, host: String| {
+            let tx = tx_password.clone();
+            Box::pin(async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                if tx
+                    .send(SshAuthPromptRequest::Password {
+                        username,
+                        host,
+                        responder: resp_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+                resp_rx.await.ok().flatten()
+            })
+        })),
+        keyboard_interactive: Some(Arc::new(move |challenge: KeyboardInteractiveChallenge| {
+            let tx = tx_kbd.clone();
+            Box::pin(async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                if tx
+                    .send(SshAuthPromptRequest::KeyboardInteractive {
+                        challenge,
+                        responder: resp_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+                resp_rx.await.ok().flatten()
+            })
+        })),
+    }
+}
+
+/// Run an async task to completion on `SharedRuntime::global()` safely from either a plain thread
+/// (e.g. GPUI main thread) or a thread that already has a Tokio runtime entered (e.g. `#[tokio::test]`).
+fn run_on_shared_runtime_blocking<F, T>(future: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || SharedRuntime::global().block_on(future))
+            .join()
+            .expect("shared runtime blocking helper thread panicked")
+    } else {
+        SharedRuntime::global().block_on(future)
+    }
 }
 
 impl AppState {
@@ -266,7 +461,8 @@ impl AppState {
             demo_workspace: cli.demo_workspace,
             startup_panel: cli.open_panel,
             data_dir,
-            active_ssh_sessions: HashMap::new(),
+            shared_ssh_sessions: Arc::new(StdRwLock::new(HashMap::new())),
+            ssh_connect_locks: Arc::new(StdMutex::new(HashMap::new())),
             active_ssh_host_id: None,
             forward_manager: Arc::new(ForwardManager::new()),
             update_status: UpdateStatus::Idle,
@@ -302,29 +498,56 @@ impl AppState {
         Some((hk, auth))
     }
 
+    /// Return whether `host_id` currently has a connected SSH session.
+    pub fn is_host_connected(&self, host_id: Uuid) -> bool {
+        self.shared_ssh_sessions
+            .read()
+            .ok()
+            .and_then(|map| map.get(&host_id).map(SshSession::is_connected))
+            .unwrap_or(false)
+    }
+
     /// Return an existing connected SSH session for `host_id` for channel multiplexing.
     pub fn get_live_ssh_session(&self, host_id: Uuid) -> Option<SshSession> {
-        self.active_ssh_sessions
-            .get(&host_id)
-            .filter(|s| s.is_connected())
-            .cloned()
+        self.shared_ssh_sessions
+            .read()
+            .ok()
+            .and_then(|map| map.get(&host_id).filter(|s| s.is_connected()).cloned())
     }
 
     /// Register or refresh a live multiplexed SSH session and mark it active.
     pub fn register_ssh_session(&mut self, host_id: Uuid, session: SshSession) {
-        self.active_ssh_sessions.insert(host_id, session);
+        if let Ok(mut map) = self.shared_ssh_sessions.write() {
+            map.insert(host_id, session);
+        }
         self.active_ssh_host_id = Some(host_id);
     }
 
-    /// Remove a disconnected SSH session from the registry.
+    /// Remove an SSH session from the registry.
     pub fn remove_ssh_session(&mut self, host_id: Uuid) {
-        self.active_ssh_sessions.remove(&host_id);
-        if self.active_ssh_host_id == Some(host_id) {
-            self.active_ssh_host_id = self
-                .active_ssh_sessions
-                .iter()
-                .find(|(_, s)| s.is_connected())
-                .map(|(id, _)| *id);
+        if let Ok(mut map) = self.shared_ssh_sessions.write() {
+            map.remove(&host_id);
+            if self.active_ssh_host_id == Some(host_id) {
+                self.active_ssh_host_id = map
+                    .iter()
+                    .find(|(_, s)| s.is_connected())
+                    .map(|(id, _)| *id);
+            }
+        } else if self.active_ssh_host_id == Some(host_id) {
+            self.active_ssh_host_id = None;
+        }
+    }
+
+    /// Remove the registry entry for `host_id` only if its stored session is no longer connected.
+    pub fn remove_ssh_session_if_disconnected(&mut self, host_id: Uuid) {
+        let should_remove = self
+            .shared_ssh_sessions
+            .read()
+            .ok()
+            .and_then(|map| map.get(&host_id).map(|s| !s.is_connected()))
+            .unwrap_or(false);
+        if should_remove {
+            self.remove_ssh_session(host_id);
         }
     }
 
@@ -335,10 +558,11 @@ impl AppState {
         {
             return Some((id, session));
         }
-        self.active_ssh_sessions
-            .iter()
-            .find(|(_, s)| s.is_connected())
-            .map(|(id, s)| (*id, s.clone()))
+        self.shared_ssh_sessions.read().ok().and_then(|map| {
+            map.iter()
+                .find(|(_, s)| s.is_connected())
+                .map(|(id, s)| (*id, s.clone()))
+        })
     }
 
     /// Lookup a display label for a host ID in the vault.
@@ -349,154 +573,97 @@ impl AppState {
             .map(|h| h.name.clone())
     }
 
+    fn ssh_config_builder(&self) -> SshConfigBuilder {
+        SshConfigBuilder {
+            vault: Arc::clone(&self.vault),
+            secrets: Arc::clone(&self.secrets),
+            audit_mode: self.audit_mode,
+            default_keepalive_secs: self.settings.default_keepalive_secs,
+            host_key_tx: self.host_key_tx.clone(),
+            auth_prompt_tx: self.auth_prompt_tx.clone(),
+        }
+    }
+
+    fn connect_lock_for(&self, host_id: Uuid) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .ssh_connect_locks
+            .lock()
+            .expect("ssh connect locks poisoned");
+        Arc::clone(
+            locks
+                .entry(host_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     /// Build a complete `SshConnectConfig` with strict host-key verification,
     /// `SecretStore` lookup, interactive auth callbacks, and recursive `ProxyJump` resolution.
     pub fn build_ssh_connect_config(&self, profile: &HostProfile) -> SshConnectConfig {
-        let mut visited = HashSet::new();
-        visited.insert(profile.name.to_ascii_lowercase());
-        visited.insert(profile.hostname.to_ascii_lowercase());
-        self.build_ssh_config_recursive(profile, &mut visited)
+        self.ssh_config_builder()
+            .build_for_profile(profile, &self.hosts)
     }
 
-    fn build_ssh_config_recursive(
+    /// Build a reconnecting [`TransportProvider`] for desktop-initiated port forwards.
+    ///
+    /// Reuses an existing healthy SSH session when present, and dials a fresh session through
+    /// the standard host-key verification, `SecretStore`, interactive auth, and `ProxyJump`
+    /// pipeline whenever the prior SSH session drops.
+    pub fn build_forward_transport_provider(
         &self,
-        profile: &HostProfile,
-        visited: &mut HashSet<String>,
-    ) -> SshConnectConfig {
-        let known_hosts = if self.audit_mode {
-            KnownHostsStore::empty().with_vault(Arc::clone(&self.vault))
-        } else {
-            KnownHostsStore::system().with_vault(Arc::clone(&self.vault))
-        };
-        let verifier = host_key_verifier_from_channel(self.host_key_tx.clone());
-        let auth_callbacks = self.build_auth_callbacks();
-
-        let keepalive_secs = profile
-            .keepalive_secs
-            .unwrap_or(self.settings.default_keepalive_secs);
-        let keepalive = if keepalive_secs == 0 {
-            None
-        } else {
-            Some(Duration::from_secs(u64::from(keepalive_secs)))
-        };
-
-        let mut jump_chain = Vec::new();
-        for hop_spec in &profile.proxy_jump {
-            let trimmed = hop_spec.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let norm = trimmed.to_ascii_lowercase();
-            if !visited.insert(norm.clone()) {
-                tracing::warn!(hop = %trimmed, "skipping cyclic ProxyJump hop");
-                continue;
-            }
-
-            if let Some(hop_profile) = self.hosts.iter().find(|h| {
-                h.name.eq_ignore_ascii_case(trimmed) || h.hostname.eq_ignore_ascii_case(trimmed)
-            }) {
-                let mut hop_cfg = self.build_ssh_config_recursive(hop_profile, visited);
-                // Flatten nested hops outer-to-inner so SshSession traverses sequentially.
-                let nested = std::mem::take(&mut hop_cfg.jump_chain);
-                jump_chain.extend(nested);
-                jump_chain.push(hop_cfg);
-            } else {
-                let (user, host, port) = parse_jump_spec(trimmed, &profile.username);
-                let hop_cfg = SshConnectConfig::new(host, port, user)
-                    .with_auth(vec![
-                        SshAuthMethod::Agent,
-                        SshAuthMethod::KeyboardInteractive,
-                    ])
-                    .with_known_hosts(known_hosts.clone())
-                    .with_host_key_verifier(verifier.clone())
-                    .with_secret_store(Arc::clone(&self.secrets))
-                    .with_auth_callbacks(auth_callbacks.clone())
-                    .with_keepalive(keepalive, terratty_ssh::DEFAULT_KEEPALIVE_MAX);
-                jump_chain.push(hop_cfg);
-            }
+        host_id: Uuid,
+        on_connected: Option<SshSessionConnectedCallback>,
+    ) -> Option<Arc<dyn TransportProvider>> {
+        let host_exists = self.hosts.iter().any(|h| h.id == host_id)
+            || self.vault.get_host(host_id).ok().flatten().is_some();
+        if !host_exists {
+            return None;
         }
 
-        let mut cfg = SshConnectConfig::from_host_profile(profile)
-            .with_jump_chain(jump_chain)
-            .with_known_hosts(known_hosts)
-            .with_host_key_verifier(verifier)
-            .with_secret_store(Arc::clone(&self.secrets))
-            .with_auth_callbacks(auth_callbacks)
-            .with_keepalive(keepalive, terratty_ssh::DEFAULT_KEEPALIVE_MAX);
+        let builder = self.ssh_config_builder();
+        let sessions_for_lookup = Arc::clone(&self.shared_ssh_sessions);
+        let sessions_for_store = Arc::clone(&self.shared_ssh_sessions);
+        let connect_lock = self.connect_lock_for(host_id);
 
-        // If configured auth is Agent or PrivateKey, keep KeyboardInteractive as fallback
-        // only when explicitly configured; Password profiles already prompt via PasswordCallback.
-        if cfg.auth.is_empty() {
-            cfg.auth.push(SshAuthMethod::Agent);
-        }
-        cfg
+        let provider =
+            SshTransportProvider::new(Arc::new(move || builder.build_for_host_id(host_id)))
+                .with_live_session_lookup(Arc::new(move || {
+                    sessions_for_lookup
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&host_id).filter(|s| s.is_connected()).cloned())
+                }))
+                .with_on_connected(Arc::new(move |session| {
+                    if let Ok(mut map) = sessions_for_store.write() {
+                        map.insert(host_id, session.clone());
+                    }
+                    if let Some(ref cb) = on_connected {
+                        cb(session);
+                    }
+                }))
+                .with_connect_lock(connect_lock);
+
+        Some(Arc::new(provider))
     }
 
-    fn build_auth_callbacks(&self) -> AuthCallbacks {
-        let tx_passphrase = self.auth_prompt_tx.clone();
-        let tx_password = self.auth_prompt_tx.clone();
-        let tx_kbd = self.auth_prompt_tx.clone();
-
-        AuthCallbacks {
-            passphrase: Some(Arc::new(move |key_path: PathBuf| {
-                let tx = tx_passphrase.clone();
-                Box::pin(async move {
-                    let (resp_tx, resp_rx) = oneshot::channel();
-                    if tx
-                        .send(SshAuthPromptRequest::Passphrase {
-                            key_path,
-                            responder: resp_tx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return None;
-                    }
-                    resp_rx.await.ok().flatten()
-                })
-            })),
-            password: Some(Arc::new(move |username: String, host: String| {
-                let tx = tx_password.clone();
-                Box::pin(async move {
-                    let (resp_tx, resp_rx) = oneshot::channel();
-                    if tx
-                        .send(SshAuthPromptRequest::Password {
-                            username,
-                            host,
-                            responder: resp_tx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return None;
-                    }
-                    resp_rx.await.ok().flatten()
-                })
-            })),
-            keyboard_interactive: Some(Arc::new(move |challenge: KeyboardInteractiveChallenge| {
-                let tx = tx_kbd.clone();
-                Box::pin(async move {
-                    let (resp_tx, resp_rx) = oneshot::channel();
-                    if tx
-                        .send(SshAuthPromptRequest::KeyboardInteractive {
-                            challenge,
-                            responder: resp_tx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return None;
-                    }
-                    resp_rx.await.ok().flatten()
-                })
-            })),
-        }
+    /// Start a desktop port-forwarding rule backed by a reconnecting SSH session provider.
+    pub fn start_forward_rule(
+        &self,
+        rule: ForwardRule,
+        on_connected: Option<SshSessionConnectedCallback>,
+    ) -> Result<ForwardHandle, String> {
+        let provider = self
+            .build_forward_transport_provider(rule.host_id, on_connected)
+            .ok_or_else(|| "Target SSH host no longer exists in vault".to_string())?;
+        let _guard = SharedRuntime::global().handle().enter();
+        self.forward_manager
+            .start_rule_with_provider(rule, provider)
+            .map_err(|err| format!("Failed to start tunnel: {err}"))
     }
 
     /// Cleanly stop all active port-forwarding tunnels during application shutdown.
     pub fn stop_all_forwards_blocking(&self) {
         let manager = Arc::clone(&self.forward_manager);
-        SharedRuntime::global().block_on(async move {
+        run_on_shared_runtime_blocking(async move {
             let _ = tokio::time::timeout(Duration::from_secs(2), manager.stop_all()).await;
         });
     }
@@ -522,7 +689,30 @@ impl AppState {
             return false;
         }
         self.last_vault_data_version = current;
-        self.reload_all().is_ok()
+        if self.reload_all().is_err() {
+            return false;
+        }
+        // Stop any running forwards whose host or rule was deleted externally via CLI/MCP.
+        let live_host_ids: HashSet<Uuid> = self.hosts.iter().map(|h| h.id).collect();
+        let live_rule_ids: HashSet<Uuid> = self.forwards.iter().map(|f| f.id).collect();
+        let orphan_rules: Vec<Uuid> = self
+            .forward_manager
+            .list_statuses()
+            .into_iter()
+            .filter(|st| {
+                !live_host_ids.contains(&st.rule.host_id) || !live_rule_ids.contains(&st.rule.id)
+            })
+            .map(|st| st.rule.id)
+            .collect();
+        if !orphan_rules.is_empty() {
+            let manager = Arc::clone(&self.forward_manager);
+            run_on_shared_runtime_blocking(async move {
+                for rule_id in orphan_rules {
+                    let _ = manager.remove_rule(rule_id).await;
+                }
+            });
+        }
+        true
     }
 
     /// Persist a detected remote OS for a host whose OS is still `HostOs::Auto`.
@@ -652,6 +842,30 @@ impl AppState {
     }
 
     pub fn delete_host(&mut self, id: Uuid) -> CoreResult<()> {
+        // 1. Find and stop every active forward belonging to this host, waiting until all
+        //    local/remote listeners have shut down and released their ports before deletion.
+        let mut rule_ids: Vec<Uuid> = self
+            .vault
+            .list_forwards_for_host(id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        for rule in &self.forwards {
+            if rule.host_id == id && !rule_ids.contains(&rule.id) {
+                rule_ids.push(rule.id);
+            }
+        }
+
+        let manager = Arc::clone(&self.forward_manager);
+        run_on_shared_runtime_blocking(async move {
+            manager.remove_rules_for_host(id).await;
+            for rule_id in rule_ids {
+                let _ = manager.remove_rule(rule_id).await;
+            }
+        });
+
+        // 2. Clean up secrets, live SSH registry entry, connect lock, and cascade-delete in vault.
         if let Some(existing) = self.hosts.iter().find(|h| h.id == id) {
             let _ = self.secrets.delete_secret(&existing.password_secret_key());
             let _ = self
@@ -659,6 +873,9 @@ impl AppState {
                 .delete_secret(&existing.passphrase_secret_key());
         }
         self.remove_ssh_session(id);
+        if let Ok(mut locks) = self.ssh_connect_locks.lock() {
+            locks.remove(&id);
+        }
         self.vault.delete_host(id)?;
         self.hosts = self.vault.list_hosts()?;
         self.forwards = self.vault.list_forwards()?;
@@ -673,7 +890,7 @@ impl AppState {
 
     pub fn delete_forward(&mut self, id: Uuid) -> CoreResult<()> {
         let manager = Arc::clone(&self.forward_manager);
-        SharedRuntime::global().spawn(async move {
+        run_on_shared_runtime_blocking(async move {
             let _ = manager.remove_rule(id).await;
         });
         self.vault.delete_forward(id)?;
@@ -1073,5 +1290,285 @@ mod tests {
         assert_eq!(p3.port, 22);
 
         assert!(parse_quick_connect_ssh("cloud-node-01").is_none());
+    }
+
+    async fn spawn_loopback_echo_server()
+    -> (std::net::SocketAddr, terratty_forward::CancellationToken) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = terratty_forward::CancellationToken::new();
+        let loop_cancel = cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = loop_cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((mut stream, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if stream.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (addr, cancel)
+    }
+
+    async fn reserve_free_loopback_port() -> u16 {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn delete_host_stops_active_port_forwards_and_releases_loopback_port() {
+        use terratty_ssh::HostKeyDecision;
+        use terratty_ssh::test_harness::{TestServerConfig, TestSshServer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let server = TestSshServer::start(TestServerConfig::new().with_password("ops", "secret"))
+            .await
+            .expect("start loopback ssh server");
+        let (echo_addr, echo_stop) = spawn_loopback_echo_server().await;
+
+        let dir = std::env::temp_dir().join(format!("terratty-del-host-{}", Uuid::new_v4()));
+        let cli = CliOptions {
+            audit_data_dir: Some(dir.clone()),
+            theme_override: Some(ThemeMode::Light),
+            locale_override: Some(Locale::En),
+            demo_workspace: false,
+            open_panel: None,
+        };
+        let mut state = AppState::initialize(&cli).expect("init app state");
+
+        let (mut hk_rx, _auth_rx) = state
+            .take_prompt_receivers()
+            .expect("take ssh prompt receivers");
+        let hk_task = tokio::spawn(async move {
+            while let Some(req) = hk_rx.recv().await {
+                let _ = req.responder.send(HostKeyDecision::TrustAndSave);
+            }
+        });
+
+        let mut host = HostProfile::new("delete-target", server.host(), "ops");
+        host.port = server.port();
+        let secret_key = host.password_secret_key();
+        host.auth = AuthMethod::Password {
+            secret_key: secret_key.clone(),
+        };
+        state
+            .secrets
+            .set_secret(&secret_key, &SecretString::new("secret"))
+            .unwrap();
+        state.upsert_host(host.clone()).unwrap();
+
+        let fixed_port = reserve_free_loopback_port().await;
+        let rule = ForwardRule::new_local(
+            host.id,
+            "Delete Host Tunnel",
+            "127.0.0.1",
+            fixed_port,
+            "127.0.0.1",
+            echo_addr.port(),
+        );
+        let rule_id = rule.id;
+        state.upsert_forward(rule.clone()).unwrap();
+
+        let handle = state
+            .start_forward_rule(rule, None)
+            .expect("start forward via desktop entry point");
+        let bound_port = handle.wait_active(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(bound_port, fixed_port);
+
+        // Port must be bound and forwarding traffic before host deletion.
+        assert!(
+            TcpListener::bind(("127.0.0.1", fixed_port)).await.is_err(),
+            "expected loopback port {fixed_port} to be occupied before delete_host"
+        );
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", fixed_port)).await.unwrap();
+            let msg = b"before-host-delete";
+            client.write_all(msg).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, msg);
+        }
+
+        // Delete the host and verify listener is stopped and port is immediately available.
+        state.delete_host(host.id).expect("delete host");
+        assert!(state.hosts.is_empty());
+        assert!(state.forwards.is_empty());
+        assert!(state.vault.list_forwards().unwrap().is_empty());
+        assert!(state.forward_manager.status(rule_id).is_none());
+
+        let rebind = TcpListener::bind(("127.0.0.1", fixed_port)).await;
+        assert!(
+            rebind.is_ok(),
+            "loopback port {fixed_port} must be released after delete_host"
+        );
+        drop(rebind);
+
+        hk_task.abort();
+        echo_stop.cancel();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn desktop_forward_reconnects_after_ssh_session_dies_and_completes_transfer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use terratty_forward::BackoffPolicy;
+        use terratty_ssh::HostKeyDecision;
+        use terratty_ssh::test_harness::{TestServerConfig, TestSshServer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let server = TestSshServer::start(TestServerConfig::new().with_password("ops", "secret"))
+            .await
+            .expect("start loopback ssh server");
+        let (echo_addr, echo_stop) = spawn_loopback_echo_server().await;
+
+        let dir = std::env::temp_dir().join(format!("terratty-fwd-reconn-{}", Uuid::new_v4()));
+        let cli = CliOptions {
+            audit_data_dir: Some(dir.clone()),
+            theme_override: Some(ThemeMode::Light),
+            locale_override: Some(Locale::En),
+            demo_workspace: false,
+            open_panel: None,
+        };
+        let mut state = AppState::initialize(&cli).expect("init app state");
+        state.forward_manager = Arc::new(ForwardManager::with_backoff(BackoffPolicy::new(
+            Duration::from_millis(25),
+            Duration::from_millis(100),
+        )));
+
+        let prompt_count = Arc::new(AtomicUsize::new(0));
+        let prompt_counter = Arc::clone(&prompt_count);
+        let (mut hk_rx, _auth_rx) = state
+            .take_prompt_receivers()
+            .expect("take ssh prompt receivers");
+        let hk_task = tokio::spawn(async move {
+            while let Some(req) = hk_rx.recv().await {
+                prompt_counter.fetch_add(1, Ordering::SeqCst);
+                let _ = req.responder.send(HostKeyDecision::TrustAndSave);
+            }
+        });
+
+        let mut host = HostProfile::new("reconnect-host", server.host(), "ops");
+        host.port = server.port();
+        let secret_key = host.password_secret_key();
+        host.auth = AuthMethod::Password {
+            secret_key: secret_key.clone(),
+        };
+        state
+            .secrets
+            .set_secret(&secret_key, &SecretString::new("secret"))
+            .unwrap();
+        state.upsert_host(host.clone()).unwrap();
+
+        // Pre-connect and register an initial live SSH session to test the existing-session entry path too.
+        let initial_cfg = state.build_ssh_connect_config(&host);
+        let initial_session = SharedRuntime::global()
+            .spawn(async move { SshSession::connect(initial_cfg).await })
+            .await
+            .unwrap()
+            .expect("initial desktop ssh connect");
+        assert_eq!(prompt_count.load(Ordering::SeqCst), 1);
+        state.register_ssh_session(host.id, initial_session.clone());
+
+        let fixed_port = reserve_free_loopback_port().await;
+        let mut rule = ForwardRule::new_local(
+            host.id,
+            "Desktop Reconnect Tunnel",
+            "127.0.0.1",
+            fixed_port,
+            "127.0.0.1",
+            echo_addr.port(),
+        );
+        rule.auto_reconnect = true;
+        state.upsert_forward(rule.clone()).unwrap();
+
+        let reconnected_count = Arc::new(AtomicUsize::new(0));
+        let reconnected_counter = Arc::clone(&reconnected_count);
+        let handle = state
+            .start_forward_rule(
+                rule,
+                Some(Arc::new(move |_session| {
+                    reconnected_counter.fetch_add(1, Ordering::SeqCst);
+                })),
+            )
+            .expect("start desktop forward rule");
+        let bound_port = handle.wait_active(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(bound_port, fixed_port);
+        assert_eq!(reconnected_count.load(Ordering::SeqCst), 0);
+
+        // 1. Transfer over the original SSH session succeeds.
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", fixed_port)).await.unwrap();
+            let msg = b"desktop-before-ssh-drop";
+            client.write_all(msg).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, msg);
+        }
+
+        // 2. Kill the original SSH session.
+        initial_session.disconnect().await.unwrap();
+        assert!(!initial_session.is_connected());
+
+        // 3. Wait for desktop transport provider to establish a fresh session via vault verification + secret auth.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while reconnected_count.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for desktop forward provider to reconnect SSH session"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let recovered_port = handle.wait_active(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(recovered_port, fixed_port);
+
+        // A live replacement session is registered in AppState and vault known_hosts avoided a second prompt.
+        let new_session = state
+            .get_live_ssh_session(host.id)
+            .expect("fresh live SSH session should be registered after reconnect");
+        assert!(new_session.is_connected());
+        assert_eq!(
+            prompt_count.load(Ordering::SeqCst),
+            1,
+            "reconnect should reuse saved vault known_hosts verification"
+        );
+
+        // 4. Subsequent transfer through the original rule succeeds over the re-established SSH session.
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", fixed_port)).await.unwrap();
+            let msg = b"desktop-after-ssh-reconnect-ok";
+            client.write_all(msg).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, msg);
+        }
+
+        state.stop_all_forwards_blocking();
+        let _ = new_session.disconnect().await;
+        hk_task.abort();
+        echo_stop.cancel();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
