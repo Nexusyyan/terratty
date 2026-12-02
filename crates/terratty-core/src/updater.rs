@@ -91,6 +91,7 @@ pub type UpdaterResult<T> = Result<T, UpdaterError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateAssetKind {
+    #[serde(alias = "macos_app_zip")]
     MacOsAppZip,
     WindowsExe,
     WindowsPortableZip,
@@ -1059,6 +1060,57 @@ mod tests {
     fn embedded_public_key_decodes_to_32_bytes() {
         let bytes = BASE64.decode(UPDATER_PUBLIC_KEY_B64).unwrap();
         assert_eq!(bytes.len(), 32);
+    }
+
+    #[test]
+    fn manifest_parses_both_macos_kind_variants_and_matches_release_workflow() {
+        for mac_kind in ["mac_os_app_zip", "macos_app_zip"] {
+            let raw = format!(
+                r#"{{
+                  "version": "0.2.4",
+                  "tag": "v0.2.4",
+                  "pub_date": "2026-12-02T04:05:42Z",
+                  "notes": "Release",
+                  "release_url": "https://github.com/Nexusyyan/terratty/releases/tag/v0.2.4",
+                  "platforms": {{
+                    "macos-aarch64": {{
+                      "url": "https://github.com/Nexusyyan/terratty/releases/download/v0.2.4/TerraTTY-macos-arm64.zip",
+                      "sha256": "{}",
+                      "size": 9379594,
+                      "kind": "{mac_kind}"
+                    }},
+                    "windows-x86_64": {{
+                      "url": "https://github.com/Nexusyyan/terratty/releases/download/v0.2.4/terratty.exe",
+                      "sha256": "{}",
+                      "size": 21810688,
+                      "kind": "windows_exe"
+                    }}
+                  }}
+                }}"#,
+                "a".repeat(64),
+                "b".repeat(64),
+            );
+            let parsed: UpdateManifest = serde_json::from_str(&raw).expect("parse manifest");
+            assert_eq!(
+                parsed.platforms["macos-aarch64"].kind,
+                UpdateAssetKind::MacOsAppZip
+            );
+            assert_eq!(
+                parsed.platforms["windows-x86_64"].kind,
+                UpdateAssetKind::WindowsExe
+            );
+        }
+
+        // Guard against future drift between release.yml and Rust UpdateAssetKind serde names.
+        let workflow = include_str!("../../../.github/workflows/release.yml");
+        assert!(
+            workflow.contains(r#"asset_entry("TerraTTY-macos-arm64.zip", "mac_os_app_zip")"#),
+            "release.yml must emit canonical mac_os_app_zip for backwards compatibility"
+        );
+        assert!(
+            workflow.contains(r#"asset_entry("terratty.exe", "windows_exe")"#),
+            "release.yml must emit canonical windows_exe"
+        );
     }
 
     #[test]

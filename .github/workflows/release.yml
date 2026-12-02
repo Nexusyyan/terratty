@@ -239,7 +239,7 @@ jobs:
               "notes": f"TerraTTY {tag} release for macOS (Apple Silicon) and Windows (x64).",
               "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
               "platforms": {
-                  "macos-aarch64": asset_entry("TerraTTY-macos-arm64.zip", "macos_app_zip"),
+                  "macos-aarch64": asset_entry("TerraTTY-macos-arm64.zip", "mac_os_app_zip"),
                   "windows-x86_64": asset_entry("terratty.exe", "windows_exe"),
               },
           }
