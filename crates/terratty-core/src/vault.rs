@@ -1150,6 +1150,7 @@ mod tests {
             default_keepalive_secs: 45,
             sidebar_collapsed: true,
             auto_check_updates: true,
+            restore_session: false,
         };
         vault.save_settings(&settings).unwrap();
         assert_eq!(vault.load_settings().unwrap(), settings);

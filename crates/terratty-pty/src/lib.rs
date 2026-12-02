@@ -311,6 +311,42 @@ impl LocalPty {
         self.pid
     }
 
+    /// Best-effort OS query for the live child shell's working directory.
+    ///
+    /// Used as a fallback when a local shell has not emitted OSC 7 / 9;9 / 777;cwd.
+    pub fn current_working_dir(&self) -> Option<PathBuf> {
+        let pid = self.pid?;
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("lsof")
+                .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                if let Some(path) = line.strip_prefix('n') {
+                    let trimmed = path.trim();
+                    if !trimmed.is_empty() {
+                        return Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            None
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
     /// Shell path/name used to launch this PTY.
     pub fn shell(&self) -> &str {
         &self.shell

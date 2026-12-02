@@ -715,6 +715,10 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_restore_session() -> bool {
+    true
+}
+
 /// User-configurable application settings persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -728,6 +732,8 @@ pub struct AppSettings {
     pub sidebar_collapsed: bool,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_restore_session")]
+    pub restore_session: bool,
 }
 
 impl Default for AppSettings {
@@ -742,6 +748,7 @@ impl Default for AppSettings {
             default_keepalive_secs: 30,
             sidebar_collapsed: false,
             auto_check_updates: true,
+            restore_session: true,
         }
     }
 }
