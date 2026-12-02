@@ -1852,8 +1852,84 @@ fn render_settings(
             let scrollback_label = i18n.t("settings.scrollback_lines").to_string();
             let keepalive_label = i18n.t("settings.keepalive_secs").to_string();
             let guardrail = i18n.t("settings.terminal_guardrail").to_string();
+            let restore_label = i18n.t("settings.restore_session").to_string();
+            let restore_desc = i18n.t("settings.restore_session_desc").to_string();
+            let restore_enabled = settings.restore_session;
 
             section_body = section_body
+                .child(
+                    div()
+                        .p(px(16.0))
+                        .rounded(px(RADIUS_LG))
+                        .bg(rgb_hsla(palette.bg_subtle))
+                        .border_1()
+                        .border_color(rgba_hsla(palette.border_subtle))
+                        .child(
+                            div()
+                                .id("set-restore-session")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(16.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app_state.update(cx, |st, _| {
+                                        st.settings.restore_session = !st.settings.restore_session;
+                                        let _ = st.save_settings();
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_medium()
+                                                .text_color(rgb_hsla(palette.text_primary))
+                                                .child(SharedString::from(restore_label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(rgb_hsla(palette.text_muted))
+                                                .child(SharedString::from(restore_desc)),
+                                        ),
+                                )
+                                .child({
+                                    let mut track = div()
+                                        .flex_shrink_0()
+                                        .w(px(36.0))
+                                        .h(px(20.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(rgb_hsla(if restore_enabled {
+                                            palette.accent
+                                        } else {
+                                            palette.sw_off
+                                        }))
+                                        .p(px(2.0))
+                                        .flex()
+                                        .items_center();
+                                    track = if restore_enabled {
+                                        track.justify_end()
+                                    } else {
+                                        track.justify_start()
+                                    };
+                                    track.child(
+                                        div().w(px(16.0)).h(px(16.0)).rounded(px(RADIUS_PILL)).bg(
+                                            rgb_hsla(if restore_enabled {
+                                                palette.on_accent
+                                            } else {
+                                                palette.bg_surface
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
                 .child(
                     div()
                         .p(px(16.0))

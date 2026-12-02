@@ -7,7 +7,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     App, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use terratty_core::Locale;
 
@@ -220,49 +220,74 @@ pub fn render_titlebar(
         tab_strip = tab_strip.child(tab_el);
     }
 
-    // Inline `+` new local terminal tab button kept outside overflow clip so it stays accessible.
-    let new_local_btn = div()
-        .id("chrome-new-local")
+    // Inline `+` new-tab dropdown trigger kept outside overflow clip so it stays accessible.
+    let menu_open = workspace.new_tab_menu_open;
+    let btn_bounds_cell = workspace.new_tab_btn_bounds.clone();
+    let (menu_bg, menu_fg, menu_border) = if menu_open {
+        (
+            rgb_hsla(palette.bg_surface),
+            rgb_hsla(palette.accent_text),
+            rgba_hsla(palette.accent_border),
+        )
+    } else {
+        (
+            rgba_hsla(terratty_term::TermRgba::new(0, 0, 0, 0)),
+            rgb_hsla(palette.text_secondary),
+            rgba_hsla(terratty_term::TermRgba::new(0, 0, 0, 0)),
+        )
+    };
+    let mut new_tab_menu_btn = div()
+        .id("chrome-new-tab-menu")
+        .relative()
         .cursor_pointer()
-        .w(px(28.0))
         .h(px(28.0))
+        .px(px(7.0))
         .flex_shrink_0()
         .rounded(px(RADIUS_SM))
+        .bg(menu_bg)
+        .border_1()
+        .border_color(menu_border)
         .flex()
         .items_center()
         .justify_center()
-        .text_color(rgb_hsla(palette.text_secondary))
+        .gap(px(2.0))
+        .text_color(menu_fg)
         .hover(|s| {
-            s.bg(rgba_hsla(palette.bg_hover))
-                .text_color(rgb_hsla(palette.text_primary))
+            if menu_open {
+                s
+            } else {
+                s.bg(rgba_hsla(palette.bg_hover))
+                    .text_color(rgb_hsla(palette.text_primary))
+            }
         })
         .on_mouse_down(MouseButton::Left, stop_titlebar_drag)
         .on_click(cx.listener(|this, _, window, cx| {
-            this.open_local_terminal(window, cx);
+            this.toggle_new_tab_menu(window, cx);
         }))
-        .child(Icon::new(IconName::Plus).w(px(15.0)).h(px(15.0)));
-
-    #[cfg(target_os = "windows")]
-    let new_admin_btn = div()
-        .id("chrome-new-admin-local")
-        .cursor_pointer()
-        .w(px(28.0))
-        .h(px(28.0))
-        .flex_shrink_0()
-        .rounded(px(RADIUS_SM))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(rgb_hsla(palette.accent_text))
-        .hover(|s| {
-            s.bg(rgba_hsla(palette.accent_soft))
-                .text_color(rgb_hsla(palette.accent))
-        })
-        .on_mouse_down(MouseButton::Left, stop_titlebar_drag)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_admin_local_terminal(window, cx);
-        }))
-        .child(Icon::new(IconName::ShieldPlus).w(px(15.0)).h(px(15.0)));
+        .child(
+            canvas(
+                move |bounds, _window, _cx| {
+                    btn_bounds_cell.set(bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(Icon::new(IconName::Plus).w(px(14.5)).h(px(14.5)))
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .w(px(11.5))
+                .h(px(11.5))
+                .text_color(if menu_open {
+                    rgb_hsla(palette.accent_text)
+                } else {
+                    rgb_hsla(palette.text_muted)
+                }),
+        );
+    if menu_open {
+        new_tab_menu_btn = new_tab_menu_btn.shadow(palette.card_shadow());
+    }
 
     // Trailing utility strip
     let mut right_cluster = div().flex().items_center().flex_shrink_0().gap(px(5.0));
@@ -433,7 +458,7 @@ pub fn render_titlebar(
                     .pr(px(10.0))
                     .gap(px(6.0))
                     .child(tab_strip)
-                    .child(new_local_btn)
+                    .child(new_tab_menu_btn)
                     .child(drag_spacer)
                     .child(right_cluster),
             )
@@ -451,7 +476,7 @@ pub fn render_titlebar(
             .h_full()
             .window_control_area(WindowControlArea::Drag);
 
-        let mut bar = div()
+        div()
             .id("chrome-titlebar")
             .flex_shrink_0()
             .w_full()
@@ -464,21 +489,19 @@ pub fn render_titlebar(
             .pl(px(10.0))
             .gap(px(6.0))
             .child(tab_strip)
-            .child(new_local_btn);
-
-        #[cfg(target_os = "windows")]
-        {
-            bar = bar.child(new_admin_btn);
-        }
-
-        bar.child(drag_spacer)
+            .child(new_tab_menu_btn)
+            .child(drag_spacer)
             .child(right_cluster.pr(px(4.0)))
-            .child(render_windows_caption_controls(window, palette))
+            .child(render_windows_caption_controls(window, palette, cx))
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn render_windows_caption_controls(window: &Window, palette: WarmPalette) -> impl IntoElement {
+fn render_windows_caption_controls(
+    window: &Window,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
     let is_maximized = window.is_maximized();
     let max_icon = if is_maximized {
         IconName::WindowRestore
@@ -564,10 +587,11 @@ fn render_windows_caption_controls(window: &Window, palette: WarmPalette) -> imp
                 })
                 .window_control_area(WindowControlArea::Close)
                 .on_mouse_down(MouseButton::Left, stop_titlebar_drag)
-                .on_click(|_, window, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
+                    this.persist_session_now(Some(window), cx);
                     window.remove_window();
-                })
+                }))
                 .child(Icon::new(IconName::WindowClose).w(px(14.0)).h(px(14.0))),
         )
 }

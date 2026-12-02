@@ -17,9 +17,9 @@ use gpui_kit::{
     App, AppContext, BorderStyle, Bounds, ClipboardItem, Context, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, LayoutId,
-    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
+    LayoutId, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
@@ -36,11 +36,36 @@ use terratty_term::{
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use uuid::Uuid;
 
+use crate::session::{SavedTerminalPane, build_posix_ssh_cd_command};
 use crate::state::AppState;
 use crate::theme::{RADIUS_MD, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla};
 
 const PADDING_X: f32 = 14.0;
 const PADDING_Y: f32 = 10.0;
+
+/// GPUI key context attached to focused terminal panes so terminal keybindings take
+/// precedence over `gpui_kit::component::Root`'s global `Tab` / `Shift+Tab` focus cycling
+/// and `Ctrl+C` / `Cmd+C` text-selection copy bindings.
+pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
+
+gpui_kit::actions!(terratty_terminal, [TerminalTab, TerminalBackTab]);
+#[cfg(not(target_os = "macos"))]
+gpui_kit::actions!(terratty_terminal, [TerminalInterrupt]);
+#[cfg(target_os = "macos")]
+gpui_kit::actions!(terratty_terminal, [TerminalCopy]);
+
+/// Register terminal-scoped keybindings after `gpui_kit::init(cx)` so `Tab`, `Shift+Tab`,
+/// and `Ctrl+C` (Windows/Linux) / `Cmd+C` (macOS) route cleanly to the active terminal pane.
+pub fn bind_terminal_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", TerminalTab, Some(TERMINAL_KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", TerminalBackTab, Some(TERMINAL_KEY_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", TerminalInterrupt, Some(TERMINAL_KEY_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", TerminalCopy, Some(TERMINAL_KEY_CONTEXT)),
+    ]);
+}
 
 /// Lifecycle events emitted by `TerminalView` so `WorkspaceView` keeps Monitor/SFTP synced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +439,8 @@ pub struct TerminalView {
     selection_dragging: bool,
     closed: Arc<AtomicBool>,
     exited_banner: Option<String>,
+    initial_cwd: Option<String>,
+    pending_ssh_restore_cwd: Option<String>,
     cached_font_request: String,
     cached_resolved_font: Option<String>,
     cached_font_fallbacks: Option<FontFallbacks>,
@@ -426,6 +453,46 @@ impl TerminalView {
     /// Returns `true` when this local terminal session holds elevated (Administrator/root) privileges.
     pub fn is_elevated(&self) -> bool {
         matches!(self.kind, TerminalSessionKind::Local { elevated: true, .. })
+    }
+
+    /// Best-effort current working directory of this terminal pane (OSC 7 / 9;9 / 777;cwd,
+    /// OS child-process CWD fallback on Unix, or restored initial CWD).
+    pub fn current_cwd(&self) -> Option<String> {
+        if let Ok(eng) = self.engine.lock()
+            && let Some(cwd) = eng.current_cwd()
+        {
+            return Some(cwd);
+        }
+        if let TerminalBackend::Local(ref pty) = self.backend
+            && let Some(path) = pty.current_working_dir()
+        {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        self.initial_cwd.clone()
+    }
+
+    /// Build a serializable session snapshot for this pane.
+    pub fn session_pane_snapshot(&self) -> SavedTerminalPane {
+        let cwd = self.current_cwd();
+        match &self.kind {
+            TerminalSessionKind::Local { elevated, .. } => SavedTerminalPane::Local {
+                elevated: *elevated,
+                cwd,
+            },
+            TerminalSessionKind::Ssh { host } => SavedTerminalPane::Ssh {
+                host_id: host.id,
+                cwd,
+            },
+        }
+    }
+
+    fn validated_local_cwd(&self) -> Option<std::path::PathBuf> {
+        let raw = self.initial_cwd.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(raw);
+        if path.is_dir() { Some(path) } else { None }
     }
 
     /// Compact read-only status summary `(label, (cols, rows), is_live)` for the workspace status bar.
@@ -462,7 +529,17 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_local_with_elevation(app_state, false, window, cx)
+        Self::new_local_with_elevation(app_state, false, None, window, cx)
+    }
+
+    /// Spawn a local shell terminal pane restored to an optional working directory.
+    pub fn new_local_with_cwd(
+        app_state: Entity<AppState>,
+        cwd: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_local_with_elevation(app_state, false, cwd, window, cx)
     }
 
     /// Spawn a new Administrator (Windows UAC elevated) or root (`sudo`) local shell pane.
@@ -472,12 +549,23 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_local_with_elevation(app_state, true, window, cx)
+        Self::new_local_with_elevation(app_state, true, None, window, cx)
+    }
+
+    /// Spawn an elevated local shell terminal pane restored to an optional working directory.
+    pub fn new_local_admin_with_cwd(
+        app_state: Entity<AppState>,
+        cwd: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_local_with_elevation(app_state, true, cwd, window, cx)
     }
 
     fn new_local_with_elevation(
         app_state: Entity<AppState>,
         elevated: bool,
+        initial_cwd: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -487,7 +575,9 @@ impl TerminalView {
         } else {
             scrollback
         };
-        let engine = Arc::new(Mutex::new(TerminalEngine::new(80, 24, scrollback)));
+        let mut engine_inner = TerminalEngine::new(80, 24, scrollback);
+        engine_inner.set_initial_cwd(initial_cwd.clone());
+        let engine = Arc::new(Mutex::new(engine_inner));
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
             let ph = app_state
@@ -546,6 +636,8 @@ impl TerminalView {
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
+            initial_cwd,
+            pending_ssh_restore_cwd: None,
             cached_font_request: String::new(),
             cached_resolved_font: None,
             cached_font_fallbacks: None,
@@ -571,13 +663,26 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_ssh_with_cwd(host, None, app_state, window, cx)
+    }
+
+    /// Spawn a live multiplexed SSH terminal pane and optionally restore its last POSIX working directory.
+    pub fn new_ssh_with_cwd(
+        host: HostProfile,
+        initial_cwd: Option<String>,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let scrollback = app_state.read(cx).settings.scrollback_lines as usize;
         let scrollback = if scrollback == 0 {
             DEFAULT_SCROLLBACK_LINES
         } else {
             scrollback
         };
-        let engine = Arc::new(Mutex::new(TerminalEngine::new(80, 24, scrollback)));
+        let mut engine_inner = TerminalEngine::new(80, 24, scrollback);
+        engine_inner.set_initial_cwd(initial_cwd.clone());
+        let engine = Arc::new(Mutex::new(engine_inner));
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
             let ph = app_state
@@ -628,6 +733,8 @@ impl TerminalView {
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
+            initial_cwd: initial_cwd.clone(),
+            pending_ssh_restore_cwd: initial_cwd,
             cached_font_request: String::new(),
             cached_resolved_font: None,
             cached_font_fallbacks: None,
@@ -799,6 +906,7 @@ impl TerminalView {
 
             let config = PtyConfig {
                 shell,
+                cwd: self.validated_local_cwd(),
                 cols: cols as u16,
                 rows: rows as u16,
                 ..PtyConfig::default()
@@ -992,6 +1100,7 @@ impl TerminalView {
         let config = PtyConfig {
             shell,
             args,
+            cwd: self.validated_local_cwd(),
             cols: cols as u16,
             rows: rows as u16,
             ..PtyConfig::default()
@@ -1299,6 +1408,10 @@ impl TerminalView {
         let engine = Arc::clone(&self.engine);
         let closed = Arc::clone(&self.closed);
         let app_state = self.app_state.clone();
+        let mut pending_ssh_cd = self
+            .pending_ssh_restore_cwd
+            .take()
+            .and_then(|cwd| build_posix_ssh_cd_command(&cwd));
 
         let task = cx.spawn(async move |this, cx| {
             let mut coalescer = FrameCoalescer::default();
@@ -1414,6 +1527,23 @@ impl TerminalView {
                                 disconnect_reason.get_or_insert(reason);
                                 break;
                             }
+                        }
+                        if disconnect_reason.is_none()
+                            && let Some(cd_cmd) = pending_ssh_cd.take()
+                        {
+                            // Wait briefly for initial login prompt burst to settle, then restore
+                            // the remembered POSIX working directory cleanly once.
+                            let writer_for_cd = writer.clone();
+                            let closed_for_cd = Arc::clone(&closed);
+                            let bg = cx.background_executor().clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    bg.timer(Duration::from_millis(220)).await;
+                                    if !closed_for_cd.load(Ordering::Acquire) {
+                                        let _ = writer_for_cd.enqueue_write(cd_cmd.into_bytes());
+                                    }
+                                })
+                                .detach();
                         }
                     }
 
@@ -1547,6 +1677,99 @@ impl TerminalView {
         (col, row)
     }
 
+    fn dispatch_terminal_key(
+        &mut self,
+        key_input: KeyInput,
+        mods: TermModifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modes = self
+            .engine
+            .lock()
+            .map(|e| e.input_modes())
+            .unwrap_or_default();
+        let encoded = encode_key(key_input, mods, modes);
+        if encoded.is_empty() {
+            return false;
+        }
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.clear_selection();
+            eng.scroll_to_bottom();
+        }
+        self.cursor_blink_on = true;
+        self.write_bytes(&encoded, cx);
+        cx.notify();
+        true
+    }
+
+    fn handle_tab_action(&mut self, _: &TerminalTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) || !self.marked_text.is_empty() {
+            cx.propagate();
+            return;
+        }
+        self.dispatch_terminal_key(KeyInput::Tab, TermModifiers::NONE, cx);
+    }
+
+    fn handle_back_tab_action(
+        &mut self,
+        _: &TerminalBackTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) || !self.marked_text.is_empty() {
+            cx.propagate();
+            return;
+        }
+        self.dispatch_terminal_key(
+            KeyInput::BackTab,
+            TermModifiers {
+                shift: true,
+                ..TermModifiers::NONE
+            },
+            cx,
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn handle_interrupt_action(
+        &mut self,
+        _: &TerminalInterrupt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.dispatch_terminal_key(
+            KeyInput::Char('c'),
+            TermModifiers {
+                ctrl: true,
+                ..TermModifiers::NONE
+            },
+            cx,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_copy_action(
+        &mut self,
+        _: &TerminalCopy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let selected = self.engine.lock().ok().and_then(|e| e.selected_text());
+        if let Some(text) = selected
+            && !text.is_empty()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1595,8 +1818,13 @@ impl TerminalView {
                 return;
             }
         }
-        if primary_cmd && ks.key.eq_ignore_ascii_case("k") {
-            // Let global Command Palette handle Cmd/Ctrl+K.
+        if primary_cmd
+            && (ks.key.eq_ignore_ascii_case("k")
+                || ks.key.eq_ignore_ascii_case("s")
+                || (cfg!(target_os = "windows") && ks.key.eq_ignore_ascii_case("t")))
+        {
+            // Let WorkspaceView handle Command Palette (Cmd/Ctrl+Shift+K),
+            // Quick Scripts drawer (Cmd/Ctrl+Shift+S), and Windows Admin Terminal (Ctrl+Shift+T).
             return;
         }
         if ks.modifiers.platform {
@@ -1639,21 +1867,8 @@ impl TerminalView {
                 return;
             }
 
-            let modes = self
-                .engine
-                .lock()
-                .map(|e| e.input_modes())
-                .unwrap_or_default();
             let mods = to_term_modifiers(ks);
-            let encoded = encode_key(key_input, mods, modes);
-            if !encoded.is_empty() {
-                if let Ok(mut eng) = self.engine.lock() {
-                    eng.clear_selection();
-                    eng.scroll_to_bottom();
-                }
-                self.cursor_blink_on = true;
-                self.write_bytes(&encoded, cx);
-                cx.notify();
+            if self.dispatch_terminal_key(key_input, mods, cx) {
                 cx.stop_propagation();
             }
         }
@@ -2198,6 +2413,7 @@ impl Render for TerminalView {
 
         let mut root = div()
             .id(("terminal-pane", self.id.as_u128() as usize))
+            .key_context(TERMINAL_KEY_CONTEXT)
             .relative()
             .flex()
             .flex_col()
@@ -2205,6 +2421,8 @@ impl Render for TerminalView {
             .overflow_hidden()
             .bg(rgb_hsla(term_palette.background))
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_tab_action))
+            .on_action(cx.listener(Self::handle_back_tab_action))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(GpuiMouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(GpuiMouseButton::Right, cx.listener(Self::handle_mouse_down))
@@ -2217,6 +2435,15 @@ impl Render for TerminalView {
             .on_mouse_up(GpuiMouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .child(div().flex_1().size_full().child(element));
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            root = root.on_action(cx.listener(Self::handle_interrupt_action));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            root = root.on_action(cx.listener(Self::handle_copy_action));
+        }
 
         if let Some(banner) = &self.exited_banner {
             root = root.child(
@@ -2977,6 +3204,7 @@ fn map_gpui_keystroke(ks: &Keystroke) -> Option<KeyInput> {
     match ks.key.as_str() {
         "enter" | "return" => Some(KeyInput::Enter),
         "tab" => Some(KeyInput::Tab),
+        "backtab" => Some(KeyInput::BackTab),
         "backspace" => Some(KeyInput::Backspace),
         "escape" => Some(KeyInput::Escape),
         "space" => Some(KeyInput::Space),
@@ -3003,6 +3231,15 @@ fn map_gpui_keystroke(ks: &Keystroke) -> Option<KeyInput> {
         "f11" => Some(KeyInput::F(11)),
         "f12" => Some(KeyInput::F(12)),
         _ => {
+            // When Ctrl or Alt/Option is held, prefer the base physical key over
+            // OS-composed `key_char` (e.g. macOS Option+C produces key="c", key_char=U+00E7
+            // and must encode as ESC c for zsh/fzf/readline rather than ESC + accented char).
+            if ks.modifiers.control || ks.modifiers.alt {
+                let mut chars = ks.key.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    return Some(KeyInput::Char(ch));
+                }
+            }
             if let Some(ref text) = ks.key_char {
                 let mut chars = text.chars();
                 if let (Some(ch), None) = (chars.next(), chars.next()) {
@@ -3366,5 +3603,74 @@ mod tests {
             matches!(async_err, SshWriteError::Disconnected(ref msg) if msg.contains("broken pipe")),
             "got {async_err:?}"
         );
+    }
+
+    #[test]
+    fn maps_tab_backtab_and_ctrl_alt_base_keys_across_platforms() {
+        let tab_ks = Keystroke {
+            modifiers: gpui_kit::Modifiers::default(),
+            key: "tab".to_string(),
+            key_char: None,
+        };
+        assert_eq!(map_gpui_keystroke(&tab_ks), Some(KeyInput::Tab));
+        assert_eq!(
+            encode_key(
+                KeyInput::Tab,
+                TermModifiers::NONE,
+                terratty_term::TerminalInputModes::default()
+            ),
+            b"\t".to_vec()
+        );
+
+        let backtab_ks = Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                shift: true,
+                ..gpui_kit::Modifiers::default()
+            },
+            key: "backtab".to_string(),
+            key_char: None,
+        };
+        assert_eq!(map_gpui_keystroke(&backtab_ks), Some(KeyInput::BackTab));
+        assert_eq!(
+            encode_key(
+                KeyInput::BackTab,
+                TermModifiers {
+                    shift: true,
+                    ..TermModifiers::NONE
+                },
+                terratty_term::TerminalInputModes::default()
+            ),
+            b"\x1b[Z".to_vec()
+        );
+
+        // macOS Option+C emits key="c" and key_char=U+00E7; terminal must send ESC c.
+        let opt_c = Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                alt: true,
+                ..gpui_kit::Modifiers::default()
+            },
+            key: "c".to_string(),
+            key_char: Some("\u{00e7}".to_string()),
+        };
+        assert_eq!(map_gpui_keystroke(&opt_c), Some(KeyInput::Char('c')));
+        assert_eq!(
+            encode_key(
+                KeyInput::Char('c'),
+                to_term_modifiers(&opt_c),
+                terratty_term::TerminalInputModes::default()
+            ),
+            vec![0x1b, b'c']
+        );
+
+        // Shifted symbols without Ctrl/Alt still preserve `key_char` ("!").
+        let shift_1 = Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                shift: true,
+                ..gpui_kit::Modifiers::default()
+            },
+            key: "1".to_string(),
+            key_char: Some("!".to_string()),
+        };
+        assert_eq!(map_gpui_keystroke(&shift_1), Some(KeyInput::Char('!')));
     }
 }

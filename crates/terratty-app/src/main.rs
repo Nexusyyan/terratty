@@ -6,6 +6,7 @@ mod forward_view;
 mod modals;
 mod monitor_view;
 mod scripts_view;
+mod session;
 mod sftp_view;
 mod state;
 mod terminal_view;
@@ -13,13 +14,17 @@ mod theme;
 mod vaults_view;
 mod workspace;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, SystemMenuType, WindowAppearance,
-    WindowBounds, WindowOptions, px, size,
+    App, AppContext, KeyBinding, Menu, MenuItem, SystemMenuType, WeakEntity, WindowAppearance,
+    WindowOptions, px, size,
 };
 
 use crate::assets::AppAssets;
+use crate::session::{WorkspaceSessionState, resolve_startup_window_bounds};
 use crate::state::{AppState, CliOptions};
 use crate::theme::apply_warm_theme;
 use crate::workspace::WorkspaceView;
@@ -147,11 +152,18 @@ fn main() {
 
     let initial_state = AppState::initialize(&cli).expect("failed to initialize terratty state");
     let initial_theme_mode = initial_state.settings.theme;
+    let restored_session =
+        if !initial_state.demo_workspace && initial_state.settings.restore_session {
+            WorkspaceSessionState::load(&initial_state.data_dir)
+        } else {
+            None
+        };
 
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            crate::terminal_view::bind_terminal_keys(cx);
 
             let system_dark = matches!(
                 cx.window_appearance(),
@@ -159,7 +171,10 @@ fn main() {
             );
             apply_warm_theme(initial_theme_mode, system_dark, cx);
 
-            let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
+            let window_bounds = resolve_startup_window_bounds(
+                restored_session.as_ref().and_then(|s| s.window.as_ref()),
+                cx,
+            );
             let mut titlebar = TitleBar::title_bar_options();
             titlebar.title = Some("TerraTTY".into());
             #[cfg(target_os = "macos")]
@@ -168,15 +183,24 @@ fn main() {
                 titlebar.traffic_light_position = Some(gpui_kit::point(px(14.0), px(13.0)));
             }
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(960.0), px(620.0))),
                 titlebar: Some(titlebar),
                 ..TitleBar::window_options()
             };
 
             let app_state = cx.new(|_| initial_state);
+            let workspace_slot: Rc<RefCell<Option<WeakEntity<WorkspaceView>>>> =
+                Rc::new(RefCell::new(None));
+
             let app_state_for_quit = app_state.clone();
+            let workspace_for_quit = workspace_slot.clone();
             cx.on_action(move |_: &Quit, cx| {
+                if let Some(weak) = workspace_for_quit.borrow().as_ref() {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.persist_session_now(None, cx);
+                    });
+                }
                 app_state_for_quit.read(cx).stop_all_forwards_blocking();
                 cx.quit();
             });
@@ -189,7 +213,13 @@ fn main() {
                 MenuItem::action("Quit TerraTTY", Quit),
             ])]);
             let app_state_for_shutdown = app_state.clone();
+            let workspace_for_shutdown = workspace_slot.clone();
             let _quit_sub = cx.on_app_quit(move |cx| {
+                if let Some(weak) = workspace_for_shutdown.borrow().as_ref() {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.persist_session_now(None, cx);
+                    });
+                }
                 let manager =
                     std::sync::Arc::clone(&app_state_for_shutdown.read(cx).forward_manager);
                 async move {
@@ -207,8 +237,12 @@ fn main() {
             });
             std::mem::forget(_quit_sub);
 
+            let workspace_for_open = workspace_slot.clone();
             let _ = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| WorkspaceView::new(app_state.clone(), window, cx))
+                let view = cx
+                    .new(|cx| WorkspaceView::new(app_state.clone(), restored_session, window, cx));
+                *workspace_for_open.borrow_mut() = Some(view.downgrade());
+                view
             });
             cx.activate(true);
         });
