@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -9,9 +10,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle, PanelStyle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, WeakEntity, Window, div, px,
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
+    px,
 };
 use terratty_core::{
     DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, QuickScript, SecretString,
@@ -23,6 +25,7 @@ use terratty_monitor::detect_remote_os;
 use terratty_ssh::HostKeyDecision;
 use uuid::Uuid;
 
+use crate::assets::render_os_icon;
 use crate::chrome::render_titlebar;
 use crate::forward_view::{ForwardPanel, ForwardPanelEvent};
 use crate::modals::{
@@ -31,13 +34,19 @@ use crate::modals::{
 };
 use crate::monitor_view::{MonitorPanel, MonitorPanelEvent};
 use crate::scripts_view::{ScriptDispatchEvent, ScriptsPanel};
+use crate::session::{
+    SESSION_SCHEMA_VERSION, SavedActiveSurface, SavedSplitAxis, SavedTerminalPane,
+    SavedTerminalTab, SavedVaultSection, SavedWindowGeometry, WorkspaceSessionState,
+    compact_cwd_display,
+};
 use crate::sftp_view::{SftpPanel, SftpPanelEvent};
 use crate::state::{
     AppState, KnownHostRecord, SshUiPrompt, StartupPanel, UpdateStatus, parse_quick_connect_ssh,
 };
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme::{
-    RADIUS_MD, RADIUS_PILL, RADIUS_SM, WarmPalette, apply_warm_theme, rgb_hsla, rgba_hsla,
+    RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XL, WarmPalette, apply_warm_theme, rgb_hsla,
+    rgba_hsla,
 };
 use crate::vaults_view::render_vaults_view;
 
@@ -78,6 +87,7 @@ pub struct TerminalTabSession {
     pub title: String,
     pub host_id: Option<Uuid>,
     pub elevated: bool,
+    pub split_axis: Option<SavedSplitAxis>,
     pub dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
     pub panes: Vec<WeakEntity<TerminalView>>,
@@ -96,6 +106,9 @@ pub struct WorkspaceView {
     pub selected_tag_filter: Option<TagColor>,
     pub selected_host_id: Option<Uuid>,
     pub terminal_tabs: Vec<TerminalTabSession>,
+    pub new_tab_menu_open: bool,
+    pub new_tab_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
+    new_tab_menu_search_input: Entity<InputState>,
     pub term_scripts_drawer_open: bool,
     term_scripts_search_input: Entity<InputState>,
     term_scripts_category: Option<String>,
@@ -108,6 +121,10 @@ pub struct WorkspaceView {
     pub forward_panel: Entity<ForwardPanel>,
     pub scripts_panel: Entity<ScriptsPanel>,
     pub monitor_panel: Entity<MonitorPanel>,
+    last_window_geometry: Option<SavedWindowGeometry>,
+    last_saved_session: Option<WorkspaceSessionState>,
+    session_dirty: bool,
+    restoring_session: bool,
     _rss_task: Task<()>,
     _updater_task: Option<Task<()>>,
     _prompt_tasks: Vec<Task<()>>,
@@ -115,13 +132,19 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
-    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (host_search_ph, kh_search_ph, scripts_search_ph) = {
+    pub fn new(
+        app_state: Entity<AppState>,
+        restored_session: Option<WorkspaceSessionState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (host_search_ph, kh_search_ph, scripts_search_ph, new_tab_search_ph) = {
             let i18n = app_state.read(cx).i18n;
             (
                 i18n.t("hosts.search_placeholder").to_string(),
                 i18n.t("known_hosts.search_placeholder").to_string(),
                 i18n.t("scripts.search_placeholder").to_string(),
+                i18n.t("chrome.new_tab_menu.search_placeholder").to_string(),
             )
         };
 
@@ -160,6 +183,20 @@ impl WorkspaceView {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        );
+
+        let new_tab_menu_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(new_tab_search_ph));
+        let new_tab_search_sub = cx.subscribe_in(
+            &new_tab_menu_search_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    this.connect_first_filtered_new_tab_host(window, cx);
+                }
+                _ => {}
             },
         );
 
@@ -241,20 +278,38 @@ impl WorkspaceView {
         );
 
         // Strictly forward window focus/blur into MonitorPanel and ForwardPanel (zero idle wakeups),
-        // and hot-reload any SQLite changes written by external `terratty cli` / `terratty mcp`.
+        // hot-reload external SQLite changes on focus, and flush session memory on blur.
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             let focused = window.is_window_active();
             this.monitor_panel
                 .update(cx, |m, cx| m.set_window_focused(focused, cx));
             this.forward_panel
                 .update(cx, |f, cx| f.set_window_focused(focused, cx));
-            if focused
-                && this
+            if focused {
+                if this
                     .app_state
                     .update(cx, |st, _| st.sync_external_vault_changes())
-            {
-                cx.notify();
+                {
+                    cx.notify();
+                }
+            } else {
+                this.persist_session_if_changed(Some(window), cx);
             }
+        });
+
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, _cx| {
+            this.last_window_geometry = Some(SavedWindowGeometry::from_window_bounds(
+                window.window_bounds(),
+            ));
+            this.session_dirty = true;
+        });
+
+        let close_weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = close_weak.update(cx, |this, cx| {
+                this.persist_session_now(Some(window), cx);
+            });
+            true
         });
 
         // Wire interactive SSH host-key and passphrase/2FA prompt channels with zero idle wakeups.
@@ -295,8 +350,9 @@ impl WorkspaceView {
                 .timer(Duration::from_millis(1200))
                 .await;
             let ok = this
-                .update(cx, |view, cx| {
+                .update_in(cx, |view, window, cx| {
                     view.app_state.update(cx, |st, _| st.refresh_memory());
+                    view.persist_session_if_changed(Some(window), cx);
                     cx.notify();
                 })
                 .is_ok();
@@ -312,7 +368,10 @@ impl WorkspaceView {
                                 st.refresh_memory();
                                 st.sync_external_vault_changes();
                             });
+                            view.persist_session_if_changed(Some(window), cx);
                             cx.notify();
+                        } else if view.session_dirty {
+                            view.persist_session_if_changed(Some(window), cx);
                         }
                     })
                     .is_ok();
@@ -332,6 +391,9 @@ impl WorkspaceView {
             )
         };
 
+        let initial_window_geometry = Some(SavedWindowGeometry::from_window_bounds(
+            window.window_bounds(),
+        ));
         let mut view = Self {
             app_state,
             active_tab: TopTab::Vaults,
@@ -342,6 +404,9 @@ impl WorkspaceView {
             selected_tag_filter: None,
             selected_host_id: None,
             terminal_tabs: Vec::new(),
+            new_tab_menu_open: false,
+            new_tab_btn_bounds: Rc::new(Cell::new(Bounds::default())),
+            new_tab_menu_search_input,
             term_scripts_drawer_open: false,
             term_scripts_search_input,
             term_scripts_category: None,
@@ -354,6 +419,10 @@ impl WorkspaceView {
             forward_panel,
             scripts_panel,
             monitor_panel,
+            last_window_geometry: initial_window_geometry,
+            last_saved_session: None,
+            session_dirty: false,
+            restoring_session: false,
             _rss_task: rss_task,
             _updater_task: None,
             _prompt_tasks: prompt_tasks,
@@ -361,17 +430,21 @@ impl WorkspaceView {
                 host_search_sub,
                 kh_search_sub,
                 term_scripts_search_sub,
+                new_tab_search_sub,
                 scripts_sub,
                 sftp_sub,
                 forward_sub,
                 monitor_sub,
                 activation_sub,
+                bounds_sub,
             ],
         };
 
         if demo_workspace {
             // Keep one live local terminal tab present in the top tab bar while showcasing Vaults.
             view.open_local_terminal_with_focus(false, window, cx);
+        } else if let Some(saved) = restored_session {
+            view.restore_session_state(saved, startup_panel.is_none(), window, cx);
         }
         if let Some(panel) = startup_panel {
             view.open_startup_panel(panel, window, cx);
@@ -432,7 +505,333 @@ impl WorkspaceView {
         }
     }
 
+    pub fn toggle_new_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_tab_menu_open {
+            self.close_new_tab_menu(window, cx);
+        } else {
+            self.new_tab_menu_open = true;
+            self.app_state
+                .update(cx, |st, _| st.sync_external_vault_changes());
+            self.new_tab_menu_search_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+            if self.app_state.read(cx).hosts.len() > 5 {
+                let focus = self.new_tab_menu_search_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn close_new_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.new_tab_menu_open {
+            return;
+        }
+        self.new_tab_menu_open = false;
+        self.new_tab_menu_search_input.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+        });
+        self.focus_active_terminal_pane(window, cx);
+        cx.notify();
+    }
+
+    fn connect_first_filtered_new_tab_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self
+            .new_tab_menu_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let target = {
+            let state = self.app_state.read(cx);
+            state
+                .hosts
+                .iter()
+                .find(|h| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    h.name.to_ascii_lowercase().contains(&query)
+                        || h.hostname.to_ascii_lowercase().contains(&query)
+                        || h.username.to_ascii_lowercase().contains(&query)
+                })
+                .cloned()
+        };
+        if let Some(host) = target {
+            self.close_new_tab_menu(window, cx);
+            self.connect_host(host, window, cx);
+        }
+    }
+
+    fn capture_session_state(&self, window: Option<&Window>, cx: &App) -> WorkspaceSessionState {
+        let window_geometry = window
+            .map(|w| SavedWindowGeometry::from_window_bounds(w.window_bounds()))
+            .or_else(|| self.last_window_geometry.clone());
+
+        let (active_surface, active_terminal_index) = match self.active_tab {
+            TopTab::Vaults => (SavedActiveSurface::Vaults, None),
+            TopTab::Sftp => (SavedActiveSurface::Sftp, None),
+            TopTab::Terminal(tab_id) => {
+                let idx = self.terminal_tabs.iter().position(|t| t.id == tab_id);
+                (SavedActiveSurface::Terminal, idx)
+            }
+        };
+
+        let vault_section = match self.vault_section {
+            VaultSection::Hosts => SavedVaultSection::Hosts,
+            VaultSection::Monitor => SavedVaultSection::Monitor,
+            VaultSection::Forwards => SavedVaultSection::Forwards,
+            VaultSection::Scripts => SavedVaultSection::Scripts,
+            VaultSection::KnownHosts => SavedVaultSection::KnownHosts,
+        };
+
+        let mut terminal_tabs = Vec::with_capacity(self.terminal_tabs.len());
+        for tab in &self.terminal_tabs {
+            let panes: Vec<SavedTerminalPane> = tab
+                .panes
+                .iter()
+                .filter_map(WeakEntity::upgrade)
+                .map(|pane| pane.read(cx).session_pane_snapshot())
+                .collect();
+            if !panes.is_empty() {
+                let split_axis = if panes.len() > 1 {
+                    tab.split_axis.or(Some(SavedSplitAxis::Horizontal))
+                } else {
+                    None
+                };
+                terminal_tabs.push(SavedTerminalTab { panes, split_axis });
+            }
+        }
+
+        WorkspaceSessionState {
+            schema_version: SESSION_SCHEMA_VERSION,
+            window: window_geometry,
+            active_surface,
+            vault_section,
+            active_terminal_index,
+            terminal_tabs,
+            term_scripts_drawer_open: self.term_scripts_drawer_open,
+        }
+    }
+
+    /// Persist workspace memory immediately if enabled (used on window close and app quit).
+    pub fn persist_session_now(&mut self, window: Option<&Window>, cx: &App) {
+        if self.restoring_session {
+            return;
+        }
+        let (enabled, data_dir) = {
+            let st = self.app_state.read(cx);
+            (
+                !st.demo_workspace && st.settings.restore_session,
+                st.data_dir.clone(),
+            )
+        };
+        if !enabled {
+            return;
+        }
+        let snapshot = self.capture_session_state(window, cx);
+        if let Some(ref geom) = snapshot.window {
+            self.last_window_geometry = Some(geom.clone());
+        }
+        if snapshot.save_atomic(&data_dir).is_ok() {
+            self.last_saved_session = Some(snapshot);
+            self.session_dirty = false;
+        }
+    }
+
+    /// Persist workspace memory only when tabs, active surface, window geometry, or tracked CWD changed.
+    fn persist_session_if_changed(&mut self, window: Option<&Window>, cx: &App) {
+        if self.restoring_session {
+            return;
+        }
+        let (enabled, data_dir) = {
+            let st = self.app_state.read(cx);
+            (
+                !st.demo_workspace && st.settings.restore_session,
+                st.data_dir.clone(),
+            )
+        };
+        if !enabled {
+            return;
+        }
+        let snapshot = self.capture_session_state(window, cx);
+        if let Some(ref geom) = snapshot.window {
+            self.last_window_geometry = Some(geom.clone());
+        }
+        if self.last_saved_session.as_ref() == Some(&snapshot) {
+            self.session_dirty = false;
+            return;
+        }
+        if snapshot.save_atomic(&data_dir).is_ok() {
+            self.last_saved_session = Some(snapshot);
+            self.session_dirty = false;
+        }
+    }
+
+    fn restore_session_state(
+        &mut self,
+        saved: WorkspaceSessionState,
+        restore_active_surface: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoring_session = true;
+        if let Some(geom) = saved.window.clone() {
+            self.last_window_geometry = Some(geom);
+        }
+
+        self.vault_section = match saved.vault_section {
+            SavedVaultSection::Hosts => VaultSection::Hosts,
+            SavedVaultSection::Monitor => VaultSection::Monitor,
+            SavedVaultSection::Forwards => VaultSection::Forwards,
+            SavedVaultSection::Scripts => VaultSection::Scripts,
+            SavedVaultSection::KnownHosts => VaultSection::KnownHosts,
+        };
+        self.term_scripts_drawer_open = saved.term_scripts_drawer_open;
+
+        for saved_tab in saved.terminal_tabs {
+            let mut restored_panes: Vec<(Entity<TerminalView>, Option<Uuid>, String)> = Vec::new();
+            for pane in saved_tab.panes {
+                match pane {
+                    SavedTerminalPane::Local { elevated, cwd } => {
+                        let term = if elevated {
+                            cx.new(|cx| {
+                                TerminalView::new_local_admin_with_cwd(
+                                    self.app_state.clone(),
+                                    cwd,
+                                    window,
+                                    cx,
+                                )
+                            })
+                        } else {
+                            cx.new(|cx| {
+                                TerminalView::new_local_with_cwd(
+                                    self.app_state.clone(),
+                                    cwd,
+                                    window,
+                                    cx,
+                                )
+                            })
+                        };
+                        let title = term.read(cx).status_summary().0;
+                        restored_panes.push((term, None, title));
+                    }
+                    SavedTerminalPane::Ssh { host_id, cwd } => {
+                        let host_opt = self
+                            .app_state
+                            .read(cx)
+                            .hosts
+                            .iter()
+                            .find(|h| h.id == host_id)
+                            .cloned();
+                        if let Some(host) = host_opt {
+                            let title = host.name.clone();
+                            let term = cx.new(|cx| {
+                                TerminalView::new_ssh_with_cwd(
+                                    host,
+                                    cwd,
+                                    self.app_state.clone(),
+                                    window,
+                                    cx,
+                                )
+                            });
+                            self.subscribe_ssh_terminal(host_id, &term, window, cx);
+                            restored_panes.push((term, Some(host_id), title));
+                        }
+                    }
+                }
+            }
+
+            if restored_panes.is_empty() {
+                continue;
+            }
+
+            let tab_id = Uuid::new_v4();
+            let title = restored_panes[0].2.clone();
+            let host_id = restored_panes[0].1;
+            let elevated = restored_panes[0].0.read(cx).is_elevated();
+            let dock_key = SharedString::from(format!("term_tab_{tab_id}"));
+            let (dock_area, dock_skin) = DockSkin::dock_area(dock_key, Some(1), window, cx);
+            dock_skin.set_panel_style(PanelStyle::TabBar, cx);
+            dock_skin.set_close_button_visible(true, cx);
+            dock_skin.set_collapsed_tab_bar_visible(false, cx);
+
+            let split_axis = if restored_panes.len() > 1 {
+                Some(saved_tab.split_axis.unwrap_or(SavedSplitAxis::Horizontal))
+            } else {
+                None
+            };
+
+            let handles: Vec<Arc<dyn gpui_kit::component::dock::BasePanelView>> = restored_panes
+                .iter()
+                .map(|(pane, _, _)| {
+                    Arc::new(PanelHandle::new(pane.clone()))
+                        as Arc<dyn gpui_kit::component::dock::BasePanelView>
+                })
+                .collect();
+
+            dock_area.update(cx, |area, cx| {
+                let layout = if handles.len() == 1 {
+                    DockLayout::tabs().panel_view(handles[0].clone(), cx)
+                } else {
+                    let mut split = match split_axis {
+                        Some(SavedSplitAxis::Vertical) => DockLayout::v_split(),
+                        _ => DockLayout::h_split(),
+                    };
+                    for handle in handles {
+                        split = split.child(DockLayout::tabs().panel_view(handle, cx), None);
+                    }
+                    split
+                };
+                area.set_center(layout, window, cx);
+            });
+
+            let weak_panes = restored_panes
+                .into_iter()
+                .map(|(pane, _, _)| pane.downgrade())
+                .collect();
+
+            self.terminal_tabs.push(TerminalTabSession {
+                id: tab_id,
+                title,
+                host_id,
+                elevated,
+                split_axis,
+                dock_area,
+                _dock_skin: dock_skin,
+                panes: weak_panes,
+            });
+        }
+
+        if restore_active_surface {
+            let target_tab = match saved.active_surface {
+                SavedActiveSurface::Vaults => TopTab::Vaults,
+                SavedActiveSurface::Sftp => TopTab::Sftp,
+                SavedActiveSurface::Terminal => {
+                    if self.terminal_tabs.is_empty() {
+                        TopTab::Vaults
+                    } else {
+                        let idx = saved
+                            .active_terminal_index
+                            .unwrap_or(self.terminal_tabs.len() - 1)
+                            .min(self.terminal_tabs.len() - 1);
+                        TopTab::Terminal(self.terminal_tabs[idx].id)
+                    }
+                }
+            };
+            self.select_top_tab(target_tab, window, cx);
+        } else {
+            self.sync_panel_visibility(cx);
+        }
+
+        self.restoring_session = false;
+        self.last_saved_session = Some(self.capture_session_state(Some(window), cx));
+        self.session_dirty = false;
+        cx.notify();
+    }
+
     pub fn select_top_tab(&mut self, tab: TopTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab_menu_open = false;
         self.active_tab = tab;
         self.sync_panel_visibility(cx);
         match tab {
@@ -450,18 +849,21 @@ impl WorkspaceView {
             }
             TopTab::Vaults => {}
         }
+        self.persist_session_if_changed(Some(window), cx);
         cx.notify();
     }
 
     pub fn select_vault_section(
         &mut self,
         section: VaultSection,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_tab_menu_open = false;
         self.active_tab = TopTab::Vaults;
         self.vault_section = section;
         self.sync_panel_visibility(cx);
+        self.persist_session_if_changed(Some(window), cx);
         cx.notify();
     }
 
@@ -494,6 +896,7 @@ impl WorkspaceView {
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn open_admin_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab_menu_open = false;
         let term = cx.new(|cx| TerminalView::new_local_admin(self.app_state.clone(), window, cx));
         let title = term.read(cx).status_summary().0;
         self.spawn_terminal_tab(title, None, term, true, window, cx);
@@ -505,18 +908,21 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_tab_menu_open = false;
         let term = cx.new(|cx| TerminalView::new_local(self.app_state.clone(), window, cx));
         let title = term.read(cx).status_summary().0;
         self.spawn_terminal_tab(title, None, term, switch_to_tab, window, cx);
     }
 
-    /// Connect to a saved or quick-connect SSH host using live multiplexed `terratty-ssh`.
-    pub fn connect_host(&mut self, host: HostProfile, window: &mut Window, cx: &mut Context<Self>) {
-        let title = host.name.clone();
-        let host_id = host.id;
-        let term = cx.new(|cx| TerminalView::new_ssh(host, self.app_state.clone(), window, cx));
+    fn subscribe_ssh_terminal(
+        &mut self,
+        host_id: Uuid,
+        term: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let term_sub = cx.subscribe_in(
-            &term,
+            term,
             window,
             move |this, _pane, event: &TerminalViewEvent, window, cx| match event {
                 TerminalViewEvent::Connected => {
@@ -548,6 +954,15 @@ impl WorkspaceView {
             },
         );
         self._subscriptions.push(term_sub);
+    }
+
+    /// Connect to a saved or quick-connect SSH host using live multiplexed `terratty-ssh`.
+    pub fn connect_host(&mut self, host: HostProfile, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab_menu_open = false;
+        let title = host.name.clone();
+        let host_id = host.id;
+        let term = cx.new(|cx| TerminalView::new_ssh(host, self.app_state.clone(), window, cx));
+        self.subscribe_ssh_terminal(host_id, &term, window, cx);
         self.spawn_terminal_tab(title, Some(host_id), term, true, window, cx);
     }
 
@@ -641,6 +1056,7 @@ impl WorkspaceView {
             title,
             host_id,
             elevated,
+            split_axis: None,
             dock_area,
             _dock_skin: dock_skin,
             panes: vec![term.downgrade()],
@@ -652,6 +1068,7 @@ impl WorkspaceView {
             let focus = term.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
+        self.persist_session_if_changed(Some(window), cx);
         cx.notify();
     }
 
@@ -674,6 +1091,7 @@ impl WorkspaceView {
             };
             self.select_top_tab(next_tab, window, cx);
         } else {
+            self.persist_session_if_changed(Some(window), cx);
             cx.notify();
         }
     }
@@ -696,10 +1114,18 @@ impl WorkspaceView {
         };
         tab.panes.retain(|w| w.upgrade().is_some());
 
-        let new_term = cx.new(|cx| TerminalView::new_local(self.app_state.clone(), window, cx));
         let existing_live: Vec<Entity<TerminalView>> =
             tab.panes.iter().filter_map(WeakEntity::upgrade).collect();
+        let inherited_cwd = existing_live.last().and_then(|p| p.read(cx).current_cwd());
+        let new_term = cx.new(|cx| {
+            TerminalView::new_local_with_cwd(self.app_state.clone(), inherited_cwd, window, cx)
+        });
         tab.panes.push(new_term.downgrade());
+        tab.split_axis = Some(if horizontal {
+            SavedSplitAxis::Horizontal
+        } else {
+            SavedSplitAxis::Vertical
+        });
 
         let new_handle: Arc<dyn gpui_kit::component::dock::BasePanelView> =
             Arc::new(PanelHandle::new(new_term.clone()));
@@ -728,6 +1154,7 @@ impl WorkspaceView {
 
         let focus = new_term.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        self.persist_session_if_changed(Some(window), cx);
         cx.notify();
     }
 
@@ -775,6 +1202,7 @@ impl WorkspaceView {
     }
 
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab_menu_open = false;
         let ph = self
             .app_state
             .read(cx)
@@ -796,6 +1224,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_tab_menu_open = false;
         let modal = HostEditorModal::new(existing, &self.app_state, window, cx);
         self.active_modal = Some(ActiveModal::HostEditor(modal));
         cx.notify();
@@ -847,6 +1276,7 @@ impl WorkspaceView {
     }
 
     pub fn open_ssh_import_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.new_tab_menu_open = false;
         self.active_modal = Some(ActiveModal::SshConfigImport(SshImportModal::load_default()));
         cx.notify();
     }
@@ -937,6 +1367,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_tab_menu_open = false;
         let modal = SettingsModal::new_with_tab(tab, &self.app_state, window, cx);
         self.active_modal = Some(ActiveModal::Settings(modal));
         cx.notify();
@@ -1204,6 +1635,7 @@ impl WorkspaceView {
 
         match apply_staged_update_and_relaunch(&staged) {
             Ok(()) => {
+                self.persist_session_now(None, cx);
                 self.monitor_panel.update(cx, |m, _| m.stop_session());
                 self.app_state.read(cx).stop_all_forwards_blocking();
                 cx.quit();
@@ -1363,6 +1795,7 @@ impl WorkspaceView {
         } else {
             self.focus_active_terminal_pane(window, cx);
         }
+        self.persist_session_if_changed(Some(window), cx);
         cx.notify();
     }
 
@@ -1547,6 +1980,11 @@ impl WorkspaceView {
                 cx.stop_propagation();
                 return;
             }
+            if self.new_tab_menu_open {
+                self.close_new_tab_menu(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.term_scripts_drawer_open && matches!(self.active_tab, TopTab::Terminal(_)) {
                 if self.term_scripts_param_prompt.is_some() {
                     self.term_scripts_param_prompt = None;
@@ -1637,6 +2075,10 @@ impl WorkspaceView {
             .last()
             .map(|p| p.read(cx).status_summary())
             .unwrap_or_else(|| (tab.title.clone(), (0, 0), false));
+        let cwd_label = live_panes
+            .last()
+            .and_then(|p| p.read(cx).current_cwd())
+            .map(|cwd| compact_cwd_display(&cwd, 40));
 
         let pane_word = if pane_count == 1 {
             i18n.t("status.pane")
@@ -1678,17 +2120,21 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .text_size(px(12.5))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .flex_shrink_0()
                             .text_color(rgb_hsla(palette.text_primary))
                             .child(
                                 div()
@@ -1703,6 +2149,7 @@ impl WorkspaceView {
                         div()
                             .flex()
                             .items_center()
+                            .flex_shrink_0()
                             .gap(px(4.0))
                             .px(px(7.0))
                             .py(px(1.0))
@@ -1716,8 +2163,29 @@ impl WorkspaceView {
                             .child(Icon::new(IconName::Shield).w(px(11.0)).h(px(11.0)))
                             .child(SharedString::from(admin_badge))
                     }))
+                    .children(cwd_label.map(|cwd| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
+                            .min_w_0()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgba_hsla(palette.bg_inset))
+                            .text_size(px(11.5))
+                            .text_color(rgb_hsla(palette.text_secondary))
+                            .child(
+                                Icon::new(IconName::Folder)
+                                    .w(px(11.5))
+                                    .h(px(11.5))
+                                    .text_color(rgb_hsla(palette.text_muted)),
+                            )
+                            .child(div().min_w_0().truncate().child(SharedString::from(cwd)))
+                    }))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_color(rgb_hsla(palette.text_muted))
                             .child(SharedString::from(dims_text)),
                     ),
@@ -1726,6 +2194,7 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .items_center()
+                    .flex_shrink_0()
                     .gap(px(14.0))
                     .text_color(rgb_hsla(palette.text_muted))
                     .child(
@@ -2228,6 +2697,445 @@ impl WorkspaceView {
             )
             .child(list)
     }
+
+    fn render_new_tab_menu(
+        &self,
+        window: &Window,
+        palette: WarmPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let state = self.app_state.read(cx);
+        let i18n = state.i18n;
+        let local_section = i18n.t("chrome.new_tab_menu.local_section").to_string();
+        let local_label = i18n.t("chrome.new_local_tab").to_string();
+        let local_desc = i18n.t("chrome.new_tab_menu.local_desc").to_string();
+        #[cfg(target_os = "windows")]
+        let admin_label = i18n.t("chrome.new_admin_tab").to_string();
+        #[cfg(target_os = "windows")]
+        let admin_desc = i18n.t("chrome.new_tab_menu.admin_desc").to_string();
+        let hosts_section = i18n.t("chrome.new_tab_menu.hosts_section").to_string();
+        let no_hosts_text = i18n.t("chrome.new_tab_menu.no_hosts").to_string();
+        let no_match_text = i18n.t("chrome.new_tab_menu.no_match").to_string();
+        let add_host_label = i18n.t("chrome.new_tab_menu.add_host").to_string();
+        let mod_key = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+
+        let query = self
+            .new_tab_menu_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let total_hosts = state.hosts.len();
+        let show_search = total_hosts > 5;
+        let filtered_hosts: Vec<(HostProfile, bool)> = state
+            .hosts
+            .iter()
+            .filter(|h| {
+                if query.is_empty() {
+                    return true;
+                }
+                h.name.to_ascii_lowercase().contains(&query)
+                    || h.hostname.to_ascii_lowercase().contains(&query)
+                    || h.username.to_ascii_lowercase().contains(&query)
+            })
+            .map(|h| {
+                let online = state.get_live_ssh_session(h.id).is_some();
+                (h.clone(), online)
+            })
+            .collect();
+
+        let popover_w = 316.0_f32;
+        let viewport_w = f32::from(window.viewport_size().width);
+        let btn_bounds = self.new_tab_btn_bounds.get();
+        let anchor_x = if f32::from(btn_bounds.size.width) > 0.0 {
+            f32::from(btn_bounds.origin.x)
+        } else {
+            190.0
+        };
+        let left = anchor_x.clamp(12.0, (viewport_w - popover_w - 12.0).max(12.0));
+        let top = if f32::from(btn_bounds.size.height) > 0.0 {
+            f32::from(btn_bounds.bottom()) + 6.0
+        } else {
+            f32::from(WarmPalette::titlebar_height()) + 6.0
+        };
+
+        let (local_bg, local_fg) = palette.tag_pair_hsla(TagColor::Sand);
+        #[cfg(target_os = "windows")]
+        let (admin_bg, admin_fg) = palette.tag_pair_hsla(TagColor::Peach);
+
+        let mut local_group = div()
+            .px(px(6.0))
+            .pt(px(8.0))
+            .pb(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(rgb_hsla(palette.text_muted))
+                    .child(SharedString::from(local_section)),
+            )
+            .child(
+                div()
+                    .id("new-tab-item-local")
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(RADIUS_MD))
+                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                    .active(|s| s.bg(rgba_hsla(palette.bg_press)))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_local_terminal(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .flex_shrink_0()
+                            .rounded(px(RADIUS_SM))
+                            .bg(local_bg)
+                            .text_color(local_fg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::SquareTerminal).w(px(15.0)).h(px(15.0))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_medium()
+                                    .text_color(rgb_hsla(palette.text_primary))
+                                    .truncate()
+                                    .child(SharedString::from(local_label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .truncate()
+                                    .child(SharedString::from(local_desc)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .text_size(px(11.0))
+                            .text_color(rgb_hsla(palette.text_muted))
+                            .child(SharedString::from(format!("{mod_key}+T"))),
+                    ),
+            );
+
+        #[cfg(target_os = "windows")]
+        {
+            local_group = local_group.child(
+                div()
+                    .id("new-tab-item-admin")
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(RADIUS_MD))
+                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                    .active(|s| s.bg(rgba_hsla(palette.bg_press)))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_admin_local_terminal(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .flex_shrink_0()
+                            .rounded(px(RADIUS_SM))
+                            .bg(admin_bg)
+                            .text_color(admin_fg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Shield).w(px(15.0)).h(px(15.0))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_medium()
+                                    .text_color(rgb_hsla(palette.text_primary))
+                                    .truncate()
+                                    .child(SharedString::from(admin_label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .truncate()
+                                    .child(SharedString::from(admin_desc)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .text_size(px(11.0))
+                            .text_color(rgb_hsla(palette.text_muted))
+                            .child(SharedString::from("Ctrl+Shift+T")),
+                    ),
+            );
+        }
+
+        let mut hosts_list = div()
+            .id("new-tab-menu-hosts-scroll")
+            .max_h(px(284.0))
+            .pb(px(4.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        if total_hosts == 0 {
+            hosts_list = hosts_list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(14.0))
+                    .text_size(px(12.5))
+                    .text_color(rgb_hsla(palette.text_muted))
+                    .child(SharedString::from(no_hosts_text)),
+            );
+        } else if filtered_hosts.is_empty() {
+            hosts_list = hosts_list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(14.0))
+                    .text_size(px(12.5))
+                    .text_color(rgb_hsla(palette.text_muted))
+                    .child(SharedString::from(no_match_text)),
+            );
+        } else {
+            for (host, online) in filtered_hosts {
+                let hid = host.id;
+                let (tile_bg, tile_fg) = palette.tag_pair_hsla(host.tag_color);
+                let endpoint = if host.port == 22 {
+                    format!("{}@{}", host.username, host.hostname)
+                } else {
+                    format!("{}@{}:{}", host.username, host.hostname, host.port)
+                };
+                let host_name = host.name.clone();
+                let host_os = host.os;
+                let host_for_click = host;
+                hosts_list = hosts_list.child(
+                    div()
+                        .id(("new-tab-host", hid.as_u128() as usize))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(6.5))
+                        .rounded(px(RADIUS_MD))
+                        .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                        .active(|s| s.bg(rgba_hsla(palette.bg_press)))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.connect_host(host_for_click.clone(), window, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            div()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .flex_shrink_0()
+                                .rounded(px(RADIUS_SM))
+                                .bg(tile_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(render_os_icon(host_os, IconName::Server, 15.0, tile_fg)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_medium()
+                                        .text_color(rgb_hsla(palette.text_primary))
+                                        .truncate()
+                                        .child(SharedString::from(host_name)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb_hsla(palette.text_muted))
+                                        .truncate()
+                                        .child(SharedString::from(endpoint)),
+                                ),
+                        )
+                        .children(online.then(|| {
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .flex_shrink_0()
+                                .rounded(px(RADIUS_PILL))
+                                .bg(rgb_hsla(palette.ok))
+                        })),
+                );
+            }
+        }
+
+        let mut hosts_group = div()
+            .px(px(6.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(rgb_hsla(palette.text_muted))
+                            .child(SharedString::from(hosts_section)),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .text_size(px(11.0))
+                            .text_color(rgb_hsla(palette.text_muted))
+                            .child(SharedString::from(format!("{total_hosts}"))),
+                    ),
+            );
+
+        if show_search {
+            hosts_group = hosts_group.child(
+                div().px(px(4.0)).pb(px(2.0)).child(
+                    Input::new(&self.new_tab_menu_search_input)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .w(px(13.5))
+                                .h(px(13.5))
+                                .text_color(rgb_hsla(palette.text_muted)),
+                        )
+                        .h(px(32.0)),
+                ),
+            );
+        }
+
+        hosts_group = hosts_group.child(hosts_list);
+
+        div()
+            .id("new-tab-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_new_tab_menu(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("new-tab-menu-popover")
+                    .absolute()
+                    .top(px(top))
+                    .left(px(left))
+                    .w(px(popover_w))
+                    .rounded(px(RADIUS_XL))
+                    .bg(rgb_hsla(palette.bg_elevated))
+                    .border_1()
+                    .border_color(rgba_hsla(palette.border_strong))
+                    .shadow(palette.popover_shadow())
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(local_group)
+                    .child(
+                        div()
+                            .h(px(1.0))
+                            .mx(px(10.0))
+                            .bg(rgba_hsla(palette.border_subtle)),
+                    )
+                    .child(hosts_group)
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .p(px(6.0))
+                            .child(
+                                div()
+                                    .id("new-tab-menu-add-host")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(7.0))
+                                    .rounded(px(RADIUS_MD))
+                                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                                    .active(|s| s.bg(rgba_hsla(palette.bg_press)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .text_color(rgb_hsla(palette.accent_text))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_host_editor(None, window, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(Icon::new(IconName::Plus).w(px(14.0)).h(px(14.0)))
+                                    .child(SharedString::from(add_host_label)),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Focusable for WorkspaceView {
@@ -2310,6 +3218,10 @@ impl Render for WorkspaceView {
                     root = root.child(render_vaults_view(self, window, palette, cx));
                 }
             }
+        }
+
+        if self.new_tab_menu_open {
+            root = root.child(self.render_new_tab_menu(window, palette, cx));
         }
 
         if let Some(modal) = render_active_modal(self, palette, cx) {
