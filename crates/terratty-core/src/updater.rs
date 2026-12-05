@@ -676,6 +676,8 @@ fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterR
         .args([
             "-NoProfile",
             "-NonInteractive",
+            "-InputFormat",
+            "None",
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
@@ -1289,6 +1291,59 @@ mod tests {
         let sig_b64 = BASE64.encode(&raw_sig);
 
         verify_ed25519_signature(msg, &sig_b64, &pub_b64).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_portable_zip_extracts_without_hanging_on_null_stdin() {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = std::env::temp_dir().join(format!("terratty-zip-test-{}", Uuid::new_v4()));
+        let src_dir = tmp.join("src");
+        let staging_dir = tmp.join("staging");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+
+        let mut pe_stub = vec![0u8; 128];
+        pe_stub[0] = b'M';
+        pe_stub[1] = b'Z';
+        pe_stub[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe_stub[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let src_exe = src_dir.join("terratty.exe");
+        fs::write(&src_exe, &pe_stub).unwrap();
+
+        let zip_path = tmp.join("TerraTTY-windows-x64-portable.zip");
+        let ps_compress = format!(
+            "$ProgressPreference='SilentlyContinue'; Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            src_exe.to_string_lossy().replace('\'', "''"),
+            zip_path.to_string_lossy().replace('\'', "''"),
+        );
+        let status = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "None",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps_compress,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "Compress-Archive test setup must succeed");
+
+        let extracted = prepare_windows_portable_zip(&staging_dir, &zip_path)
+            .expect("prepare_windows_portable_zip must extract and validate PE header");
+        assert!(extracted.is_file());
+        assert_eq!(fs::read(&extracted).unwrap(), pe_stub);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
