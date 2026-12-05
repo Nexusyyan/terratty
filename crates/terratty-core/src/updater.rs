@@ -664,14 +664,19 @@ fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterR
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let extracted_dir = staging_dir.join("extracted");
+    if extracted_dir.exists() {
+        let _ = fs::remove_dir_all(&extracted_dir);
+    }
     fs::create_dir_all(&extracted_dir)?;
 
     let zip_arg = zip_path.to_string_lossy().replace('\'', "''");
     let dst_arg = extracted_dir.to_string_lossy().replace('\'', "''");
+    // Use .NET ZipFile directly instead of Expand-Archive so extraction never depends on
+    // Microsoft.PowerShell.Archive or an inherited PowerShell 7 PSModulePath.
     let ps_cmd = format!(
-        "$ProgressPreference='SilentlyContinue'; Expand-Archive -LiteralPath '{zip_arg}' -DestinationPath '{dst_arg}' -Force"
+        "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_arg}', '{dst_arg}')"
     );
-    let status = Command::new("powershell.exe")
+    let output = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
@@ -684,13 +689,13 @@ fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterR
             &ps_cmd,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(UpdaterError::VerificationFailed(format!(
-            "Expand-Archive failed (exit {:?})",
-            status.code()
+            "zip extraction failed (exit {:?}): {}",
+            output.status.code(),
+            stderr.trim()
         )));
     }
 
@@ -1317,11 +1322,11 @@ mod tests {
 
         let zip_path = tmp.join("TerraTTY-windows-x64-portable.zip");
         let ps_compress = format!(
-            "$ProgressPreference='SilentlyContinue'; Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            src_exe.to_string_lossy().replace('\'', "''"),
+            "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}')",
+            src_dir.to_string_lossy().replace('\'', "''"),
             zip_path.to_string_lossy().replace('\'', "''"),
         );
-        let status = Command::new("powershell.exe")
+        let output = Command::new("powershell.exe")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
@@ -1334,11 +1339,13 @@ mod tests {
                 &ps_compress,
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "Compress-Archive test setup must succeed");
+        assert!(
+            output.status.success(),
+            "ZipFile::CreateFromDirectory failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         let extracted = prepare_windows_portable_zip(&staging_dir, &zip_path)
             .expect("prepare_windows_portable_zip must extract and validate PE header");
