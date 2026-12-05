@@ -14,12 +14,12 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, BorderStyle, Bounds, ClipboardItem, Context, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
-    LayoutId, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    App, AppContext, BorderStyle, Bounds, Context, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures,
+    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Keystroke, LayoutId,
+    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
@@ -1044,7 +1044,7 @@ impl TerminalView {
                         let keep_going = this
                             .update(cx, |view, cx| {
                                 for clip in clipboards {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                                    crate::clipboard::write_text(clip, cx);
                                 }
                                 if view.active {
                                     cx.notify();
@@ -1201,7 +1201,7 @@ impl TerminalView {
                             let keep_going = this
                                 .update(cx, |view, cx| {
                                     for clip in clipboards {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                                        crate::clipboard::write_text(clip, cx);
                                     }
                                     if view.active {
                                         cx.notify();
@@ -1550,7 +1550,7 @@ impl TerminalView {
                     let keep_going = this
                         .update(cx, |view, cx| {
                             for clip in clipboards {
-                                cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                                crate::clipboard::write_text(clip, cx);
                             }
                             if view.active {
                                 cx.notify();
@@ -1766,7 +1766,7 @@ impl TerminalView {
         if let Some(text) = selected
             && !text.is_empty()
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            crate::clipboard::write_text(text, cx);
         }
     }
 
@@ -1813,7 +1813,7 @@ impl TerminalView {
             if let Some(text) = selected
                 && !text.is_empty()
             {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                crate::clipboard::write_text(text, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -2320,6 +2320,12 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !new_text.is_empty()
+            && let Ok(mut eng) = self.engine.lock()
+        {
+            eng.clear_selection();
+            eng.scroll_to_bottom();
+        }
         self.marked_text = new_text.to_string();
         cx.notify();
     }
@@ -2336,10 +2342,7 @@ impl EntityInputHandler for TerminalView {
             .engine
             .lock()
             .ok()
-            .map(|eng| {
-                let snap = eng.render_snapshot(&WarmTermPalette::dark());
-                (snap.cursor.col, snap.cursor.row)
-            })
+            .map(|eng| eng.cursor_ime_position())
             .unwrap_or((0, 0));
         let x = element_bounds.origin.x + px(PADDING_X + (col as f32) * metrics.width);
         let y = element_bounds.origin.y + px(PADDING_Y + (row as f32) * metrics.height);
