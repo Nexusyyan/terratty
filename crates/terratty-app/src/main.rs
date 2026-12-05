@@ -2,6 +2,7 @@
 
 mod assets;
 mod chrome;
+mod clipboard;
 mod forward_view;
 mod modals;
 mod monitor_view;

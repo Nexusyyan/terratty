@@ -10,10 +10,9 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle, PanelStyle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
-    px,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px,
 };
 use terratty_core::{
     DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, QuickScript, SecretString,
@@ -1347,7 +1346,7 @@ impl WorkspaceView {
     pub fn copy_mcp_config_to_clipboard(&mut self, cx: &mut Context<Self>) {
         let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("terratty"));
         let snippet = mcp_config_snippet(&exe);
-        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+        crate::clipboard::write_text(snippet, cx);
         let msg = self
             .app_state
             .read(cx)

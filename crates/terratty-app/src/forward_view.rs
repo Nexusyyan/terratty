@@ -8,9 +8,9 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px,
 };
 use terratty_core::{ForwardKind, ForwardRule, HostProfile, SharedRuntime, TagColor};
 use terratty_forward::{ForwardState, ForwardStatus};
@@ -2174,9 +2174,10 @@ impl Render for ForwardPanel {
                                             .text_color(rgb_hsla(palette.text_secondary))
                                             .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
                                             .on_click(cx.listener(move |_this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                crate::clipboard::write_text(
                                                     copyable_addr.clone(),
-                                                ));
+                                                    cx,
+                                                );
                                                 cx.emit(ForwardPanelEvent::Toast(format!(
                                                     "{copied_prefix_for_row} {copyable_addr}"
                                                 )));
