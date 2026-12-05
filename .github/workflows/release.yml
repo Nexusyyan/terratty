@@ -7,9 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
+        description: "Release tag (e.g. v0.2.6; defaults to v<version> from Cargo.toml)"
+        required: false
         type: string
+      dry_run:
+        description: "Run full checks, builds, and warm main sccache without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: false
+      skip_rust_checks:
+        description: "Skip Rust clippy/test when ci.yml already verified this exact commit"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,11 +30,17 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build-macos:
     name: Build macOS (arm64)
     runs-on: macos-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,19 +48,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
-      - name: Cache Cargo artifacts
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "terratty-macos-arm64"
+          cache-targets: false
+          cache-bin: false
+          shared-key: "terratty-cargo-registry"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run fast pre-release checks
-        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
-        # keep release.yml lean so hosted runners compile only the Release target graph.
+        id: meta
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
@@ -56,16 +78,22 @@ jobs:
           import sys
           from pathlib import Path
 
-          tag = os.environ["RELEASE_TAG"].strip()
-          if not re.match(r"^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$", tag):
-              sys.exit(f"ERROR: invalid release tag '{tag}' (expected vX.Y.Z)")
-          expected_version = tag[1:]
-
           cargo_toml = Path("Cargo.toml").read_text(encoding="utf-8")
           match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
           if not match:
               sys.exit("ERROR: failed to read workspace version from Cargo.toml")
           cargo_version = match.group(1)
+
+          if os.environ.get("EVENT_NAME") == "push":
+              tag = os.environ.get("REF_NAME", "").strip()
+          elif os.environ.get("INPUT_TAG", "").strip():
+              tag = os.environ["INPUT_TAG"].strip()
+          else:
+              tag = f"v{cargo_version}"
+
+          if not re.match(r"^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$", tag):
+              sys.exit(f"ERROR: invalid release tag '{tag}' (expected vX.Y.Z)")
+          expected_version = tag[1:]
           if cargo_version != expected_version:
               sys.exit(f"ERROR: tag '{tag}' does not match Cargo.toml version '{cargo_version}'")
 
@@ -92,7 +120,16 @@ jobs:
               f"OK: tag {tag} aligned with Cargo.toml ({cargo_version}) and Info.plist ({plist_version}); "
               "tracked source files are pure 7-bit ASCII."
           )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
           PY
+
+      - name: Run Rust verification (single-round release gate)
+        if: ${{ inputs.skip_rust_checks != true }}
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build and ad-hoc sign TerraTTY.app
         run: |
@@ -113,33 +150,58 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Speed up Windows runner (Defender exclusion and lld-link)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            foreach ($p in @($env:GITHUB_WORKSPACE, $cargoHome)) {
+              try { Add-MpPreference -ExclusionPath $p } catch { Write-Host "Defender exclusion skipped for ${p}: $_" }
+            }
+            foreach ($proc in @('rustc.exe', 'cargo.exe', 'sccache.exe', 'lld-link.exe', 'link.exe')) {
+              try { Add-MpPreference -ExclusionProcess $proc } catch {}
+            }
+            Write-Host "Configured Windows Defender exclusions for Rust build."
+          }
+          $lldCandidates = @(
+            (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            'C:\Program Files\LLVM\bin\lld-link.exe'
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $lld = $lldCandidates | Select-Object -First 1
+          if ($lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Enabled fast LLVM linker: $lld"
+          } else {
+            Write-Host "lld-link.exe not found; keeping default MSVC link.exe"
+          }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
-      - name: Cache Cargo artifacts
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "terratty-win-release"
+          cache-targets: false
+          cache-bin: false
+          shared-key: "terratty-cargo-registry"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run fast pre-release checks
-        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
-        # keep release.yml lean so hosted runners compile only the Release target graph.
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $tag = $env:RELEASE_TAG.Trim()
-          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
-            throw "Invalid release tag '$tag' (expected vX.Y.Z)"
-          }
-          $expectedVersion = $tag.Substring(1)
 
           $cargoToml = Get-Content -Raw -Path "Cargo.toml"
           if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -147,6 +209,19 @@ jobs:
           } else {
             throw "Failed to read workspace version from Cargo.toml"
           }
+
+          if ($env:EVENT_NAME -eq "push") {
+            $tag = $env:REF_NAME.Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$cargoVersion"
+          }
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release tag '$tag' (expected vX.Y.Z)"
+          }
+          $expectedVersion = $tag.Substring(1)
           if ($cargoVersion -ne $expectedVersion) {
             throw "Release tag '$tag' does not match Cargo.toml version '$cargoVersion'"
           }
@@ -169,6 +244,16 @@ jobs:
           }
           Write-Host "OK: tag $tag aligned with Cargo.toml ($cargoVersion); tracked source files are pure 7-bit ASCII."
 
+      - name: Run Rust verification (single-round release gate)
+        if: ${{ inputs.skip_rust_checks != true }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build Windows portable package
         shell: pwsh
         run: |
@@ -190,6 +275,7 @@ jobs:
   publish:
     name: Sign & Publish GitHub Release
     needs: [build-macos, build-windows]
+    if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -201,7 +287,7 @@ jobs:
       - name: Generate SHA256SUMS.txt and Ed25519-signed latest.json
         working-directory: release-files
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
           GH_REPOSITORY: ${{ github.repository }}
           TERRATTY_UPDATER_PRIVATE_KEY: ${{ secrets.TERRATTY_UPDATER_PRIVATE_KEY }}
           EXPECTED_PUBLIC_KEY_B64: "bW5CncQHtWhSfYzsIfUW58E1QqkEf4BRpipy97dzh10="
@@ -296,7 +382,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
         run: |
           set -euo pipefail
           PRERELEASE_ARGS=()
@@ -314,5 +400,6 @@ jobs:
               --title "TerraTTY ${RELEASE_TAG}" \
               --notes-file release-notes.md \
               --generate-notes \
+              --target "${GITHUB_SHA}" \
               "${PRERELEASE_ARGS[@]}"
           fi
