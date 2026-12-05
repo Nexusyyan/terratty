@@ -769,6 +769,37 @@ impl TerminalEngine {
     // Viewport-Only Render Snapshot
     // -------------------------------------------------------------------------
 
+    /// Viewport-relative `(col, row)` of the terminal cursor regardless of DECTCEM visibility.
+    ///
+    /// TUI applications such as Pi hide the hardware cursor (`CSI ? 25 l`) while still moving
+    /// it to the active input caret so native IME candidate windows and preedit overlays align.
+    pub fn cursor_viewport_position(&self) -> Option<(usize, usize)> {
+        let content = self.term.renderable_content();
+        let cols = self.term.columns();
+        let rows = self.term.screen_lines();
+        point_to_viewport(content.display_offset, content.cursor.point)
+            .filter(|pt| pt.line < rows)
+            .map(|pt| (pt.column.0.min(cols.saturating_sub(1)), pt.line))
+    }
+
+    /// Best-effort `(col, row)` cursor coordinate for native IME anchor placement.
+    ///
+    /// Prefers the current viewport position (even when DECTCEM hides the hardware cursor) and
+    /// falls back to the live-screen position if the viewport is currently scrolled into history.
+    pub fn cursor_ime_position(&self) -> (usize, usize) {
+        let content = self.term.renderable_content();
+        let cols = self.term.columns();
+        let rows = self.term.screen_lines();
+        let to_clamped = |offset: usize| {
+            point_to_viewport(offset, content.cursor.point)
+                .filter(|pt| pt.line < rows)
+                .map(|pt| (pt.column.0.min(cols.saturating_sub(1)), pt.line))
+        };
+        to_clamped(content.display_offset)
+            .or_else(|| to_clamped(0))
+            .unwrap_or((0, 0))
+    }
+
     /// Extract a self-contained snapshot of ONLY the visible viewport rows for GPUI painting.
     pub fn render_snapshot(&self, palette: &WarmTermPalette) -> RenderSnapshot {
         let content = self.term.renderable_content();
@@ -834,9 +865,11 @@ impl TerminalEngine {
         let cursor_vp = point_to_viewport(display_offset, content.cursor.point);
         let cursor_shape: CursorKind = content.cursor.shape.into();
         let (cursor_col, cursor_row, cursor_visible) = match cursor_vp {
-            Some(pt) if pt.line < rows && cursor_shape != CursorKind::Hidden => {
-                (pt.column.0.min(cols.saturating_sub(1)), pt.line, true)
-            }
+            Some(pt) if pt.line < rows => (
+                pt.column.0.min(cols.saturating_sub(1)),
+                pt.line,
+                cursor_shape != CursorKind::Hidden,
+            ),
             _ => (0, 0, false),
         };
 
@@ -1060,6 +1093,43 @@ mod tests {
         assert_eq!(snap.lines[0].runs.len(), 1);
         assert_eq!(snap.lines[0].runs[0].col_span, 40);
         assert!(snap.lines[0].runs[0].text.starts_with(sample));
+    }
+
+    #[test]
+    fn hidden_hardware_cursor_preserves_coordinates_for_ime() {
+        let mut engine = TerminalEngine::with_default_scrollback(80, 24);
+        let palette = WarmTermPalette::dark();
+
+        // Simulate Pi regular-mode synchronized render + positionHardwareCursor + DECTCEM hide.
+        engine
+            .feed_bytes(b"\x1b[?2026hline 0\r\nline 1\r\nline 2\r\n> prompt\r\nstatus\x1b[?2026l");
+        engine.feed_bytes(b"\x1b[1A\x1b[9G\x1b[?25l");
+
+        let snap = engine.render_snapshot(&palette);
+        assert!(!snap.cursor.visible);
+        assert_eq!(snap.cursor.shape, CursorKind::Hidden);
+        assert_eq!((snap.cursor.col, snap.cursor.row), (8, 3));
+        assert_eq!(engine.cursor_viewport_position(), Some((8, 3)));
+        assert_eq!(engine.cursor_ime_position(), (8, 3));
+
+        // Simulate Pi fullscreen-mode absolute CUP + DECTCEM hide inside synchronized output.
+        engine.feed_bytes(b"\x1b[?2026h\x1b[19;15H\x1b[?25l\x1b[?2026l");
+        let snap_fs = engine.render_snapshot(&palette);
+        assert!(!snap_fs.cursor.visible);
+        assert_eq!(snap_fs.cursor.shape, CursorKind::Hidden);
+        assert_eq!((snap_fs.cursor.col, snap_fs.cursor.row), (14, 18));
+        assert_eq!(engine.cursor_viewport_position(), Some((14, 18)));
+        assert_eq!(engine.cursor_ime_position(), (14, 18));
+
+        // When scrolled into history, IME position still falls back to live cursor instead of (0, 0).
+        let mut scrolled = TerminalEngine::with_default_scrollback(40, 5);
+        for i in 0..12 {
+            scrolled.feed_bytes(format!("line {i}\r\n").as_bytes());
+        }
+        scrolled.feed_bytes(b"\x1b[4;12H\x1b[?25l");
+        scrolled.scroll_lines(6);
+        assert_eq!(scrolled.cursor_viewport_position(), None);
+        assert_eq!(scrolled.cursor_ime_position(), (11, 3));
     }
 
     #[test]
