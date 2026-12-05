@@ -2766,7 +2766,7 @@ impl WorkspaceView {
         #[cfg(target_os = "windows")]
         let (admin_bg, admin_fg) = palette.tag_pair_hsla(TagColor::Peach);
 
-        let mut local_group = div()
+        let local_group = div()
             .px(px(6.0))
             .pt(px(8.0))
             .pb(px(6.0))
@@ -2850,74 +2850,72 @@ impl WorkspaceView {
             );
 
         #[cfg(target_os = "windows")]
-        {
-            local_group = local_group.child(
-                div()
-                    .id("new-tab-item-admin")
-                    .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(7.0))
-                    .rounded(px(RADIUS_MD))
-                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
-                    .active(|s| s.bg(rgba_hsla(palette.bg_press)))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_admin_local_terminal(window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        div()
-                            .w(px(30.0))
-                            .h(px(30.0))
-                            .flex_shrink_0()
-                            .rounded(px(RADIUS_SM))
-                            .bg(admin_bg)
-                            .text_color(admin_fg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::Shield).w(px(15.0)).h(px(15.0))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_medium()
-                                    .text_color(rgb_hsla(palette.text_primary))
-                                    .truncate()
-                                    .child(SharedString::from(admin_label)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb_hsla(palette.text_muted))
-                                    .truncate()
-                                    .child(SharedString::from(admin_desc)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(rgb_hsla(palette.bg_subtle))
-                            .border_1()
-                            .border_color(rgba_hsla(palette.border_subtle))
-                            .text_size(px(11.0))
-                            .text_color(rgb_hsla(palette.text_muted))
-                            .child(SharedString::from("Ctrl+Shift+T")),
-                    ),
-            );
-        }
+        let local_group = local_group.child(
+            div()
+                .id("new-tab-item-admin")
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(RADIUS_MD))
+                .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                .active(|s| s.bg(rgba_hsla(palette.bg_press)))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_admin_local_terminal(window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_SM))
+                        .bg(admin_bg)
+                        .text_color(admin_fg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Shield).w(px(15.0)).h(px(15.0))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_medium()
+                                .text_color(rgb_hsla(palette.text_primary))
+                                .truncate()
+                                .child(SharedString::from(admin_label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .truncate()
+                                .child(SharedString::from(admin_desc)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(RADIUS_SM))
+                        .bg(rgb_hsla(palette.bg_subtle))
+                        .border_1()
+                        .border_color(rgba_hsla(palette.border_subtle))
+                        .text_size(px(11.0))
+                        .text_color(rgb_hsla(palette.text_muted))
+                        .child(SharedString::from("Ctrl+Shift+T")),
+                ),
+        );
 
         let mut hosts_list = div()
             .id("new-tab-menu-hosts-scroll")
