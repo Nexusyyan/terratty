@@ -529,6 +529,43 @@ mod tests {
         assert!(!pty.is_alive());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn current_working_dir_tracks_cd_in_live_shell() {
+        let target_dir =
+            std::env::temp_dir().join(format!("terratty-pty-cwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&target_dir).expect("create temp cwd dir");
+        let canonical_target =
+            std::fs::canonicalize(&target_dir).expect("canonicalize temp cwd dir");
+
+        let config = PtyConfig {
+            shell: Some("/bin/sh".to_string()),
+            cols: 80,
+            rows: 24,
+            ..PtyConfig::default()
+        };
+        let (pty, mut rx) = LocalPty::spawn(config).expect("spawn sh for cwd test");
+
+        let cmd = format!(
+            "cd '{}' && echo TT_CWD_READY\n",
+            canonical_target.to_string_lossy().replace('\'', "'\\''")
+        );
+        pty.write(cmd.as_bytes()).expect("write cd command");
+        let out = collect_until_contains(&pty, &mut rx, "TT_CWD_READY", Duration::from_secs(10));
+        assert!(
+            out.contains("TT_CWD_READY"),
+            "shell did not finish cd, output: {out:?}"
+        );
+
+        let observed = pty
+            .current_working_dir()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        assert_eq!(observed.as_deref(), Some(canonical_target.as_path()));
+
+        let _ = pty.kill();
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
     #[test]
     fn clean_drop_kills_and_reaps_child_process() {
         #[cfg(unix)]

@@ -455,18 +455,28 @@ impl TerminalView {
         matches!(self.kind, TerminalSessionKind::Local { elevated: true, .. })
     }
 
-    /// Best-effort current working directory of this terminal pane (OSC 7 / 9;9 / 777;cwd,
-    /// OS child-process CWD fallback on Unix, or restored initial CWD).
+    /// Best-effort current working directory of this terminal pane:
+    /// 1. Explicit live OSC 7 / 9;9 / 777;cwd emitted by the shell,
+    /// 2. Live OS child-process CWD query for local Unix PTYs,
+    /// 3. Shell-title CWD fallback (OSC 0 / OSC 2, e.g. default SSH bash/zsh prompts),
+    /// 4. Restored/inherited initial CWD.
     pub fn current_cwd(&self) -> Option<String> {
-        if let Ok(eng) = self.engine.lock()
-            && let Some(cwd) = eng.current_cwd()
-        {
+        let (live_osc, title_cwd) = self
+            .engine
+            .lock()
+            .ok()
+            .map(|eng| (eng.live_osc_cwd(), eng.title_cwd()))
+            .unwrap_or((None, None));
+        if let Some(cwd) = live_osc {
             return Some(cwd);
         }
         if let TerminalBackend::Local(ref pty) = self.backend
             && let Some(path) = pty.current_working_dir()
         {
             return Some(path.to_string_lossy().into_owned());
+        }
+        if let Some(cwd) = title_cwd {
+            return Some(cwd);
         }
         self.initial_cwd.clone()
     }

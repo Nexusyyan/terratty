@@ -22,6 +22,8 @@
   "chrome.panel_monitor": "监控",
   "tab.vaults": "主控台",
   "tab.sftp": "SFTP",
+  "tab.pwd_copied": "已复制路径：",
+  "tab.pwd_unavailable": "暂未获取到该标签页的工作目录",
   "nav.hosts": "主机",
   "nav.monitor": "监控",
   "nav.forwards": "端口转发",

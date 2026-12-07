@@ -114,6 +114,7 @@ pub struct WorkspaceView {
     term_scripts_param_prompt: Option<TermScriptParamPrompt>,
     pub active_modal: Option<ActiveModal>,
     pub toast_message: Option<String>,
+    toast_seq: u64,
     pending_prompts: VecDeque<SshUiPrompt>,
     focus_handle: FocusHandle,
     pub sftp_panel: Entity<SftpPanel>,
@@ -412,6 +413,7 @@ impl WorkspaceView {
             term_scripts_param_prompt: None,
             active_modal: None,
             toast_message: None,
+            toast_seq: 0,
             pending_prompts: VecDeque::new(),
             focus_handle: cx.focus_handle(),
             sftp_panel,
@@ -831,6 +833,7 @@ impl WorkspaceView {
 
     pub fn select_top_tab(&mut self, tab: TopTab, window: &mut Window, cx: &mut Context<Self>) {
         self.new_tab_menu_open = false;
+        let same_tab = self.active_tab == tab;
         self.active_tab = tab;
         self.sync_panel_visibility(cx);
         match tab {
@@ -839,17 +842,59 @@ impl WorkspaceView {
                     .update(cx, |sftp, cx| sftp.sync_from_active_session(window, cx));
             }
             TopTab::Terminal(tab_id) => {
-                if let Some(session) = self.terminal_tabs.iter().find(|t| t.id == tab_id)
-                    && let Some(pane) = session.panes.iter().rev().find_map(WeakEntity::upgrade)
-                {
-                    let focus = pane.read(cx).focus_handle(cx);
-                    window.focus(&focus, cx);
+                if let Some(session) = self.terminal_tabs.iter().find(|t| t.id == tab_id) {
+                    let keep_focused = same_tab
+                        && session
+                            .panes
+                            .iter()
+                            .filter_map(WeakEntity::upgrade)
+                            .any(|pane| pane.read(cx).focus_handle(cx).is_focused(window));
+                    if !keep_focused
+                        && let Some(pane) = session.panes.iter().rev().find_map(WeakEntity::upgrade)
+                    {
+                        let focus = pane.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
                 }
             }
             TopTab::Vaults => {}
         }
         self.persist_session_if_changed(Some(window), cx);
         cx.notify();
+    }
+
+    /// Resolve the active working directory of a terminal tab and copy it to the OS clipboard.
+    ///
+    /// Prefers the currently focused split pane inside that tab, falling back to the most recent
+    /// live pane reporting a non-empty working directory.
+    pub fn copy_terminal_tab_pwd(&mut self, tab_id: Uuid, window: &Window, cx: &mut Context<Self>) {
+        let Some(session) = self.terminal_tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let live_panes: Vec<Entity<TerminalView>> = session
+            .panes
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .collect();
+        let focused_cwd = live_panes
+            .iter()
+            .find(|pane| pane.read(cx).focus_handle(cx).is_focused(window))
+            .and_then(|pane| pane.read(cx).current_cwd());
+        let cwd = focused_cwd.or_else(|| {
+            live_panes
+                .iter()
+                .rev()
+                .find_map(|pane| pane.read(cx).current_cwd())
+        });
+
+        let i18n = self.app_state.read(cx).i18n;
+        if let Some(cwd) = cwd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            crate::clipboard::write_text(cwd.clone(), cx);
+            let msg = format_copied_pwd_toast(i18n.t("tab.pwd_copied"), &cwd);
+            self.show_toast(msg, cx);
+        } else {
+            self.show_toast(i18n.t("tab.pwd_unavailable").to_string(), cx);
+        }
     }
 
     pub fn select_vault_section(
@@ -1948,13 +1993,17 @@ impl WorkspaceView {
     }
 
     fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
         self.toast_message = Some(msg);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = this.update(cx, |view, cx| {
-                view.toast_message = None;
-                cx.notify();
+                if view.toast_seq == seq {
+                    view.toast_message = None;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -3236,6 +3285,7 @@ impl Render for WorkspaceView {
                     .justify_center()
                     .child(
                         div()
+                            .max_w(px(640.0))
                             .px(px(16.0))
                             .py(px(9.0))
                             .rounded(px(RADIUS_MD))
@@ -3243,11 +3293,43 @@ impl Render for WorkspaceView {
                             .text_color(rgb_hsla(palette.toast_fg))
                             .shadow(palette.popover_shadow())
                             .text_size(px(13.5))
+                            .truncate()
                             .child(SharedString::from(toast.clone())),
                     ),
             );
         }
 
         root
+    }
+}
+
+fn format_copied_pwd_toast(prefix: &str, cwd: &str) -> String {
+    let display = compact_cwd_display(cwd, 56);
+    if prefix.ends_with(':') {
+        format!("{prefix} {display}")
+    } else {
+        format!("{prefix}{display}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_copied_pwd_toast;
+
+    #[test]
+    fn formats_copied_pwd_toast_for_ascii_and_cjk_prefixes() {
+        assert_eq!(
+            format_copied_pwd_toast("Copied path:", "/Users/dev/project"),
+            "Copied path: /Users/dev/project"
+        );
+        assert_eq!(
+            format_copied_pwd_toast("Copied\u{ff1a}", "/Users/dev/project"),
+            "Copied\u{ff1a}/Users/dev/project"
+        );
+
+        let long_path = "/Users/developer/workspace/organization/very-long-repository-name/crates/terratty-app/src";
+        let rendered = format_copied_pwd_toast("Copied path:", long_path);
+        assert!(rendered.starts_with("Copied path: ..."));
+        assert!(rendered.ends_with("terratty-app/src"));
     }
 }

@@ -438,7 +438,18 @@ impl TerminalEngine {
         self.proxy.title()
     }
 
-    /// Latest working directory reported via OSC 7, OSC 9;9, or OSC 777;cwd (or initial restored CWD).
+    /// Latest working directory reported via explicit OSC 7, OSC 9;9, or OSC 777;cwd.
+    pub fn live_osc_cwd(&self) -> Option<String> {
+        self.cwd_tracker.live_osc_cwd().map(str::to_string)
+    }
+
+    /// Best-effort working directory parsed from an OSC 0 / OSC 2 shell window title.
+    pub fn title_cwd(&self) -> Option<String> {
+        self.cwd_tracker.title_cwd().map(str::to_string)
+    }
+
+    /// Latest working directory reported via OSC 7, OSC 9;9, or OSC 777;cwd,
+    /// falling back to a shell-title CWD or initial restored CWD.
     pub fn current_cwd(&self) -> Option<String> {
         self.cwd_tracker.current_cwd().map(str::to_string)
     }
@@ -1313,6 +1324,48 @@ mod tests {
             Some(r"C:\Users\demo\Desktop\terratty")
         );
     }
+
+    #[test]
+    fn tracks_title_cwd_fallback_without_shadowing_explicit_osc_or_initial_cwd() {
+        let mut engine = TerminalEngine::new(80, 24, 100);
+        engine.set_initial_cwd(Some("/Users/dev/restored".to_string()));
+        assert_eq!(engine.live_osc_cwd(), None);
+        assert_eq!(engine.title_cwd(), None);
+        assert_eq!(engine.current_cwd().as_deref(), Some("/Users/dev/restored"));
+
+        // Standard Linux SSH bash/zsh OSC 0 title (`user@host: path`).
+        engine.feed_bytes(b"\x1b]0;dev@ubuntu-prod: /var/log/nginx\x07");
+        assert_eq!(engine.live_osc_cwd(), None);
+        assert_eq!(engine.title_cwd().as_deref(), Some("/var/log/nginx"));
+        assert_eq!(engine.current_cwd().as_deref(), Some("/var/log/nginx"));
+
+        // Chroot / virtualenv prefix before `user@host:~/rel`.
+        engine.feed_bytes(b"\x1b]2;(venv) root@edge-01:~/projects/api\x1b\\");
+        assert_eq!(engine.title_cwd().as_deref(), Some("~/projects/api"));
+
+        // Non-directory application titles must not overwrite the remembered title CWD.
+        for non_dir in [
+            b"\x1b]0;vim /etc/hosts\x07".as_slice(),
+            b"\x1b]0;dev@ubuntu-prod: htop\x07".as_slice(),
+            b"\x1b]0;Administrator: C:\\Windows\\System32\\cmd.exe\x07".as_slice(),
+            b"\x1b]2;~/README.md - Vim\x07".as_slice(),
+            b"\x1b]0;https://example.com/status\x07".as_slice(),
+        ] {
+            engine.feed_bytes(non_dir);
+            assert_eq!(engine.title_cwd().as_deref(), Some("~/projects/api"));
+        }
+
+        // Bare home/POSIX directory title updates title_cwd cleanly.
+        engine.feed_bytes(b"\x1b]2;/opt/terratty\x07");
+        assert_eq!(engine.title_cwd().as_deref(), Some("/opt/terratty"));
+
+        // Explicit OSC 7 takes precedence over title_cwd and is never shadowed by subsequent titles.
+        engine.feed_bytes(b"\x1b]7;file://edge-01/srv/app\x07");
+        engine.feed_bytes(b"\x1b]0;root@edge-01: /tmp\x07");
+        assert_eq!(engine.live_osc_cwd().as_deref(), Some("/srv/app"));
+        assert_eq!(engine.title_cwd().as_deref(), Some("/tmp"));
+        assert_eq!(engine.current_cwd().as_deref(), Some("/srv/app"));
+    }
 }
 
 const MAX_OSC_CWD_BYTES: usize = 4096;
@@ -1332,17 +1385,30 @@ enum OscScanState {
 struct OscCwdTracker {
     state: OscScanState,
     buf: Vec<u8>,
-    current_cwd: Option<String>,
+    osc_cwd: Option<String>,
+    title_cwd: Option<String>,
+    initial_cwd: Option<String>,
 }
 
 impl OscCwdTracker {
+    fn live_osc_cwd(&self) -> Option<&str> {
+        self.osc_cwd.as_deref()
+    }
+
+    fn title_cwd(&self) -> Option<&str> {
+        self.title_cwd.as_deref()
+    }
+
     fn current_cwd(&self) -> Option<&str> {
-        self.current_cwd.as_deref()
+        self.osc_cwd
+            .as_deref()
+            .or(self.title_cwd.as_deref())
+            .or(self.initial_cwd.as_deref())
     }
 
     fn set_initial_cwd(&mut self, cwd: Option<String>) {
-        if self.current_cwd.is_none() {
-            self.current_cwd = cwd.and_then(|raw| normalize_cwd_candidate(&raw));
+        if self.initial_cwd.is_none() {
+            self.initial_cwd = cwd.and_then(|raw| normalize_cwd_candidate(&raw));
         }
     }
 
@@ -1411,10 +1477,16 @@ impl OscCwdTracker {
     }
 
     fn finish_osc(&mut self) {
-        if let Ok(payload) = std::str::from_utf8(&self.buf)
-            && let Some(parsed) = parse_osc_cwd_payload(payload)
-        {
-            self.current_cwd = Some(parsed);
+        if let Ok(payload) = std::str::from_utf8(&self.buf) {
+            if let Some(parsed) = parse_osc_cwd_payload(payload) {
+                self.osc_cwd = Some(parsed);
+            } else if let Some(title) = payload
+                .strip_prefix("0;")
+                .or_else(|| payload.strip_prefix("2;"))
+                && let Some(parsed) = parse_osc_title_cwd(title)
+            {
+                self.title_cwd = Some(parsed);
+            }
         }
         self.buf.clear();
     }
@@ -1429,6 +1501,79 @@ fn parse_osc_cwd_payload(payload: &str) -> Option<String> {
     }
     if let Some(rest) = payload.strip_prefix("777;cwd;") {
         return normalize_cwd_candidate(rest);
+    }
+    None
+}
+
+fn parse_osc_title_cwd(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Strip optional leading `(venv) ` / `(chroot)` tags emitted by default bash/zsh prompts.
+    let mut after_tags = trimmed;
+    while let Some(rest) = after_tags.strip_prefix('(') {
+        let Some(close) = rest.find(')') else {
+            break;
+        };
+        if close == 0 || close > 48 {
+            break;
+        }
+        after_tags = rest[close + 1..].trim_start();
+    }
+
+    // Match standard `user@host: /path` or `user@host:~/path` shell titles.
+    if let Some((prefix, rest)) = after_tags.split_once(':')
+        && is_user_at_host_prefix(prefix.trim())
+    {
+        return parse_strict_dir_path(rest.trim(), true);
+    }
+
+    // Fall back to bare directory titles (e.g. `~/dev/terratty`, `/var/log`, `C:\Users\demo`),
+    // rejecting window titles formatted as `<file> - <App>`.
+    if trimmed.contains(" - ") {
+        return None;
+    }
+    parse_strict_dir_path(trimmed, false)
+}
+
+fn is_user_at_host_prefix(prefix: &str) -> bool {
+    let Some((user, host)) = prefix.split_once('@') else {
+        return false;
+    };
+    if user.is_empty() || host.is_empty() || host.contains('@') {
+        return false;
+    }
+    let valid_part = |s: &str| {
+        s.chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '/' && c != '\\')
+    };
+    valid_part(user) && valid_part(host)
+}
+
+fn parse_strict_dir_path(candidate: &str, from_host_prefix: bool) -> Option<String> {
+    let cleaned = normalize_cwd_candidate(candidate)?;
+    let lower = cleaned.to_ascii_lowercase();
+    if [".exe", ".cmd", ".bat", ".com", ".ps1"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return None;
+    }
+    if cleaned == "~" || cleaned.starts_with("~/") {
+        return Some(cleaned);
+    }
+    if cleaned.starts_with('/') && (from_host_prefix || !cleaned.starts_with("//")) {
+        return Some(cleaned);
+    }
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(cleaned);
     }
     None
 }

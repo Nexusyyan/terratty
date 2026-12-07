@@ -6,8 +6,8 @@ use gpui_kit::component::Icon;
 #[cfg(target_os = "macos")]
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    App, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use terratty_core::Locale;
 
@@ -26,6 +26,11 @@ const WINDOWS_CAPTION_BUTTON_WIDTH: f32 = 46.0;
 fn stop_titlebar_drag(_event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     window.prevent_default();
     cx.stop_propagation();
+}
+
+/// True when a left-click on a terminal tab is an unmodified double-click that should copy PWD.
+fn should_copy_tab_pwd_on_click(event: &ClickEvent) -> bool {
+    event.click_count() == 2 && !event.modifiers().modified()
 }
 
 /// Render the unified browser-style top tab bar (`42px` macOS / `48px` Windows).
@@ -153,8 +158,12 @@ pub fn render_titlebar(
                 }
             })
             .on_mouse_down(MouseButton::Left, stop_titlebar_drag)
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
                 this.select_top_tab(TopTab::Terminal(tab_id), window, cx);
+                if should_copy_tab_pwd_on_click(event) {
+                    this.copy_terminal_tab_pwd(tab_id, window, cx);
+                }
             }))
             .child(if is_elevated {
                 Icon::new(IconName::Shield)
@@ -759,5 +768,58 @@ mod tests {
         const {
             assert!(super::WINDOWS_CAPTION_BUTTON_WIDTH == 46.0);
         }
+    }
+
+    #[test]
+    fn copy_tab_pwd_triggers_only_on_unmodified_double_click() {
+        use gpui_kit::{
+            ClickEvent, Modifiers, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent,
+            point, px,
+        };
+
+        let make_click = |click_count: usize, modifiers: Modifiers| {
+            ClickEvent::Mouse(MouseClickEvent {
+                down: MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(10.0), px(10.0)),
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                },
+                up: MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: point(px(10.0), px(10.0)),
+                    modifiers,
+                    click_count,
+                },
+            })
+        };
+
+        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+            1,
+            Modifiers::default()
+        )));
+        assert!(super::should_copy_tab_pwd_on_click(&make_click(
+            2,
+            Modifiers::default()
+        )));
+        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+            3,
+            Modifiers::default()
+        )));
+        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+            2,
+            Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            }
+        )));
+        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+            2,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            }
+        )));
     }
 }
