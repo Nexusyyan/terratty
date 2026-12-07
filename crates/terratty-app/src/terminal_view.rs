@@ -420,6 +420,13 @@ impl Default for CellMetrics {
     }
 }
 
+/// Target session identity captured when duplicating an active terminal tab.
+#[derive(Debug, Clone)]
+pub enum TerminalDuplicateTarget {
+    Local { elevated: bool },
+    Ssh { host: Box<HostProfile> },
+}
+
 /// Native GPU terminal pane mounted inside `DockArea` as tabs or split panes.
 pub struct TerminalView {
     id: Uuid,
@@ -481,6 +488,19 @@ impl TerminalView {
         self.initial_cwd.clone()
     }
 
+    /// Capture this pane's session type and live working directory for tab duplication.
+    pub fn duplicate_spec(&self) -> (TerminalDuplicateTarget, Option<String>) {
+        let target = match &self.kind {
+            TerminalSessionKind::Local { elevated, .. } => TerminalDuplicateTarget::Local {
+                elevated: *elevated,
+            },
+            TerminalSessionKind::Ssh { host } => {
+                TerminalDuplicateTarget::Ssh { host: host.clone() }
+            }
+        };
+        (target, self.current_cwd())
+    }
+
     /// Build a serializable session snapshot for this pane.
     pub fn session_pane_snapshot(&self) -> SavedTerminalPane {
         let cwd = self.current_cwd();
@@ -497,12 +517,7 @@ impl TerminalView {
     }
 
     fn validated_local_cwd(&self) -> Option<std::path::PathBuf> {
-        let raw = self.initial_cwd.as_deref()?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let path = std::path::PathBuf::from(raw);
-        if path.is_dir() { Some(path) } else { None }
+        resolve_local_cwd_candidate(self.initial_cwd.as_deref()?)
     }
 
     /// Compact read-only status summary `(label, (cols, rows), is_live)` for the workspace status bar.
@@ -3277,6 +3292,29 @@ fn map_gpui_mouse_button(btn: GpuiMouseButton) -> TermMouseButton {
     }
 }
 
+fn resolve_local_cwd_candidate(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let home = || {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+    };
+    let path = if trimmed == "~" {
+        home()?
+    } else if let Some(rel) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        home()?.join(rel)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    if path.is_dir() { Some(path) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3685,5 +3723,26 @@ mod tests {
             key_char: Some("!".to_string()),
         };
         assert_eq!(map_gpui_keystroke(&shift_1), Some(KeyInput::Char('!')));
+    }
+
+    #[test]
+    fn resolve_local_cwd_candidate_handles_existing_dirs_and_tilde() {
+        let tmp = std::env::temp_dir();
+        assert_eq!(
+            resolve_local_cwd_candidate(&tmp.to_string_lossy()),
+            Some(tmp)
+        );
+        assert_eq!(resolve_local_cwd_candidate("   "), None);
+        assert_eq!(
+            resolve_local_cwd_candidate("/nonexistent-terratty-dir-999999"),
+            None
+        );
+        if std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some() {
+            assert!(
+                resolve_local_cwd_candidate("~")
+                    .as_deref()
+                    .is_some_and(std::path::Path::is_dir)
+            );
+        }
     }
 }

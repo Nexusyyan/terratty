@@ -255,16 +255,28 @@ fn validate_window_geometry(
     Some((geom.mode, cx, cy, clamped_w, clamped_h))
 }
 
-/// Build a safe POSIX `cd` command for restoring an SSH terminal's last OSC-7 directory.
+/// Build a safe POSIX `cd` command for restoring or duplicating an SSH terminal's working directory.
 ///
-/// Only accepts clean absolute POSIX paths (starting with `/`) without control chars so
-/// non-POSIX targets (Windows SSH, network devices) or malformed strings are skipped safely.
+/// Accepts clean absolute POSIX paths (starting with `/`) and home-relative POSIX paths
+/// (`~/...`, common in default Linux shell window titles) without control chars so non-POSIX
+/// targets (Windows SSH, network devices) or malformed strings are skipped safely.
 pub fn build_posix_ssh_cd_command(cwd: &str) -> Option<String> {
     let trimmed = cwd.trim();
-    if trimmed.is_empty() || trimmed == "/" || !trimmed.starts_with('/') {
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "~" {
         return None;
     }
     if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if let Some(rel) = trimmed.strip_prefix("~/") {
+        let rel = rel.trim_start_matches('/');
+        if rel.is_empty() {
+            return None;
+        }
+        let escaped = rel.replace('\'', "'\\''");
+        return Some(format!("cd -- \"$HOME\"/'{escaped}'\r"));
+    }
+    if !trimmed.starts_with('/') {
         return None;
     }
     let escaped = trimmed.replace('\'', "'\\''");
@@ -378,9 +390,16 @@ mod tests {
             build_posix_ssh_cd_command("/Users/dev/my 'app'"),
             Some("cd -- '/Users/dev/my '\\''app'\\'''\r".to_string())
         );
+        assert_eq!(
+            build_posix_ssh_cd_command("~/my 'proj'/app"),
+            Some("cd -- \"$HOME\"/'my '\\''proj'\\''/app'\r".to_string())
+        );
         assert_eq!(build_posix_ssh_cd_command("/"), None);
+        assert_eq!(build_posix_ssh_cd_command("~"), None);
+        assert_eq!(build_posix_ssh_cd_command("~/"), None);
         assert_eq!(build_posix_ssh_cd_command(r"C:\Users\demo"), None);
         assert_eq!(build_posix_ssh_cd_command("/tmp\nrm -rf /"), None);
+        assert_eq!(build_posix_ssh_cd_command("~/app\nid"), None);
     }
 
     #[test]

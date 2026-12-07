@@ -42,7 +42,7 @@ use crate::sftp_view::{SftpPanel, SftpPanelEvent};
 use crate::state::{
     AppState, KnownHostRecord, SshUiPrompt, StartupPanel, UpdateStatus, parse_quick_connect_ssh,
 };
-use crate::terminal_view::{TerminalView, TerminalViewEvent};
+use crate::terminal_view::{TerminalDuplicateTarget, TerminalView, TerminalViewEvent};
 use crate::theme::{
     RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XL, WarmPalette, apply_warm_theme, rgb_hsla,
     rgba_hsla,
@@ -863,38 +863,91 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Resolve the active working directory of a terminal tab and copy it to the OS clipboard.
+    /// Duplicate an existing terminal tab (local, elevated, or SSH) into a new adjacent tab
+    /// initialized at the source pane's live working directory.
     ///
     /// Prefers the currently focused split pane inside that tab, falling back to the most recent
-    /// live pane reporting a non-empty working directory.
-    pub fn copy_terminal_tab_pwd(&mut self, tab_id: Uuid, window: &Window, cx: &mut Context<Self>) {
-        let Some(session) = self.terminal_tabs.iter().find(|t| t.id == tab_id) else {
+    /// live pane.
+    pub fn duplicate_terminal_tab(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.terminal_tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        let live_panes: Vec<Entity<TerminalView>> = session
+        let live_panes: Vec<Entity<TerminalView>> = self.terminal_tabs[pos]
             .panes
             .iter()
             .filter_map(WeakEntity::upgrade)
             .collect();
-        let focused_cwd = live_panes
+        let source_pane = live_panes
             .iter()
             .find(|pane| pane.read(cx).focus_handle(cx).is_focused(window))
-            .and_then(|pane| pane.read(cx).current_cwd());
-        let cwd = focused_cwd.or_else(|| {
-            live_panes
-                .iter()
-                .rev()
-                .find_map(|pane| pane.read(cx).current_cwd())
-        });
+            .or_else(|| live_panes.last())
+            .cloned();
+        let Some(source_pane) = source_pane else {
+            return;
+        };
+
+        let (target, raw_cwd) = source_pane.read(cx).duplicate_spec();
+        let cwd = raw_cwd
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        self.new_tab_menu_open = false;
+        let insert_at = Some(pos + 1);
+        match target {
+            TerminalDuplicateTarget::Local { elevated: true } => {
+                let term = cx.new(|cx| {
+                    TerminalView::new_local_admin_with_cwd(
+                        self.app_state.clone(),
+                        cwd.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                let title = term.read(cx).status_summary().0;
+                self.spawn_terminal_tab_at(title, None, term, true, insert_at, window, cx);
+            }
+            TerminalDuplicateTarget::Local { elevated: false } => {
+                let term = cx.new(|cx| {
+                    TerminalView::new_local_with_cwd(
+                        self.app_state.clone(),
+                        cwd.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                let title = term.read(cx).status_summary().0;
+                self.spawn_terminal_tab_at(title, None, term, true, insert_at, window, cx);
+            }
+            TerminalDuplicateTarget::Ssh { host } => {
+                let host = *host;
+                let title = host.name.clone();
+                let host_id = host.id;
+                let term = cx.new(|cx| {
+                    TerminalView::new_ssh_with_cwd(
+                        host,
+                        cwd.clone(),
+                        self.app_state.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                self.subscribe_ssh_terminal(host_id, &term, window, cx);
+                self.spawn_terminal_tab_at(title, Some(host_id), term, true, insert_at, window, cx);
+            }
+        }
 
         let i18n = self.app_state.read(cx).i18n;
-        if let Some(cwd) = cwd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-            crate::clipboard::write_text(cwd.clone(), cx);
-            let msg = format_copied_pwd_toast(i18n.t("tab.pwd_copied"), &cwd);
-            self.show_toast(msg, cx);
-        } else {
-            self.show_toast(i18n.t("tab.pwd_unavailable").to_string(), cx);
-        }
+        let msg = format_duplicated_tab_toast(
+            i18n.t("tab.duplicated"),
+            i18n.t("tab.duplicated_at"),
+            cwd.as_deref(),
+        );
+        self.show_toast(msg, cx);
     }
 
     pub fn select_vault_section(
@@ -1080,6 +1133,20 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.spawn_terminal_tab_at(title, host_id, term, switch_to_tab, None, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_terminal_tab_at(
+        &mut self,
+        title: String,
+        host_id: Option<Uuid>,
+        term: Entity<TerminalView>,
+        switch_to_tab: bool,
+        insert_at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab_id = Uuid::new_v4();
         let elevated = term.read(cx).is_elevated();
         let dock_key = SharedString::from(format!("term_tab_{tab_id}"));
@@ -1095,7 +1162,7 @@ impl WorkspaceView {
             area.set_center(layout, window, cx);
         });
 
-        self.terminal_tabs.push(TerminalTabSession {
+        let session = TerminalTabSession {
             id: tab_id,
             title,
             host_id,
@@ -1104,7 +1171,13 @@ impl WorkspaceView {
             dock_area,
             _dock_skin: dock_skin,
             panes: vec![term.downgrade()],
-        });
+        };
+        if let Some(index) = insert_at {
+            let clamped = index.min(self.terminal_tabs.len());
+            self.terminal_tabs.insert(clamped, session);
+        } else {
+            self.terminal_tabs.push(session);
+        }
 
         if switch_to_tab {
             self.active_tab = TopTab::Terminal(tab_id);
@@ -3303,7 +3376,10 @@ impl Render for WorkspaceView {
     }
 }
 
-fn format_copied_pwd_toast(prefix: &str, cwd: &str) -> String {
+fn format_duplicated_tab_toast(fallback: &str, prefix: &str, cwd: Option<&str>) -> String {
+    let Some(cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_string();
+    };
     let display = compact_cwd_display(cwd, 56);
     if prefix.ends_with(':') {
         format!("{prefix} {display}")
@@ -3314,22 +3390,31 @@ fn format_copied_pwd_toast(prefix: &str, cwd: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_copied_pwd_toast;
+    use super::format_duplicated_tab_toast;
 
     #[test]
-    fn formats_copied_pwd_toast_for_ascii_and_cjk_prefixes() {
+    fn formats_duplicated_tab_toast_for_ascii_cjk_and_missing_cwd() {
         assert_eq!(
-            format_copied_pwd_toast("Copied path:", "/Users/dev/project"),
-            "Copied path: /Users/dev/project"
+            format_duplicated_tab_toast("Duplicated tab", "Duplicated tab:", None),
+            "Duplicated tab"
         );
         assert_eq!(
-            format_copied_pwd_toast("Copied\u{ff1a}", "/Users/dev/project"),
-            "Copied\u{ff1a}/Users/dev/project"
+            format_duplicated_tab_toast(
+                "Duplicated tab",
+                "Duplicated tab:",
+                Some("/Users/dev/project")
+            ),
+            "Duplicated tab: /Users/dev/project"
+        );
+        assert_eq!(
+            format_duplicated_tab_toast("Dup", "Dup\u{ff1a}", Some("/Users/dev/project")),
+            "Dup\u{ff1a}/Users/dev/project"
         );
 
         let long_path = "/Users/developer/workspace/organization/very-long-repository-name/crates/terratty-app/src";
-        let rendered = format_copied_pwd_toast("Copied path:", long_path);
-        assert!(rendered.starts_with("Copied path: ..."));
+        let rendered =
+            format_duplicated_tab_toast("Duplicated tab", "Duplicated tab:", Some(long_path));
+        assert!(rendered.starts_with("Duplicated tab: ..."));
         assert!(rendered.ends_with("terratty-app/src"));
     }
 }

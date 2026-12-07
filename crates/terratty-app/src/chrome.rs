@@ -28,8 +28,9 @@ fn stop_titlebar_drag(_event: &MouseDownEvent, window: &mut Window, cx: &mut App
     cx.stop_propagation();
 }
 
-/// True when a left-click on a terminal tab is an unmodified double-click that should copy PWD.
-fn should_copy_tab_pwd_on_click(event: &ClickEvent) -> bool {
+/// True when a left-click on a terminal tab is an unmodified double-click that should
+/// duplicate the tab into a new tab at the same working directory.
+fn should_duplicate_tab_on_click(event: &ClickEvent) -> bool {
     event.click_count() == 2 && !event.modifiers().modified()
 }
 
@@ -160,9 +161,10 @@ pub fn render_titlebar(
             .on_mouse_down(MouseButton::Left, stop_titlebar_drag)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                this.select_top_tab(TopTab::Terminal(tab_id), window, cx);
-                if should_copy_tab_pwd_on_click(event) {
-                    this.copy_terminal_tab_pwd(tab_id, window, cx);
+                if should_duplicate_tab_on_click(event) {
+                    this.duplicate_terminal_tab(tab_id, window, cx);
+                } else {
+                    this.select_top_tab(TopTab::Terminal(tab_id), window, cx);
                 }
             }))
             .child(if is_elevated {
@@ -771,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_tab_pwd_triggers_only_on_unmodified_double_click() {
+    fn duplicate_tab_triggers_only_on_unmodified_double_click() {
         use gpui_kit::{
             ClickEvent, Modifiers, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent,
             point, px,
@@ -795,26 +797,26 @@ mod tests {
             })
         };
 
-        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+        assert!(!super::should_duplicate_tab_on_click(&make_click(
             1,
             Modifiers::default()
         )));
-        assert!(super::should_copy_tab_pwd_on_click(&make_click(
+        assert!(super::should_duplicate_tab_on_click(&make_click(
             2,
             Modifiers::default()
         )));
-        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+        assert!(!super::should_duplicate_tab_on_click(&make_click(
             3,
             Modifiers::default()
         )));
-        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+        assert!(!super::should_duplicate_tab_on_click(&make_click(
             2,
             Modifiers {
                 platform: true,
                 ..Modifiers::default()
             }
         )));
-        assert!(!super::should_copy_tab_pwd_on_click(&make_click(
+        assert!(!super::should_duplicate_tab_on_click(&make_click(
             2,
             Modifiers {
                 shift: true,
