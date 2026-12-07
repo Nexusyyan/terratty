@@ -22,9 +22,9 @@ Cross-platform (macOS + Windows), pure-Rust, GPU-accelerated SSH, SFTP, and Loca
 ## Verification Commands
 
 ```bash
-# 1. Pure 7-bit ASCII source audit & UI style-drift gate
-node scripts/check-ascii.mjs --root "."
-node scripts/check-style-drift.mjs --root "."
+# 1. Pure 7-bit ASCII source audit & privacy/secret hygiene check
+node -e 'const fs=require("node:fs"),p=require("node:path"),ex=new Set(["target","node_modules","dist",".git","dist-release","release-artifacts","release-stage"]),ok=/\.(rs|toml|yml|yaml|sh|ts|tsx|js|jsx|mjs|cjs|py|ps1)$/i;(function w(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory()){if(!ex.has(e.name))w(f)}else if(e.isFile()&&ok.test(e.name)&&fs.readFileSync(f).some(b=>b>127)){console.error("Non-ASCII:",f);process.exit(1)}}})(".");console.log("OK: pure 7-bit ASCII");'
+node scripts/check-privacy.mjs
 
 # 2. Formatting, lint, and full workspace tests
 cargo fmt --all -- --check

@@ -164,6 +164,10 @@ jobs:
           console.log(`OK: checked ${files.length} source file(s), all pure 7-bit ASCII.`);
           EOF
 
+      - name: Privacy and secret hygiene check
+        shell: bash
+        run: node scripts/check-privacy.mjs
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
