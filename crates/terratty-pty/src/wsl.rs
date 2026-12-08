@@ -347,9 +347,8 @@ mod tests {
         let win_cfg = build_wsl_pty_config(Some("Ubuntu"), Some(&temp_str), 100, 30);
         assert_eq!(win_cfg.args, vec!["-d", "Ubuntu", "--cd", &temp_str]);
 
-        let missing = temp_dir.join("missing-subdir");
-        let fallback_cfg =
-            build_wsl_pty_config(Some("Ubuntu"), Some(&missing.to_string_lossy()), 100, 30);
+        let missing = r"Z:\nonexistent-terratty-wsl-dir-99999";
+        let fallback_cfg = build_wsl_pty_config(Some("Ubuntu"), Some(missing), 100, 30);
         assert_eq!(fallback_cfg.args, vec!["-d", "Ubuntu", "--cd", "~"]);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
