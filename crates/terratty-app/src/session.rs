@@ -84,6 +84,12 @@ pub enum SavedTerminalPane {
         #[serde(default)]
         cwd: Option<String>,
     },
+    Wsl {
+        #[serde(default)]
+        distro: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     Ssh {
         host_id: Uuid,
         #[serde(default)]
@@ -339,6 +345,10 @@ mod tests {
                         SavedTerminalPane::Local {
                             elevated: true,
                             cwd: Some(r"D:\Projects".to_string()),
+                        },
+                        SavedTerminalPane::Wsl {
+                            distro: Some("Ubuntu".to_string()),
+                            cwd: Some("/home/dev/app".to_string()),
                         },
                     ],
                     split_axis: Some(SavedSplitAxis::Horizontal),

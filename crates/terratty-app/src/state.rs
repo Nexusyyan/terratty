@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use terratty_core::{
     AppSettings, AuthMethod, AvailableUpdate, CoreResult, ForwardRule, HostGroup, HostOs,
@@ -14,6 +16,7 @@ use terratty_forward::{
     ForwardError, ForwardHandle, ForwardManager, ForwardResult, SshSessionConnectedCallback,
     SshTransportProvider, TransportProvider,
 };
+use terratty_pty::{WslDistro, detect_wsl_distros};
 use terratty_ssh::{
     AuthCallbacks, HostKeyPromptRequest, KeyboardInteractiveChallenge, KnownHostsStore,
     SshAuthMethod, SshConnectConfig, SshSession, default_known_hosts_path,
@@ -43,7 +46,8 @@ pub struct KnownHostRecord {
 }
 
 /// Panel or modal that can be opened automatically on launch via `--open-panel`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StartupPanel {
     Sftp,
     Forwards,
@@ -68,7 +72,9 @@ impl StartupPanel {
             "scripts" | "script" => Some(Self::Scripts),
             "monitor" => Some(Self::Monitor),
             "known-hosts" | "known_hosts" | "knownhosts" => Some(Self::KnownHosts),
-            "terminal" | "shell" => Some(Self::Terminal),
+            "terminal" | "shell" | "new-terminal" | "new_terminal" | "new-tab" | "new_tab"
+            | "admin-terminal" | "admin_terminal" | "admin" | "wsl" | "wsl-terminal"
+            | "wsl_terminal" => Some(Self::Terminal),
             "terminal-scripts" | "term-scripts" => Some(Self::TerminalScripts),
             "settings" | "settings-appearance" => Some(Self::Settings),
             "settings-terminal" => Some(Self::SettingsTerminal),
@@ -81,6 +87,39 @@ impl StartupPanel {
             _ => None,
         }
     }
+}
+
+/// Resolved launch action derived from CLI options and the caller's working directory.
+///
+/// Shared identically between cold-start initialization and warm single-instance IPC handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LaunchIntent {
+    /// Focus the existing window (warm IPC) or restore the saved workspace surface (cold start).
+    FocusOnly,
+    /// Always open a brand-new local, elevated, or WSL terminal tab at `cwd` and focus it.
+    OpenNewTerminal {
+        cwd: Option<String>,
+        #[serde(default)]
+        elevated: bool,
+        #[serde(default)]
+        wsl: bool,
+        #[serde(default)]
+        wsl_distro: Option<String>,
+        #[serde(default)]
+        open_scripts_drawer: bool,
+    },
+    /// Open a specific workspace panel or modal, optionally spawning a background terminal at `cwd`.
+    OpenPanel {
+        panel: StartupPanel,
+        cwd: Option<String>,
+        #[serde(default)]
+        elevated: bool,
+        #[serde(default)]
+        wsl: bool,
+        #[serde(default)]
+        wsl_distro: Option<String>,
+    },
 }
 
 /// Interactive authentication prompt sent from async `terratty-ssh` handshakes to the UI layer.
@@ -127,7 +166,8 @@ pub enum UpdateStatus {
     Error(String),
 }
 
-/// Command-line overrides supporting reproducible audits and visual verification.
+/// Command-line overrides supporting working-directory launches, shell integration,
+/// and reproducible visual verification.
 #[derive(Debug, Clone, Default)]
 pub struct CliOptions {
     pub audit_data_dir: Option<PathBuf>,
@@ -135,11 +175,54 @@ pub struct CliOptions {
     pub locale_override: Option<Locale>,
     pub demo_workspace: bool,
     pub open_panel: Option<StartupPanel>,
+    pub cwd: Option<PathBuf>,
+    pub admin: bool,
+    pub wsl: bool,
+    pub wsl_distro: Option<String>,
+    pub new_tab: bool,
+    pub new_window: bool,
 }
 
 impl CliOptions {
     pub fn parse_from_env() -> Self {
         Self::parse_iter(std::env::args().skip(1))
+    }
+
+    pub fn resolved_data_dir(&self) -> PathBuf {
+        self.audit_data_dir
+            .clone()
+            .unwrap_or_else(default_app_data_dir)
+    }
+
+    fn parse_theme(val: &str) -> Option<ThemeMode> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(ThemeMode::Light),
+            "dark" => Some(ThemeMode::Dark),
+            "system" => Some(ThemeMode::System),
+            _ => None,
+        }
+    }
+
+    fn apply_open_panel(&mut self, val: &str) {
+        let lower = val.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "new-terminal" | "new_terminal" | "new-tab" | "new_tab"
+        ) {
+            self.new_tab = true;
+        }
+        if matches!(
+            lower.as_str(),
+            "admin-terminal" | "admin_terminal" | "admin"
+        ) {
+            self.admin = true;
+            self.new_tab = true;
+        }
+        if matches!(lower.as_str(), "wsl" | "wsl-terminal" | "wsl_terminal") {
+            self.wsl = true;
+            self.new_tab = true;
+        }
+        self.open_panel = StartupPanel::parse(&lower);
     }
 
     pub fn parse_iter<I, S>(args: I) -> Self
@@ -150,6 +233,47 @@ impl CliOptions {
         let mut opts = Self::default();
         let mut iter = args.into_iter().map(Into::into);
         while let Some(arg) = iter.next() {
+            if let Some(path) = arg.strip_prefix("--audit-data-dir=") {
+                if !path.trim().is_empty() {
+                    opts.audit_data_dir = Some(PathBuf::from(path));
+                }
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--theme=") {
+                opts.theme_override = Self::parse_theme(val);
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--locale=") {
+                if !val.trim().is_empty() {
+                    opts.locale_override = Some(Locale::from_tag(val));
+                }
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--open-panel=") {
+                opts.apply_open_panel(val);
+                continue;
+            }
+            if let Some(path) = arg
+                .strip_prefix("--cwd=")
+                .or_else(|| arg.strip_prefix("--working-directory="))
+            {
+                if !path.trim().is_empty() {
+                    opts.cwd = Some(PathBuf::from(path));
+                }
+                continue;
+            }
+            if let Some(distro) = arg
+                .strip_prefix("--wsl=")
+                .or_else(|| arg.strip_prefix("--wsl-distro="))
+            {
+                opts.wsl = true;
+                let trimmed = distro.trim();
+                if !trimmed.is_empty() {
+                    opts.wsl_distro = Some(trimmed.to_string());
+                }
+                continue;
+            }
+
             match arg.as_str() {
                 "--audit-data-dir" => {
                     if let Some(path) = iter.next() {
@@ -158,12 +282,7 @@ impl CliOptions {
                 }
                 "--theme" => {
                     if let Some(val) = iter.next() {
-                        opts.theme_override = match val.trim().to_ascii_lowercase().as_str() {
-                            "light" => Some(ThemeMode::Light),
-                            "dark" => Some(ThemeMode::Dark),
-                            "system" => Some(ThemeMode::System),
-                            _ => None,
-                        };
+                        opts.theme_override = Self::parse_theme(&val);
                     }
                 }
                 "--locale" => {
@@ -176,13 +295,314 @@ impl CliOptions {
                 }
                 "--open-panel" => {
                     if let Some(val) = iter.next() {
-                        opts.open_panel = StartupPanel::parse(&val);
+                        opts.apply_open_panel(&val);
                     }
+                }
+                "--cwd" | "--working-directory" => {
+                    if let Some(path) = iter.next()
+                        && !path.trim().is_empty()
+                    {
+                        opts.cwd = Some(PathBuf::from(path));
+                    }
+                }
+                "--new-tab" | "--new-terminal" => {
+                    opts.new_tab = true;
+                }
+                "--admin" | "--elevated" => {
+                    opts.admin = true;
+                }
+                "--wsl" => {
+                    opts.wsl = true;
+                }
+                "--wsl-distro" => {
+                    opts.wsl = true;
+                    if let Some(distro) = iter.next() {
+                        let trimmed = distro.trim();
+                        if !trimmed.is_empty() {
+                            opts.wsl_distro = Some(trimmed.to_string());
+                        }
+                    }
+                }
+                "--new-window" => {
+                    opts.new_window = true;
                 }
                 _ => {}
             }
         }
         opts
+    }
+}
+
+/// Clean a raw CLI path string before filesystem lookup:
+/// - strips stray quotes produced by Windows Explorer `"D:\"` drive-root escaping (`D:"` -> `D:\`)
+/// - strips Windows verbatim prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\...` -> `\\...`)
+/// - expands a leading `~` to the user home directory.
+pub fn sanitize_cli_path_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut cleaned = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else if let Some(without_trailing_quote) = trimmed.strip_suffix('"') {
+        without_trailing_quote.trim().to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if let Some(unc_tail) = cleaned.strip_prefix(r"\\?\UNC\") {
+        cleaned = format!(r"\\{unc_tail}");
+    } else if let Some(verbatim_tail) = cleaned.strip_prefix(r"\\?\") {
+        cleaned = verbatim_tail.to_string();
+    }
+
+    // Restore a Windows drive root when Explorer quoting (`"D:\"`) stripped the trailing `\`.
+    let bytes = cleaned.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        cleaned.push('\\');
+    }
+
+    if cleaned == "~"
+        && let Some(home) = user_home_dir()
+    {
+        return Some(home.to_string_lossy().into_owned());
+    }
+    if let Some(rest) = cleaned
+        .strip_prefix("~/")
+        .or_else(|| cleaned.strip_prefix(r"~\"))
+        && let Some(home) = user_home_dir()
+    {
+        return Some(home.join(rest).to_string_lossy().into_owned());
+    }
+
+    Some(cleaned)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Lexically normalize `.` and `..` components without introducing Windows `\\?\` prefixes.
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => {
+                normalized.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                );
+                if can_pop {
+                    normalized.pop();
+                } else if !has_root {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+/// Resolve a caller-provided working directory (or file path, taking its parent directory)
+/// against `base_dir` and verify it exists on disk.
+#[cfg(test)]
+pub fn resolve_local_cwd_input(raw: &Path, base_dir: Option<&Path>) -> Option<String> {
+    resolve_local_cwd_input_with_flags(raw, base_dir, false, false)
+}
+
+fn resolve_local_cwd_input_with_flags(
+    raw: &Path,
+    base_dir: Option<&Path>,
+    allow_permission_denied: bool,
+    allow_posix_wsl: bool,
+) -> Option<String> {
+    let raw_lossy = raw.to_string_lossy();
+    let raw_trimmed = raw_lossy.trim();
+    if allow_posix_wsl {
+        let unquoted =
+            if raw_trimmed.len() >= 2 && raw_trimmed.starts_with('"') && raw_trimmed.ends_with('"')
+            {
+                raw_trimmed[1..raw_trimmed.len() - 1].trim()
+            } else {
+                raw_trimmed
+            };
+        if unquoted == "~" || unquoted.starts_with("~/") || unquoted.starts_with('/') {
+            return Some(unquoted.to_string());
+        }
+    }
+
+    let cleaned = sanitize_cli_path_string(raw_trimmed)?;
+    let candidate = PathBuf::from(&cleaned);
+    let absolute = if candidate.is_relative() {
+        match base_dir {
+            Some(base) => base.join(candidate),
+            None => std::env::current_dir()
+                .map(|cwd| cwd.join(&candidate))
+                .unwrap_or(candidate),
+        }
+    } else {
+        candidate
+    };
+    let normalized = lexical_normalize_path(&absolute);
+
+    match std::fs::metadata(&normalized) {
+        Ok(meta) if meta.is_dir() => return Some(normalized.to_string_lossy().into_owned()),
+        Ok(meta) if meta.is_file() => {
+            if let Some(parent) = normalized.parent()
+                && parent.is_dir()
+            {
+                return Some(parent.to_string_lossy().into_owned());
+            }
+        }
+        Err(err)
+            if allow_permission_denied && err.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            // Keep ACL-restricted paths so the elevated helper can verify and enter them.
+            return Some(normalized.to_string_lossy().into_owned());
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Infer the best matching embedded vector [`HostOs`] icon for a WSL distribution name.
+pub fn infer_wsl_host_os(distro_name: &str) -> HostOs {
+    let lower = distro_name.trim().to_ascii_lowercase();
+    if lower.contains("ubuntu") {
+        HostOs::Ubuntu
+    } else if lower.contains("debian") || lower.contains("kali") {
+        HostOs::Debian
+    } else if lower.contains("alpine") {
+        HostOs::Alpine
+    } else if lower.contains("arch") || lower.contains("manjaro") || lower.contains("endeavour") {
+        HostOs::Arch
+    } else if lower.contains("fedora") {
+        HostOs::Fedora
+    } else if lower.contains("rhel")
+        || lower.contains("rocky")
+        || lower.contains("alma")
+        || lower.contains("centos")
+        || lower.contains("oracle")
+    {
+        HostOs::Rhel
+    } else {
+        HostOs::Linux
+    }
+}
+
+/// Compute the deterministic [`LaunchIntent`] from parsed CLI flags and the caller's process CWD.
+pub fn resolve_launch_intent(cli: &CliOptions, caller_cwd: Option<&Path>) -> LaunchIntent {
+    let is_wsl = cli.wsl || cli.wsl_distro.is_some();
+    let explicit_cwd = cli.cwd.as_deref().and_then(|raw| {
+        let resolved =
+            resolve_local_cwd_input_with_flags(raw, caller_cwd, cli.admin && !is_wsl, is_wsl);
+        if resolved.is_none() {
+            tracing::warn!(
+                requested_cwd = %raw.display(),
+                "ignoring non-existent --cwd path; falling back to default shell directory"
+            );
+        }
+        resolved
+    });
+    let inherited_cwd = caller_cwd
+        .and_then(|p| resolve_local_cwd_input_with_flags(p, None, cli.admin && !is_wsl, false));
+
+    if cli.cwd.is_some() || cli.new_tab || cli.admin || is_wsl {
+        let effective_cwd = if cli.cwd.is_some() {
+            explicit_cwd
+        } else {
+            inherited_cwd
+        };
+        let elevated = cli.admin && !is_wsl;
+        let wsl_distro = cli.wsl_distro.clone();
+        return match cli.open_panel {
+            None | Some(StartupPanel::Terminal) => LaunchIntent::OpenNewTerminal {
+                cwd: effective_cwd,
+                elevated,
+                wsl: is_wsl,
+                wsl_distro,
+                open_scripts_drawer: false,
+            },
+            Some(StartupPanel::TerminalScripts) => LaunchIntent::OpenNewTerminal {
+                cwd: effective_cwd,
+                elevated,
+                wsl: is_wsl,
+                wsl_distro,
+                open_scripts_drawer: true,
+            },
+            Some(other_panel) => LaunchIntent::OpenPanel {
+                panel: other_panel,
+                cwd: effective_cwd,
+                elevated,
+                wsl: is_wsl,
+                wsl_distro,
+            },
+        };
+    }
+
+    match cli.open_panel {
+        Some(StartupPanel::Terminal) => {
+            if cli.demo_workspace {
+                LaunchIntent::OpenPanel {
+                    panel: StartupPanel::Terminal,
+                    cwd: None,
+                    elevated: false,
+                    wsl: false,
+                    wsl_distro: None,
+                }
+            } else {
+                LaunchIntent::OpenNewTerminal {
+                    cwd: inherited_cwd,
+                    elevated: false,
+                    wsl: false,
+                    wsl_distro: None,
+                    open_scripts_drawer: false,
+                }
+            }
+        }
+        Some(StartupPanel::TerminalScripts) => {
+            if cli.demo_workspace {
+                LaunchIntent::OpenPanel {
+                    panel: StartupPanel::TerminalScripts,
+                    cwd: None,
+                    elevated: false,
+                    wsl: false,
+                    wsl_distro: None,
+                }
+            } else {
+                LaunchIntent::OpenNewTerminal {
+                    cwd: inherited_cwd,
+                    elevated: false,
+                    wsl: false,
+                    wsl_distro: None,
+                    open_scripts_drawer: true,
+                }
+            }
+        }
+        Some(panel) => LaunchIntent::OpenPanel {
+            panel,
+            cwd: None,
+            elevated: false,
+            wsl: false,
+            wsl_distro: None,
+        },
+        None => LaunchIntent::FocusOnly,
     }
 }
 
@@ -197,10 +617,11 @@ pub struct AppState {
     pub groups: Vec<HostGroup>,
     pub forwards: Vec<ForwardRule>,
     pub scripts: Vec<QuickScript>,
+    pub wsl_distros: Vec<WslDistro>,
     pub rss_snapshot: Option<MemorySnapshot>,
     pub audit_mode: bool,
     pub demo_workspace: bool,
-    pub startup_panel: Option<StartupPanel>,
+    pub startup_intent: LaunchIntent,
     pub data_dir: PathBuf,
     /// Multiplexed live SSH sessions indexed by `HostProfile::id` (shared with reconnect providers).
     shared_ssh_sessions: Arc<StdRwLock<HashMap<Uuid, SshSession>>>,
@@ -412,12 +833,20 @@ where
 impl AppState {
     /// Initialize application state, opening the SQLite WAL vault under the platform
     /// app-data directory or `--audit-data-dir` sandbox when provided.
+    #[cfg(test)]
     pub fn initialize(cli: &CliOptions) -> CoreResult<Self> {
+        let caller_cwd = std::env::current_dir().ok();
+        let intent = resolve_launch_intent(cli, caller_cwd.as_deref());
+        Self::initialize_with_intent(cli, intent)
+    }
+
+    /// Initialize application state using a pre-resolved [`LaunchIntent`].
+    pub fn initialize_with_intent(
+        cli: &CliOptions,
+        startup_intent: LaunchIntent,
+    ) -> CoreResult<Self> {
         let audit_mode = cli.audit_data_dir.is_some();
-        let data_dir = cli
-            .audit_data_dir
-            .clone()
-            .unwrap_or_else(default_app_data_dir);
+        let data_dir = cli.resolved_data_dir();
         let db_path = data_dir.join("vault.db");
 
         let vault = Arc::new(Vault::open(&db_path)?);
@@ -456,10 +885,11 @@ impl AppState {
             groups: Vec::new(),
             forwards: Vec::new(),
             scripts: Vec::new(),
+            wsl_distros: detect_wsl_distros(),
             rss_snapshot: current_memory_snapshot(),
             audit_mode,
             demo_workspace: cli.demo_workspace,
-            startup_panel: cli.open_panel,
+            startup_intent,
             data_dir,
             shared_ssh_sessions: Arc::new(StdRwLock::new(HashMap::new())),
             ssh_connect_locks: Arc::new(StdMutex::new(HashMap::new())),
@@ -914,6 +1344,20 @@ impl AppState {
         self.rss_snapshot = current_memory_snapshot();
     }
 
+    /// Re-scan installed WSL distributions from the Windows Registry (<1 ms, zero subprocesses).
+    pub fn refresh_wsl_distros(&mut self) {
+        self.wsl_distros = detect_wsl_distros();
+    }
+
+    /// Default installed WSL distribution name (if WSL is available on this machine).
+    pub fn default_wsl_distro_name(&self) -> Option<String> {
+        self.wsl_distros
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| self.wsl_distros.first())
+            .map(|d| d.name.clone())
+    }
+
     pub fn rss_compact(&self) -> String {
         self.rss_snapshot
             .map(|snap| snap.format_compact())
@@ -1223,6 +1667,289 @@ mod tests {
     }
 
     #[test]
+    fn cli_options_parses_cwd_working_directory_and_window_flags() {
+        let cli = CliOptions::parse_iter([
+            "--cwd",
+            r"D:\Projects\terratty",
+            "--admin",
+            "--new-tab",
+            "--new-window",
+            "--open-panel=terminal-scripts",
+        ]);
+        assert_eq!(cli.cwd, Some(PathBuf::from(r"D:\Projects\terratty")));
+        assert!(cli.admin);
+        assert!(cli.new_tab);
+        assert!(cli.new_window);
+        assert_eq!(cli.open_panel, Some(StartupPanel::TerminalScripts));
+
+        let cli_eq = CliOptions::parse_iter([
+            "--working-directory=/var/log",
+            "--open-panel",
+            "new-terminal",
+        ]);
+        assert_eq!(cli_eq.cwd, Some(PathBuf::from("/var/log")));
+        assert!(!cli_eq.admin);
+        assert!(cli_eq.new_tab);
+        assert_eq!(cli_eq.open_panel, Some(StartupPanel::Terminal));
+
+        let cli_admin_panel = CliOptions::parse_iter(["--open-panel", "admin-terminal"]);
+        assert!(cli_admin_panel.admin);
+        assert!(cli_admin_panel.new_tab);
+        assert_eq!(cli_admin_panel.open_panel, Some(StartupPanel::Terminal));
+
+        let cli_elevated = CliOptions::parse_iter(["--elevated", "--cwd=C:\\Users\\demo"]);
+        assert!(cli_elevated.admin);
+        assert_eq!(cli_elevated.cwd, Some(PathBuf::from(r"C:\Users\demo")));
+
+        let cli_wsl = CliOptions::parse_iter(["--wsl", "--cwd", r"D:\Projects\app"]);
+        assert!(cli_wsl.wsl);
+        assert_eq!(cli_wsl.wsl_distro, None);
+        assert_eq!(cli_wsl.cwd, Some(PathBuf::from(r"D:\Projects\app")));
+
+        let cli_wsl_eq = CliOptions::parse_iter(["--wsl=Ubuntu-24.04"]);
+        assert!(cli_wsl_eq.wsl);
+        assert_eq!(cli_wsl_eq.wsl_distro.as_deref(), Some("Ubuntu-24.04"));
+
+        let cli_wsl_distro =
+            CliOptions::parse_iter(["--wsl-distro", "Debian", "--open-panel", "wsl"]);
+        assert!(cli_wsl_distro.wsl);
+        assert!(cli_wsl_distro.new_tab);
+        assert_eq!(cli_wsl_distro.wsl_distro.as_deref(), Some("Debian"));
+
+        assert_eq!(infer_wsl_host_os("Ubuntu-24.04"), HostOs::Ubuntu);
+        assert_eq!(infer_wsl_host_os("Debian"), HostOs::Debian);
+        assert_eq!(infer_wsl_host_os("Arch"), HostOs::Arch);
+        assert_eq!(infer_wsl_host_os("FedoraLinux-42"), HostOs::Fedora);
+        assert_eq!(infer_wsl_host_os("Alpine"), HostOs::Alpine);
+        assert_eq!(infer_wsl_host_os("custom-distro"), HostOs::Linux);
+    }
+
+    #[test]
+    fn sanitize_cli_path_handles_windows_quotes_drive_roots_and_verbatim_prefixes() {
+        assert_eq!(sanitize_cli_path_string(r#"D:""#), Some(r"D:\".to_string()));
+        assert_eq!(
+            sanitize_cli_path_string(r#""D:\Projects\app""#),
+            Some(r"D:\Projects\app".to_string())
+        );
+        assert_eq!(
+            sanitize_cli_path_string(r#"\\?\C:\Users\dev"#),
+            Some(r"C:\Users\dev".to_string())
+        );
+        assert_eq!(
+            sanitize_cli_path_string(r#"\\?\UNC\fileserver\share\dir"#),
+            Some(r"\\fileserver\share\dir".to_string())
+        );
+        assert_eq!(sanitize_cli_path_string("   "), None);
+    }
+
+    #[test]
+    fn resolve_local_cwd_resolves_dirs_relative_paths_and_files() {
+        let base = std::env::temp_dir().join(format!("terratty-cwd-test-{}", Uuid::new_v4()));
+        let sub = base.join("nested").join("workspace");
+        std::fs::create_dir_all(&sub).expect("create test dirs");
+        let file = sub.join("note.txt");
+        std::fs::write(&file, b"hello").expect("write test file");
+
+        let direct = resolve_local_cwd_input(&sub, None).expect("resolve direct dir");
+        assert_eq!(PathBuf::from(&direct), lexical_normalize_path(&sub));
+
+        let relative = resolve_local_cwd_input(Path::new("nested/./workspace"), Some(&base))
+            .expect("resolve relative dir");
+        assert_eq!(PathBuf::from(&relative), lexical_normalize_path(&sub));
+
+        let from_file = resolve_local_cwd_input(&file, None).expect("resolve file to parent dir");
+        assert_eq!(PathBuf::from(&from_file), lexical_normalize_path(&sub));
+
+        let missing = resolve_local_cwd_input(&base.join("does-not-exist"), None);
+        assert_eq!(missing, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_launch_intent_covers_cwd_open_panel_demo_and_focus_modes() {
+        let root = std::env::temp_dir().join(format!("terratty-intent-{}", Uuid::new_v4()));
+        let target = root.join("project-a");
+        let caller = root.join("caller-dir");
+        std::fs::create_dir_all(&target).expect("create target dir");
+        std::fs::create_dir_all(&caller).expect("create caller dir");
+        let target_norm = lexical_normalize_path(&target)
+            .to_string_lossy()
+            .into_owned();
+        let caller_norm = lexical_normalize_path(&caller)
+            .to_string_lossy()
+            .into_owned();
+
+        // Bare launch -> FocusOnly (restores saved workspace on cold start).
+        let bare = CliOptions::default();
+        assert_eq!(
+            resolve_launch_intent(&bare, Some(&caller)),
+            LaunchIntent::FocusOnly
+        );
+
+        // `--cwd <dir>` alone always opens a brand-new terminal tab at <dir>.
+        let cwd_only = CliOptions::parse_iter(["--cwd", &target_norm]);
+        assert_eq!(
+            resolve_launch_intent(&cwd_only, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(target_norm.clone()),
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--admin --cwd <dir>` opens a brand-new elevated Admin terminal tab at <dir>.
+        let admin_cwd = CliOptions::parse_iter(["--admin", "--cwd", &target_norm]);
+        assert_eq!(
+            resolve_launch_intent(&admin_cwd, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(target_norm.clone()),
+                elevated: true,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--admin` alone inherits caller's CWD into an elevated Admin terminal tab.
+        let admin_only = CliOptions::parse_iter(["--admin"]);
+        assert_eq!(
+            resolve_launch_intent(&admin_only, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(caller_norm.clone()),
+                elevated: true,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--wsl --cwd <dir>` opens a new WSL terminal tab in <dir>.
+        let wsl_cwd = CliOptions::parse_iter(["--wsl", "--cwd", &target_norm]);
+        assert_eq!(
+            resolve_launch_intent(&wsl_cwd, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(target_norm.clone()),
+                elevated: false,
+                wsl: true,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--wsl=Ubuntu --cwd ~/projects` preserves Linux POSIX `~` paths verbatim.
+        let wsl_posix = CliOptions::parse_iter(["--wsl=Ubuntu", "--cwd", "~/projects"]);
+        assert_eq!(
+            resolve_launch_intent(&wsl_posix, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some("~/projects".to_string()),
+                elevated: false,
+                wsl: true,
+                wsl_distro: Some("Ubuntu".to_string()),
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--cwd <dir> --open-panel terminal` opens a brand-new terminal tab at <dir>.
+        let cwd_and_panel =
+            CliOptions::parse_iter(["--cwd", &target_norm, "--open-panel", "terminal"]);
+        assert_eq!(
+            resolve_launch_intent(&cwd_and_panel, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(target_norm.clone()),
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--cwd <dir> --open-panel terminal-scripts` opens a new tab at <dir> with scripts drawer.
+        let cwd_scripts =
+            CliOptions::parse_iter(["--cwd", &target_norm, "--open-panel", "terminal-scripts"]);
+        assert_eq!(
+            resolve_launch_intent(&cwd_scripts, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(target_norm.clone()),
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: true,
+            }
+        );
+
+        // `--open-panel terminal` without `--demo-workspace` opens a new tab in caller's CWD.
+        let panel_terminal = CliOptions::parse_iter(["--open-panel", "terminal"]);
+        assert_eq!(
+            resolve_launch_intent(&panel_terminal, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(caller_norm.clone()),
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--demo-workspace --open-panel terminal` keeps audit behavior (switches to demo tab).
+        let demo_terminal =
+            CliOptions::parse_iter(["--demo-workspace", "--open-panel", "terminal"]);
+        assert_eq!(
+            resolve_launch_intent(&demo_terminal, Some(&caller)),
+            LaunchIntent::OpenPanel {
+                panel: StartupPanel::Terminal,
+                cwd: None,
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+            }
+        );
+
+        // `--new-tab` inherits caller's CWD.
+        let new_tab = CliOptions::parse_iter(["--new-tab"]);
+        assert_eq!(
+            resolve_launch_intent(&new_tab, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: Some(caller_norm.clone()),
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        // `--cwd <dir> --open-panel sftp` preserves both flags.
+        let cwd_sftp = CliOptions::parse_iter(["--cwd", &target_norm, "--open-panel", "sftp"]);
+        assert_eq!(
+            resolve_launch_intent(&cwd_sftp, Some(&caller)),
+            LaunchIntent::OpenPanel {
+                panel: StartupPanel::Sftp,
+                cwd: Some(target_norm),
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+            }
+        );
+
+        // Non-existent `--cwd` still opens a new terminal tab gracefully (default CWD fallback).
+        let bad_cwd = CliOptions::parse_iter(["--cwd", &root.join("missing").to_string_lossy()]);
+        assert_eq!(
+            resolve_launch_intent(&bad_cwd, Some(&caller)),
+            LaunchIntent::OpenNewTerminal {
+                cwd: None,
+                elevated: false,
+                wsl: false,
+                wsl_distro: None,
+                open_scripts_drawer: false,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn initializes_sandboxed_demo_state_and_resolves_proxy_jump() {
         let dir = std::env::temp_dir().join(format!("terratty-app-state-{}", Uuid::new_v4()));
         let cli = CliOptions {
@@ -1231,6 +1958,7 @@ mod tests {
             locale_override: Some(Locale::En),
             demo_workspace: true,
             open_panel: Some(StartupPanel::Sftp),
+            ..CliOptions::default()
         };
         let state = AppState::initialize(&cli).expect("init sandboxed app state");
         assert!(state.audit_mode);
@@ -1352,6 +2080,7 @@ mod tests {
             locale_override: Some(Locale::En),
             demo_workspace: false,
             open_panel: None,
+            ..CliOptions::default()
         };
         let mut state = AppState::initialize(&cli).expect("init app state");
 
@@ -1450,6 +2179,7 @@ mod tests {
             locale_override: Some(Locale::En),
             demo_workspace: false,
             open_panel: None,
+            ..CliOptions::default()
         };
         let mut state = AppState::initialize(&cli).expect("init app state");
         state.forward_manager = Arc::new(ForwardManager::with_backoff(BackoffPolicy::new(

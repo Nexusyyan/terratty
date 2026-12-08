@@ -4,6 +4,7 @@ mod assets;
 mod chrome;
 mod clipboard;
 mod forward_view;
+mod ipc;
 mod modals;
 mod monitor_view;
 mod scripts_view;
@@ -25,8 +26,9 @@ use gpui_kit::{
 };
 
 use crate::assets::AppAssets;
+use crate::ipc::{SingleInstanceServer, try_send_to_running_instance};
 use crate::session::{WorkspaceSessionState, resolve_startup_window_bounds};
-use crate::state::{AppState, CliOptions};
+use crate::state::{AppState, CliOptions, resolve_launch_intent};
 use crate::theme::apply_warm_theme;
 use crate::workspace::WorkspaceView;
 
@@ -67,7 +69,38 @@ fn attach_parent_console_if_needed() {
 fn attach_parent_console_if_needed() {}
 
 fn should_attach_parent_console(first_arg: Option<&str>) -> bool {
-    matches!(first_arg, Some("--version" | "-V" | "cli"))
+    matches!(
+        first_arg,
+        Some("--version" | "-V" | "--help" | "-h" | "cli")
+    )
+}
+
+fn cli_help_text() -> String {
+    format!(
+        "TerraTTY {}\n\n\
+Usage:\n  \
+terratty [OPTIONS]\n  \
+terratty cli <SUBCOMMAND>\n  \
+terratty mcp [--data-dir <DIR>]\n\n\
+Options:\n  \
+--cwd <DIR>                 Open a new local terminal tab in DIR\n  \
+--working-directory <DIR>   Alias for --cwd <DIR>\n  \
+--admin, --elevated         Open the new local terminal tab with Administrator privileges (UAC)\n  \
+--wsl[=<DISTRO>]            Open a new WSL terminal tab (default or named distro, Windows only)\n  \
+--wsl-distro <DISTRO>       Open a new WSL terminal tab for the named distribution\n  \
+--new-tab                   Open a new local terminal tab in the current directory\n  \
+--new-window                Always open a new window instead of reusing a running instance\n  \
+--open-panel <PANEL>        Open a panel or modal on launch (terminal, admin-terminal, wsl,\n                              \
+terminal-scripts, sftp, forwards, scripts, monitor, known-hosts,\n                              \
+settings, palette)\n  \
+--theme <MODE>              Override theme (light, dark, system)\n  \
+--locale <TAG>              Override UI locale (en, zh-CN)\n  \
+--audit-data-dir <DIR>      Use an isolated vault and session directory\n  \
+--demo-workspace            Launch with sample data in the active data directory\n  \
+-V, --version               Print version information\n  \
+-h, --help                  Print this help message",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn maybe_run_headless_subcommand() -> Option<i32> {
@@ -79,6 +112,10 @@ fn maybe_run_headless_subcommand() -> Option<i32> {
     match first {
         "--version" | "-V" => {
             println!("TerraTTY {}", env!("CARGO_PKG_VERSION"));
+            Some(0)
+        }
+        "--help" | "-h" => {
+            println!("{}", cli_help_text());
             Some(0)
         }
         "mcp" => {
@@ -150,8 +187,37 @@ fn main() {
     verify_engine_crates_linked();
     terratty_core::cleanup_stale_updater_files();
     let cli = CliOptions::parse_from_env();
+    let caller_cwd = std::env::current_dir().ok();
+    let launch_intent = resolve_launch_intent(&cli, caller_cwd.as_deref());
+    let data_dir = cli.resolved_data_dir();
 
-    let initial_state = AppState::initialize(&cli).expect("failed to initialize terratty state");
+    // Hand off launch requests (`--cwd`, `--open-panel`, `--new-tab`, or bare focus) to an
+    // already-running TerraTTY instance sharing the same data directory unless `--new-window`
+    // or `--demo-workspace` is explicitly requested.
+    if !cli.new_window
+        && !cli.demo_workspace
+        && try_send_to_running_instance(&data_dir, &launch_intent)
+    {
+        return;
+    }
+
+    let (ipc_server, ipc_rx) = if cli.demo_workspace {
+        (None, None)
+    } else {
+        match SingleInstanceServer::bind(&data_dir) {
+            Some((server, rx)) => (Some(server), Some(rx)),
+            None => {
+                // Retry once in case another instance finished binding concurrently.
+                if !cli.new_window && try_send_to_running_instance(&data_dir, &launch_intent) {
+                    return;
+                }
+                (None, None)
+            }
+        }
+    };
+
+    let initial_state = AppState::initialize_with_intent(&cli, launch_intent)
+        .expect("failed to initialize terratty state");
     let initial_theme_mode = initial_state.settings.theme;
     let restored_session =
         if !initial_state.demo_workspace && initial_state.settings.restore_session {
@@ -200,6 +266,7 @@ fn main() {
                 if let Some(weak) = workspace_for_quit.borrow().as_ref() {
                     let _ = weak.update(cx, |view, cx| {
                         view.persist_session_now(None, cx);
+                        view.shutdown_ipc();
                     });
                 }
                 app_state_for_quit.read(cx).stop_all_forwards_blocking();
@@ -219,6 +286,7 @@ fn main() {
                 if let Some(weak) = workspace_for_shutdown.borrow().as_ref() {
                     let _ = weak.update(cx, |view, cx| {
                         view.persist_session_now(None, cx);
+                        view.shutdown_ipc();
                     });
                 }
                 let manager =
@@ -240,8 +308,16 @@ fn main() {
 
             let workspace_for_open = workspace_slot.clone();
             let _ = gpui_kit::open_window(options, cx, move |window, cx| {
-                let view = cx
-                    .new(|cx| WorkspaceView::new(app_state.clone(), restored_session, window, cx));
+                let view = cx.new(|cx| {
+                    WorkspaceView::new(
+                        app_state.clone(),
+                        restored_session,
+                        ipc_server,
+                        ipc_rx,
+                        window,
+                        cx,
+                    )
+                });
                 *workspace_for_open.borrow_mut() = Some(view.downgrade());
                 view
             });
@@ -257,6 +333,8 @@ mod tests {
     fn console_attachment_is_limited_to_interactive_cli_subcommands() {
         assert!(should_attach_parent_console(Some("--version")));
         assert!(should_attach_parent_console(Some("-V")));
+        assert!(should_attach_parent_console(Some("--help")));
+        assert!(should_attach_parent_console(Some("-h")));
         assert!(should_attach_parent_console(Some("cli")));
 
         // GUI launches and piped/headless helpers must never attach or open a console.
@@ -265,5 +343,14 @@ mod tests {
         assert!(!should_attach_parent_console(Some("elevated-pty")));
         assert!(!should_attach_parent_console(Some("--demo-workspace")));
         assert!(!should_attach_parent_console(Some("--theme")));
+        assert!(!should_attach_parent_console(Some("--cwd")));
+        assert!(!should_attach_parent_console(Some("--working-directory")));
+        assert!(!should_attach_parent_console(Some("--admin")));
+        assert!(!should_attach_parent_console(Some("--elevated")));
+        assert!(!should_attach_parent_console(Some("--wsl")));
+        assert!(!should_attach_parent_console(Some("--wsl-distro")));
+        assert!(!should_attach_parent_console(Some("--new-tab")));
+        assert!(!should_attach_parent_console(Some("--new-window")));
+        assert!(!should_attach_parent_console(Some("--open-panel")));
     }
 }

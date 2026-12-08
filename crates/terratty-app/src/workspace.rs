@@ -22,11 +22,13 @@ use terratty_core::{
 };
 use terratty_monitor::detect_remote_os;
 use terratty_ssh::HostKeyDecision;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::assets::render_os_icon;
 use crate::chrome::render_titlebar;
 use crate::forward_view::{ForwardPanel, ForwardPanelEvent};
+use crate::ipc::SingleInstanceServer;
 use crate::modals::{
     ActiveModal, CommandPaletteModal, HostEditorModal, HostKeyVerifyModal, PassphraseModal,
     RemoteQuickEditModal, SettingsModal, SettingsTab, SshImportModal, render_active_modal,
@@ -40,7 +42,8 @@ use crate::session::{
 };
 use crate::sftp_view::{SftpPanel, SftpPanelEvent};
 use crate::state::{
-    AppState, KnownHostRecord, SshUiPrompt, StartupPanel, UpdateStatus, parse_quick_connect_ssh,
+    AppState, KnownHostRecord, LaunchIntent, SshUiPrompt, StartupPanel, UpdateStatus,
+    infer_wsl_host_os, parse_quick_connect_ssh,
 };
 use crate::terminal_view::{TerminalDuplicateTarget, TerminalView, TerminalViewEvent};
 use crate::theme::{
@@ -86,6 +89,8 @@ pub struct TerminalTabSession {
     pub title: String,
     pub host_id: Option<Uuid>,
     pub elevated: bool,
+    pub is_wsl: bool,
+    pub wsl_distro: Option<String>,
     pub split_axis: Option<SavedSplitAxis>,
     pub dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
@@ -125,6 +130,7 @@ pub struct WorkspaceView {
     last_saved_session: Option<WorkspaceSessionState>,
     session_dirty: bool,
     restoring_session: bool,
+    ipc_server: Option<SingleInstanceServer>,
     _rss_task: Task<()>,
     _updater_task: Option<Task<()>>,
     _prompt_tasks: Vec<Task<()>>,
@@ -135,6 +141,8 @@ impl WorkspaceView {
     pub fn new(
         app_state: Entity<AppState>,
         restored_session: Option<WorkspaceSessionState>,
+        ipc_server: Option<SingleInstanceServer>,
+        ipc_rx: Option<mpsc::Receiver<LaunchIntent>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -308,6 +316,7 @@ impl WorkspaceView {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = close_weak.update(cx, |this, cx| {
                 this.persist_session_now(Some(window), cx);
+                this.shutdown_ipc();
             });
             true
         });
@@ -342,6 +351,23 @@ impl WorkspaceView {
             });
             prompt_tasks.push(hk_task);
             prompt_tasks.push(auth_task);
+        }
+
+        // Event-driven single-instance IPC listener (zero polling, zero idle wakeups).
+        if let Some(mut ipc_rx) = ipc_rx {
+            let ipc_task = cx.spawn_in(window, async move |this, cx| {
+                while let Some(intent) = ipc_rx.recv().await {
+                    let ok = this
+                        .update_in(cx, |view, window, cx| {
+                            view.apply_launch_intent(intent, true, window, cx);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            });
+            prompt_tasks.push(ipc_task);
         }
 
         // Initial post-Metal-init RSS refresh (~1.2s), then low-cadence (3s) updates only while active.
@@ -381,12 +407,12 @@ impl WorkspaceView {
             }
         });
 
-        let (demo_workspace, startup_panel, should_auto_check) = {
+        let (demo_workspace, startup_intent, should_auto_check) = {
             app_state.update(cx, |st, _| st.refresh_memory());
             let st = app_state.read(cx);
             (
                 st.demo_workspace,
-                st.startup_panel,
+                st.startup_intent.clone(),
                 !st.audit_mode && st.settings.auto_check_updates,
             )
         };
@@ -424,6 +450,7 @@ impl WorkspaceView {
             last_saved_session: None,
             session_dirty: false,
             restoring_session: false,
+            ipc_server,
             _rss_task: rss_task,
             _updater_task: None,
             _prompt_tasks: prompt_tasks,
@@ -445,16 +472,90 @@ impl WorkspaceView {
             // Keep one live local terminal tab present in the top tab bar while showcasing Vaults.
             view.open_local_terminal_with_focus(false, window, cx);
         } else if let Some(saved) = restored_session {
-            view.restore_session_state(saved, startup_panel.is_none(), window, cx);
+            view.restore_session_state(
+                saved,
+                startup_intent == LaunchIntent::FocusOnly,
+                window,
+                cx,
+            );
         }
-        if let Some(panel) = startup_panel {
-            view.open_startup_panel(panel, window, cx);
-        }
+        view.apply_launch_intent(startup_intent, false, window, cx);
         if should_auto_check {
             view.schedule_startup_update_check(cx);
         }
 
         view
+    }
+
+    /// Release the single-instance IPC listener cleanly before exiting or updater relaunch.
+    pub fn shutdown_ipc(&mut self) {
+        if let Some(mut server) = self.ipc_server.take() {
+            server.shutdown();
+        }
+    }
+
+    /// Apply a resolved startup or warm single-instance IPC [`LaunchIntent`].
+    pub fn apply_launch_intent(
+        &mut self,
+        intent: LaunchIntent,
+        from_ipc: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from_ipc {
+            // Dismiss non-security popups/modals so newly opened tabs or panels are immediately visible.
+            self.new_tab_menu_open = false;
+            if matches!(
+                self.active_modal,
+                Some(
+                    ActiveModal::CommandPalette(_)
+                        | ActiveModal::Settings(_)
+                        | ActiveModal::SshConfigImport(_)
+                )
+            ) {
+                self.active_modal = None;
+            }
+        }
+
+        match intent {
+            LaunchIntent::FocusOnly => {}
+            LaunchIntent::OpenNewTerminal {
+                cwd,
+                elevated,
+                wsl,
+                wsl_distro,
+                open_scripts_drawer,
+            } => {
+                if wsl {
+                    self.open_wsl_terminal_with_cwd(wsl_distro, cwd, true, window, cx);
+                } else {
+                    self.open_local_terminal_with_options(cwd, elevated, true, window, cx);
+                }
+                if open_scripts_drawer {
+                    self.term_scripts_drawer_open = true;
+                    cx.notify();
+                }
+            }
+            LaunchIntent::OpenPanel {
+                panel,
+                cwd,
+                elevated,
+                wsl,
+                wsl_distro,
+            } => {
+                if wsl {
+                    self.open_wsl_terminal_with_cwd(wsl_distro, cwd, false, window, cx);
+                } else if cwd.is_some() || elevated {
+                    self.open_local_terminal_with_options(cwd, elevated, false, window, cx);
+                }
+                self.open_startup_panel(panel, window, cx);
+            }
+        }
+
+        if from_ipc {
+            bring_window_to_front(window, cx);
+            cx.notify();
+        }
     }
 
     fn open_startup_panel(
@@ -511,8 +612,10 @@ impl WorkspaceView {
             self.close_new_tab_menu(window, cx);
         } else {
             self.new_tab_menu_open = true;
-            self.app_state
-                .update(cx, |st, _| st.sync_external_vault_changes());
+            self.app_state.update(cx, |st, _| {
+                st.sync_external_vault_changes();
+                st.refresh_wsl_distros();
+            });
             self.new_tab_menu_search_input.update(cx, |input, cx| {
                 input.set_value(String::new(), window, cx);
             });
@@ -717,6 +820,23 @@ impl WorkspaceView {
                         let title = term.read(cx).status_summary().0;
                         restored_panes.push((term, None, title));
                     }
+                    SavedTerminalPane::Wsl { distro, cwd } => {
+                        if terratty_pty::wsl_exe_path().is_some() {
+                            let resolved_distro = distro
+                                .or_else(|| self.app_state.read(cx).default_wsl_distro_name());
+                            let term = cx.new(|cx| {
+                                TerminalView::new_wsl_with_cwd(
+                                    self.app_state.clone(),
+                                    resolved_distro,
+                                    cwd,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            let title = term.read(cx).status_summary().0;
+                            restored_panes.push((term, None, title));
+                        }
+                    }
                     SavedTerminalPane::Ssh { host_id, cwd } => {
                         let host_opt = self
                             .app_state
@@ -751,6 +871,8 @@ impl WorkspaceView {
             let title = restored_panes[0].2.clone();
             let host_id = restored_panes[0].1;
             let elevated = restored_panes[0].0.read(cx).is_elevated();
+            let is_wsl = restored_panes[0].0.read(cx).is_wsl();
+            let wsl_distro = restored_panes[0].0.read(cx).wsl_distro();
             let dock_key = SharedString::from(format!("term_tab_{tab_id}"));
             let (dock_area, dock_skin) = DockSkin::dock_area(dock_key, Some(1), window, cx);
             dock_skin.set_panel_style(PanelStyle::TabBar, cx);
@@ -797,6 +919,8 @@ impl WorkspaceView {
                 title,
                 host_id,
                 elevated,
+                is_wsl,
+                wsl_distro,
                 split_axis,
                 dock_area,
                 _dock_skin: dock_skin,
@@ -923,6 +1047,19 @@ impl WorkspaceView {
                 let title = term.read(cx).status_summary().0;
                 self.spawn_terminal_tab_at(title, None, term, true, insert_at, window, cx);
             }
+            TerminalDuplicateTarget::Wsl { distro } => {
+                let term = cx.new(|cx| {
+                    TerminalView::new_wsl_with_cwd(
+                        self.app_state.clone(),
+                        distro,
+                        cwd.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                let title = term.read(cx).status_summary().0;
+                self.spawn_terminal_tab_at(title, None, term, true, insert_at, window, cx);
+            }
             TerminalDuplicateTarget::Ssh { host } => {
                 let host = *host;
                 let title = host.name.clone();
@@ -993,10 +1130,7 @@ impl WorkspaceView {
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn open_admin_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_tab_menu_open = false;
-        let term = cx.new(|cx| TerminalView::new_local_admin(self.app_state.clone(), window, cx));
-        let title = term.read(cx).status_summary().0;
-        self.spawn_terminal_tab(title, None, term, true, window, cx);
+        self.open_local_terminal_with_options(None, true, true, window, cx);
     }
 
     fn open_local_terminal_with_focus(
@@ -1005,8 +1139,68 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_local_terminal_with_options(None, false, switch_to_tab, window, cx);
+    }
+
+    pub fn open_local_terminal_with_options(
+        &mut self,
+        cwd: Option<String>,
+        elevated: bool,
+        switch_to_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.new_tab_menu_open = false;
-        let term = cx.new(|cx| TerminalView::new_local(self.app_state.clone(), window, cx));
+        let term = if elevated {
+            cx.new(|cx| {
+                TerminalView::new_local_admin_with_cwd(self.app_state.clone(), cwd, window, cx)
+            })
+        } else {
+            cx.new(|cx| TerminalView::new_local_with_cwd(self.app_state.clone(), cwd, window, cx))
+        };
+        let title = term.read(cx).status_summary().0;
+        self.spawn_terminal_tab(title, None, term, switch_to_tab, window, cx);
+    }
+
+    pub fn open_wsl_terminal(
+        &mut self,
+        distro: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_wsl_terminal_with_cwd(distro, None, true, window, cx);
+    }
+
+    pub fn open_wsl_terminal_with_cwd(
+        &mut self,
+        distro: Option<String>,
+        cwd: Option<String>,
+        switch_to_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_tab_menu_open = false;
+        let (has_wsl, resolved_distro, unavailable_msg) = {
+            let st = self.app_state.read(cx);
+            let available = terratty_pty::wsl_exe_path().is_some()
+                && (!st.wsl_distros.is_empty() || distro.is_some());
+            let resolved = distro
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .or_else(|| st.default_wsl_distro_name());
+            (
+                available,
+                resolved,
+                st.i18n.t("terminal.wsl_unavailable").to_string(),
+            )
+        };
+        if !has_wsl {
+            self.show_toast(unavailable_msg, cx);
+            return;
+        }
+        let term = cx.new(|cx| {
+            TerminalView::new_wsl_with_cwd(self.app_state.clone(), resolved_distro, cwd, window, cx)
+        });
         let title = term.read(cx).status_summary().0;
         self.spawn_terminal_tab(title, None, term, switch_to_tab, window, cx);
     }
@@ -1149,6 +1343,8 @@ impl WorkspaceView {
     ) {
         let tab_id = Uuid::new_v4();
         let elevated = term.read(cx).is_elevated();
+        let is_wsl = term.read(cx).is_wsl();
+        let wsl_distro = term.read(cx).wsl_distro();
         let dock_key = SharedString::from(format!("term_tab_{tab_id}"));
         let (dock_area, dock_skin) = DockSkin::dock_area(dock_key, Some(1), window, cx);
         dock_skin.set_panel_style(PanelStyle::TabBar, cx);
@@ -1167,6 +1363,8 @@ impl WorkspaceView {
             title,
             host_id,
             elevated,
+            is_wsl,
+            wsl_distro,
             split_axis: None,
             dock_area,
             _dock_skin: dock_skin,
@@ -1233,10 +1431,28 @@ impl WorkspaceView {
 
         let existing_live: Vec<Entity<TerminalView>> =
             tab.panes.iter().filter_map(WeakEntity::upgrade).collect();
-        let inherited_cwd = existing_live.last().and_then(|p| p.read(cx).current_cwd());
-        let new_term = cx.new(|cx| {
-            TerminalView::new_local_with_cwd(self.app_state.clone(), inherited_cwd, window, cx)
-        });
+        let (inherited_cwd, inherited_wsl_distro, inherited_is_wsl) = existing_live
+            .last()
+            .map(|p| {
+                let view = p.read(cx);
+                (view.current_cwd(), view.wsl_distro(), view.is_wsl())
+            })
+            .unwrap_or((None, None, false));
+        let new_term = if inherited_is_wsl {
+            cx.new(|cx| {
+                TerminalView::new_wsl_with_cwd(
+                    self.app_state.clone(),
+                    inherited_wsl_distro,
+                    inherited_cwd,
+                    window,
+                    cx,
+                )
+            })
+        } else {
+            cx.new(|cx| {
+                TerminalView::new_local_with_cwd(self.app_state.clone(), inherited_cwd, window, cx)
+            })
+        };
         tab.panes.push(new_term.downgrade());
         tab.split_axis = Some(if horizontal {
             SavedSplitAxis::Horizontal
@@ -1753,6 +1969,7 @@ impl WorkspaceView {
         match apply_staged_update_and_relaunch(&staged) {
             Ok(()) => {
                 self.persist_session_now(None, cx);
+                self.shutdown_ipc();
                 self.monitor_panel.update(cx, |m, _| m.stop_session());
                 self.app_state.read(cx).stop_all_forwards_blocking();
                 cx.quit();
@@ -2144,6 +2361,16 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        #[cfg(target_os = "windows")]
+        if cmd
+            && ks.modifiers.shift
+            && ks.key.eq_ignore_ascii_case("l")
+            && !self.app_state.read(cx).wsl_distros.is_empty()
+        {
+            self.open_wsl_terminal(None, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if cmd && ks.key.eq_ignore_ascii_case("t") {
             self.open_local_terminal(window, cx);
             cx.stop_propagation();
@@ -2210,7 +2437,15 @@ impl WorkspaceView {
         let quick_label = i18n.t("chrome.quick_connect").to_string();
         let scripts_label = i18n.t("chrome.panel_scripts").to_string();
         let admin_badge = i18n.t("terminal.admin_badge").to_string();
+        let wsl_badge = i18n.t("terminal.wsl_badge").to_string();
         let is_elevated = tab.elevated;
+        let is_wsl = tab.is_wsl;
+        let wsl_os = tab
+            .wsl_distro
+            .as_deref()
+            .map(infer_wsl_host_os)
+            .unwrap_or(HostOs::Linux);
+        let (wsl_badge_bg, wsl_badge_fg) = palette.tag_pair_hsla(TagColor::Sage);
         let scripts_open = self.term_scripts_drawer_open;
         let mod_key = if cfg!(target_os = "macos") {
             "Cmd"
@@ -2283,6 +2518,29 @@ impl WorkspaceView {
                             .text_color(rgb_hsla(palette.accent_text))
                             .child(Icon::new(IconName::Shield).w(px(11.0)).h(px(11.0)))
                             .child(SharedString::from(admin_badge))
+                    }))
+                    .children(is_wsl.then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(wsl_badge_bg)
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .text_color(wsl_badge_fg)
+                            .child(render_os_icon(
+                                wsl_os,
+                                IconName::SquareTerminal,
+                                11.0,
+                                wsl_badge_fg,
+                            ))
+                            .child(SharedString::from(wsl_badge))
                     }))
                     .children(cwd_label.map(|cwd| {
                         div()
@@ -2834,6 +3092,8 @@ impl WorkspaceView {
         let admin_label = i18n.t("chrome.new_admin_tab").to_string();
         #[cfg(target_os = "windows")]
         let admin_desc = i18n.t("chrome.new_tab_menu.admin_desc").to_string();
+        let wsl_default_badge = i18n.t("chrome.new_tab_menu.wsl_default_badge").to_string();
+        let wsl_distros = state.wsl_distros.clone();
         let hosts_section = i18n.t("chrome.new_tab_menu.hosts_section").to_string();
         let no_hosts_text = i18n.t("chrome.new_tab_menu.no_hosts").to_string();
         let no_match_text = i18n.t("chrome.new_tab_menu.no_match").to_string();
@@ -2887,6 +3147,7 @@ impl WorkspaceView {
         let (local_bg, local_fg) = palette.tag_pair_hsla(TagColor::Sand);
         #[cfg(target_os = "windows")]
         let (admin_bg, admin_fg) = palette.tag_pair_hsla(TagColor::Peach);
+        let (wsl_bg, wsl_fg) = palette.tag_pair_hsla(TagColor::Sage);
 
         let local_group = div()
             .px(px(6.0))
@@ -3038,6 +3299,87 @@ impl WorkspaceView {
                         .child(SharedString::from("Ctrl+Shift+T")),
                 ),
         );
+
+        let mut local_group = local_group;
+        for (idx, distro) in wsl_distros.iter().enumerate() {
+            let distro_name = distro.name.clone();
+            let os = infer_wsl_host_os(&distro_name);
+            let title = format!("WSL ({distro_name})");
+            let subtitle = if distro.is_default {
+                format!("WSL {} ({})", distro.version, wsl_default_badge)
+            } else {
+                format!("WSL {}", distro.version)
+            };
+            let show_shortcut = distro.is_default || idx == 0;
+            let distro_for_click = distro_name.clone();
+
+            local_group = local_group.child(
+                div()
+                    .id(("new-tab-item-wsl", idx))
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(RADIUS_MD))
+                    .hover(|s| s.bg(rgba_hsla(palette.bg_hover)))
+                    .active(|s| s.bg(rgba_hsla(palette.bg_press)))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_wsl_terminal(Some(distro_for_click.clone()), window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .flex_shrink_0()
+                            .rounded(px(RADIUS_SM))
+                            .bg(wsl_bg)
+                            .text_color(wsl_fg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(render_os_icon(os, IconName::SquareTerminal, 15.0, wsl_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_medium()
+                                    .text_color(rgb_hsla(palette.text_primary))
+                                    .truncate()
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .truncate()
+                                    .child(SharedString::from(subtitle)),
+                            ),
+                    )
+                    .children(show_shortcut.then(|| {
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .text_size(px(11.0))
+                            .text_color(rgb_hsla(palette.text_muted))
+                            .child(SharedString::from("Ctrl+Shift+L"))
+                    })),
+            );
+        }
 
         let mut hosts_list = div()
             .id("new-tab-menu-hosts-scroll")
@@ -3374,6 +3716,34 @@ impl Render for WorkspaceView {
 
         root
     }
+}
+
+#[cfg(target_os = "windows")]
+fn bring_window_to_front(window: &mut Window, cx: &mut App) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+    };
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    window.activate_window();
+    cx.activate(true);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn bring_window_to_front(window: &mut Window, cx: &mut App) {
+    window.activate_window();
+    cx.activate(true);
 }
 
 fn format_duplicated_tab_toast(fallback: &str, prefix: &str, cwd: Option<&str>) -> String {

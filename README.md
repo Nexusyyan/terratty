@@ -99,6 +99,26 @@ terratty/
     └── build-macos-app.sh
 ```
 
+## Launch Options & Shell Integration
+
+TerraTTY supports opening a new local or Administrator terminal tab directly in any target directory, seamlessly reusing an already-running window (or appending a new tab alongside restored session tabs on cold start):
+
+```bash
+# Open a new local terminal tab in a specific folder (reuses running window if open)
+terratty --cwd /path/to/project
+
+# Open an elevated Administrator terminal tab directly in a target folder (Windows UAC)
+terratty --admin --cwd "C:\Windows\System32\drivers\etc"
+
+# Open a WSL terminal tab in a target folder (default or named distro, Windows only)
+terratty --wsl --cwd /path/to/project
+terratty --wsl=Ubuntu --cwd ~/projects
+
+# Open a new local terminal tab in the caller's current directory, or force a separate window
+terratty --new-tab
+terratty --new-window --cwd /path/to/project
+```
+
 ## AI / MCP & CLI Integration
 
 TerraTTY ships a built-in local **MCP (Model Context Protocol)** server and **headless CLI** in the same binary so AI coding agents can write Quick Scripts, configure Port Forwards, and organize Hosts on your behalf — without ever reading OS Keychain passwords or executing commands behind your back.

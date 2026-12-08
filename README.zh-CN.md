@@ -92,6 +92,26 @@ terratty/
     └── build-macos-app.sh
 ```
 
+## 启动参数与右键菜单集成
+
+TerraTTY 支持通过启动参数直接在指定目录新开本地或管理员终端标签页；若主窗口已在运行，会自动通过本机单实例 IPC 将新标签页转发到现有窗口并前置聚焦，不会重复弹出第二个窗口或覆盖已恢复的旧标签页：
+
+```bash
+# 在指定目录新开本地终端标签页（若主窗口已运行则自动复用）
+terratty --cwd /path/to/project
+
+# 直接以管理员权限在目标目录新开提权终端标签页（Windows UAC）
+terratty --admin --cwd "C:\Windows\System32\drivers\etc"
+
+# 在目标目录新开 WSL 终端标签页（自动检测本机已安装发行版，可指定发行版名）
+terratty --wsl --cwd /path/to/project
+terratty --wsl=Ubuntu --cwd ~/projects
+
+# 在调用方当前工作目录新开标签页，或强制新开独立窗口
+terratty --new-tab
+terratty --new-window --cwd /path/to/project
+```
+
 ## AI / MCP 与 CLI 自动化接入
 
 TerraTTY 在同一原生二进制内内置了本地 **MCP（Model Context Protocol）** 服务与 **无界面 CLI**，让 AI 编程助手可以帮你编写快捷脚本、配置端口转发与整理主机列表——全程不读取系统钥匙串密码，也不会在后台私自执行远端命令。

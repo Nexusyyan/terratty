@@ -5,9 +5,12 @@
   "chrome.quick_connect_placeholder": "Search hosts, commands, or connect user@host...",
   "chrome.new_local_tab": "New Local Shell",
   "chrome.new_admin_tab": "New Admin Terminal",
+  "chrome.new_wsl_tab": "New WSL Terminal",
   "chrome.new_tab_menu.local_section": "Local Terminal",
   "chrome.new_tab_menu.local_desc": "Open default local shell",
   "chrome.new_tab_menu.admin_desc": "Run elevated shell (UAC)",
+  "chrome.new_tab_menu.wsl_desc": "Windows Subsystem for Linux",
+  "chrome.new_tab_menu.wsl_default_badge": "Default",
   "chrome.new_tab_menu.hosts_section": "SSH Hosts",
   "chrome.new_tab_menu.search_placeholder": "Filter saved hosts...",
   "chrome.new_tab_menu.no_hosts": "No SSH hosts saved yet",
@@ -35,6 +38,7 @@
   "hosts.new_host": "New Host",
   "hosts.terminal": "Terminal",
   "hosts.admin_terminal": "Admin",
+  "hosts.wsl_terminal": "WSL",
   "hosts.import_short": "Import",
   "hosts.section_title": "Hosts",
   "hosts.online_badge": "online",
@@ -389,5 +393,7 @@
   "common.edit": "Edit",
   "common.error": "Error",
   "common.ok": "OK",
-  "terminal.admin_badge": "Admin"
+  "terminal.admin_badge": "Admin",
+  "terminal.wsl_badge": "WSL",
+  "terminal.wsl_unavailable": "WSL is not installed on this machine."
 }

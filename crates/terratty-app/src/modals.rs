@@ -1335,6 +1335,7 @@ fn render_command_palette(
     let monitor_label = i18n.t("monitor.title").to_string();
     #[cfg(target_os = "windows")]
     let new_admin_label = i18n.t("chrome.new_admin_tab").to_string();
+    let wsl_distros = state.wsl_distros.clone();
     let mod_key = if cfg!(target_os = "macos") {
         "Cmd"
     } else {
@@ -1374,6 +1375,32 @@ fn render_command_palette(
             cx.listener(|this, _, window, cx| {
                 this.active_modal = None;
                 this.open_admin_local_terminal(window, cx);
+            }),
+        ));
+    }
+
+    for (idx, distro) in wsl_distros.iter().enumerate() {
+        let distro_name = distro.name.clone();
+        let distro_lower = distro_name.to_ascii_lowercase();
+        if !query.is_empty() && !distro_lower.contains(&query) && !"wsl".contains(&query) {
+            continue;
+        }
+        let secondary = if distro.is_default || idx == 0 {
+            format!("{mod_key}+Shift+L")
+        } else {
+            format!("WSL {}", distro.version)
+        };
+        let distro_for_click = distro_name.clone();
+        items = items.child(palette_row(
+            ("palette-new-wsl", idx),
+            IconName::SquareTerminal,
+            TagColor::Sage,
+            format!("WSL ({distro_name})"),
+            secondary,
+            palette,
+            cx.listener(move |this, _, window, cx| {
+                this.active_modal = None;
+                this.open_wsl_terminal(Some(distro_for_click.clone()), window, cx);
             }),
         ));
     }

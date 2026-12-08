@@ -9,7 +9,7 @@ use gpui_kit::{
 use terratty_core::{HostOs, HostProfile, TagColor};
 
 use crate::assets::{brand_logo_image, render_os_icon};
-use crate::state::KnownHostSource;
+use crate::state::{KnownHostSource, infer_wsl_host_os};
 use crate::theme::{
     FONT_BASE, FONT_LG, FONT_MD, FONT_SM, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL,
     RADIUS_SM, RADIUS_XS, SIDEBAR_WIDTH, WarmPalette, rgb_hsla, rgba_hsla,
@@ -317,6 +317,13 @@ fn render_hosts_home(
     let terminal_label = i18n.t("hosts.terminal").to_string();
     #[cfg(target_os = "windows")]
     let admin_terminal_label = i18n.t("hosts.admin_terminal").to_string();
+    let has_wsl = !state.wsl_distros.is_empty();
+    let wsl_terminal_label = i18n.t("hosts.wsl_terminal").to_string();
+    let default_wsl_os = state
+        .default_wsl_distro_name()
+        .as_deref()
+        .map(infer_wsl_host_os)
+        .unwrap_or(HostOs::Linux);
     let all_hosts_label = i18n.t("sidebar.all_hosts").to_string();
     let section_title = i18n.t("hosts.section_title").to_string();
     let count_suffix = i18n.t("hosts.count_suffix").to_string();
@@ -496,6 +503,39 @@ fn render_hosts_home(
                 }))
                 .child(Icon::new(IconName::Shield).w(px(15.0)).h(px(15.0)))
                 .child(SharedString::from(admin_terminal_label)),
+        );
+    }
+
+    if has_wsl {
+        let (wsl_bg, wsl_fg) = palette.tag_pair_hsla(TagColor::Sage);
+        toolbar = toolbar.child(
+            div()
+                .id("hosts-open-wsl-terminal-btn")
+                .cursor_pointer()
+                .h(px(36.0))
+                .px(px(13.0))
+                .rounded(px(RADIUS_MD))
+                .bg(wsl_bg)
+                .border_1()
+                .border_color(rgba_hsla(palette.border_control))
+                .shadow(palette.card_shadow())
+                .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(13.5))
+                .font_medium()
+                .text_color(wsl_fg)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_wsl_terminal(None, window, cx);
+                }))
+                .child(render_os_icon(
+                    default_wsl_os,
+                    IconName::SquareTerminal,
+                    15.0,
+                    wsl_fg,
+                ))
+                .child(SharedString::from(wsl_terminal_label)),
         );
     }
 

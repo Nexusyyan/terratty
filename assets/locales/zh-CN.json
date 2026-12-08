@@ -5,9 +5,12 @@
   "chrome.quick_connect_placeholder": "搜索主机、命令，或输入 user@host 连接...",
   "chrome.new_local_tab": "新建本地终端",
   "chrome.new_admin_tab": "新建管理员终端",
+  "chrome.new_wsl_tab": "新建 WSL 终端",
   "chrome.new_tab_menu.local_section": "本地终端",
   "chrome.new_tab_menu.local_desc": "打开默认本地终端",
   "chrome.new_tab_menu.admin_desc": "以管理员权限运行 (UAC)",
+  "chrome.new_tab_menu.wsl_desc": "Windows Linux 子系统终端",
+  "chrome.new_tab_menu.wsl_default_badge": "默认",
   "chrome.new_tab_menu.hosts_section": "SSH 主机",
   "chrome.new_tab_menu.search_placeholder": "筛选已保存主机...",
   "chrome.new_tab_menu.no_hosts": "暂未保存 SSH 主机",
@@ -35,6 +38,7 @@
   "hosts.new_host": "新建主机",
   "hosts.terminal": "终端",
   "hosts.admin_terminal": "管理员终端",
+  "hosts.wsl_terminal": "WSL",
   "hosts.import_short": "导入",
   "hosts.section_title": "主机",
   "hosts.online_badge": "个在线",
@@ -389,5 +393,7 @@
   "common.edit": "编辑",
   "common.error": "错误",
   "common.ok": "确定",
-  "terminal.admin_badge": "管理员"
+  "terminal.admin_badge": "管理员",
+  "terminal.wsl_badge": "WSL",
+  "terminal.wsl_unavailable": "当前机器未检测到可用的 WSL 发行版。"
 }

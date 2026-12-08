@@ -9,9 +9,10 @@ use gpui_kit::{
     App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
-use terratty_core::Locale;
+use terratty_core::{HostOs, Locale, TagColor};
 
-use crate::state::UpdateStatus;
+use crate::assets::render_os_icon;
+use crate::state::{UpdateStatus, infer_wsl_host_os};
 use crate::theme::{
     FONT_SM, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, WarmPalette, rgb_hsla, rgba_hsla,
 };
@@ -113,6 +114,13 @@ pub fn render_titlebar(
         let is_active = active_tab == TopTab::Terminal(tab_id);
         let is_ssh = tab.host_id.is_some();
         let is_elevated = tab.elevated;
+        let is_wsl = tab.is_wsl;
+        let wsl_os = tab
+            .wsl_distro
+            .as_deref()
+            .map(infer_wsl_host_os)
+            .unwrap_or(HostOs::Linux);
+        let (_, wsl_icon_fg) = palette.tag_pair_hsla(TagColor::Sage);
         let is_live = tab
             .panes
             .iter()
@@ -138,7 +146,9 @@ pub fn render_titlebar(
             .id(("top-tab-term", tab_id.as_u128() as usize))
             .cursor_pointer()
             .h(px(30.0))
+            .min_w(px(68.0))
             .max_w(px(210.0))
+            .overflow_hidden()
             .pl(px(10.0))
             .pr(px(6.0))
             .rounded(px(RADIUS_SM))
@@ -171,7 +181,11 @@ pub fn render_titlebar(
                 Icon::new(IconName::Shield)
                     .w(px(14.0))
                     .h(px(14.0))
+                    .flex_shrink_0()
                     .text_color(rgb_hsla(palette.accent_text))
+                    .into_any_element()
+            } else if is_wsl {
+                render_os_icon(wsl_os, IconName::SquareTerminal, 14.0, wsl_icon_fg)
             } else {
                 Icon::new(if is_ssh {
                     IconName::Server
@@ -180,6 +194,8 @@ pub fn render_titlebar(
                 })
                 .w(px(14.0))
                 .h(px(14.0))
+                .flex_shrink_0()
+                .into_any_element()
             })
             .child(
                 div()
@@ -601,6 +617,7 @@ fn render_windows_caption_controls(
                 .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.persist_session_now(Some(window), cx);
+                    this.shutdown_ipc();
                     window.remove_window();
                 }))
                 .child(Icon::new(IconName::WindowClose).w(px(14.0)).h(px(14.0))),

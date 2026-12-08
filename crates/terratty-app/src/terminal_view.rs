@@ -26,7 +26,9 @@ use gpui_kit::{
 use terratty_core::{HostProfile, SharedRuntime};
 #[cfg(target_os = "windows")]
 use terratty_pty::ElevatedPty;
-use terratty_pty::{LocalPty, PtyConfig, PtyEvent, is_current_process_elevated};
+use terratty_pty::{
+    LocalPty, PtyConfig, PtyEvent, build_wsl_pty_config, is_current_process_elevated,
+};
 use terratty_ssh::{SessionEvent, SshSession, SshShellEvent, SshShellWriter};
 use terratty_term::{
     CursorKind, DEFAULT_SCROLLBACK_LINES, FrameCoalescer, KeyInput, Modifiers as TermModifiers,
@@ -79,6 +81,7 @@ pub enum TerminalViewEvent {
 #[derive(Debug, Clone)]
 pub enum TerminalSessionKind {
     Local { shell: String, elevated: bool },
+    Wsl { distro: Option<String> },
     Ssh { host: Box<HostProfile> },
 }
 
@@ -424,6 +427,7 @@ impl Default for CellMetrics {
 #[derive(Debug, Clone)]
 pub enum TerminalDuplicateTarget {
     Local { elevated: bool },
+    Wsl { distro: Option<String> },
     Ssh { host: Box<HostProfile> },
 }
 
@@ -462,6 +466,19 @@ impl TerminalView {
         matches!(self.kind, TerminalSessionKind::Local { elevated: true, .. })
     }
 
+    /// Returns `true` when this terminal session runs inside Windows Subsystem for Linux (WSL).
+    pub fn is_wsl(&self) -> bool {
+        matches!(self.kind, TerminalSessionKind::Wsl { .. })
+    }
+
+    /// Optional WSL distribution name if this terminal pane runs inside WSL.
+    pub fn wsl_distro(&self) -> Option<String> {
+        match &self.kind {
+            TerminalSessionKind::Wsl { distro } => distro.clone(),
+            _ => None,
+        }
+    }
+
     /// Best-effort current working directory of this terminal pane:
     /// 1. Explicit live OSC 7 / 9;9 / 777;cwd emitted by the shell,
     /// 2. Live OS child-process CWD query for local Unix PTYs,
@@ -494,6 +511,9 @@ impl TerminalView {
             TerminalSessionKind::Local { elevated, .. } => TerminalDuplicateTarget::Local {
                 elevated: *elevated,
             },
+            TerminalSessionKind::Wsl { distro } => TerminalDuplicateTarget::Wsl {
+                distro: distro.clone(),
+            },
             TerminalSessionKind::Ssh { host } => {
                 TerminalDuplicateTarget::Ssh { host: host.clone() }
             }
@@ -509,6 +529,10 @@ impl TerminalView {
                 elevated: *elevated,
                 cwd,
             },
+            TerminalSessionKind::Wsl { distro } => SavedTerminalPane::Wsl {
+                distro: distro.clone(),
+                cwd,
+            },
             TerminalSessionKind::Ssh { host } => SavedTerminalPane::Ssh {
                 host_id: host.id,
                 cwd,
@@ -518,6 +542,20 @@ impl TerminalView {
 
     fn validated_local_cwd(&self) -> Option<std::path::PathBuf> {
         resolve_local_cwd_candidate(self.initial_cwd.as_deref()?)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn validated_elevated_local_cwd(&self) -> Option<std::path::PathBuf> {
+        let raw = self.initial_cwd.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(raw);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => Some(path),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Some(path),
+            _ => None,
+        }
     }
 
     /// Compact read-only status summary `(label, (cols, rows), is_live)` for the workspace status bar.
@@ -541,6 +579,10 @@ impl TerminalView {
                     format!("Local ({short})")
                 }
             }
+            TerminalSessionKind::Wsl { distro } => match distro {
+                Some(name) if !name.trim().is_empty() => format!("WSL ({name})"),
+                _ => "WSL".to_string(),
+            },
             TerminalSessionKind::Ssh { host } => {
                 format!("SSH {}@{}", host.username, host.hostname)
             }
@@ -548,16 +590,7 @@ impl TerminalView {
         (label, dims, is_live)
     }
 
-    /// Spawn a new interactive local shell terminal pane via `terratty_pty::LocalPty`.
-    pub fn new_local(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_local_with_elevation(app_state, false, None, window, cx)
-    }
-
-    /// Spawn a local shell terminal pane restored to an optional working directory.
+    /// Spawn a local shell terminal pane with an optional initial working directory.
     pub fn new_local_with_cwd(
         app_state: Entity<AppState>,
         cwd: Option<String>,
@@ -567,17 +600,7 @@ impl TerminalView {
         Self::new_local_with_elevation(app_state, false, cwd, window, cx)
     }
 
-    /// Spawn a new Administrator (Windows UAC elevated) or root (`sudo`) local shell pane.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn new_local_admin(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_local_with_elevation(app_state, true, None, window, cx)
-    }
-
-    /// Spawn an elevated local shell terminal pane restored to an optional working directory.
+    /// Spawn an elevated local shell terminal pane with an optional initial working directory.
     pub fn new_local_admin_with_cwd(
         app_state: Entity<AppState>,
         cwd: Option<String>,
@@ -585,6 +608,97 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::new_local_with_elevation(app_state, true, cwd, window, cx)
+    }
+
+    /// Spawn a Windows Subsystem for Linux (WSL) terminal pane with an optional distribution
+    /// name and initial working directory (Windows path, UNC WSL path, or Linux POSIX path).
+    pub fn new_wsl_with_cwd(
+        app_state: Entity<AppState>,
+        distro: Option<String>,
+        initial_cwd: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scrollback = app_state.read(cx).settings.scrollback_lines as usize;
+        let scrollback = if scrollback == 0 {
+            DEFAULT_SCROLLBACK_LINES
+        } else {
+            scrollback
+        };
+        let mut engine_inner = TerminalEngine::new(80, 24, scrollback);
+        engine_inner.set_initial_cwd(initial_cwd.clone());
+        let engine = Arc::new(Mutex::new(engine_inner));
+        let focus_handle = cx.focus_handle();
+        let search_input = cx.new(|cx| {
+            let ph = app_state
+                .read(cx)
+                .i18n
+                .t("terminal.search_placeholder")
+                .to_string();
+            InputState::new(window, cx).placeholder(ph)
+        });
+
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    if let Ok(mut eng) = this.engine.lock() {
+                        eng.search(&query);
+                    }
+                    cx.notify();
+                } else if matches!(event, InputEvent::PressEnter { .. }) {
+                    if let Ok(mut eng) = this.engine.lock() {
+                        eng.next_match();
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let clean_distro = distro
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        let title = match &clean_distro {
+            Some(name) => format!("WSL ({name})"),
+            None => "WSL".to_string(),
+        };
+
+        let mut view = Self {
+            id: Uuid::new_v4(),
+            kind: TerminalSessionKind::Wsl {
+                distro: clean_distro,
+            },
+            title,
+            app_state,
+            engine,
+            backend: TerminalBackend::Disconnected,
+            focus_handle,
+            active: true,
+            cursor_blink_on: true,
+            marked_text: String::new(),
+            search_open: false,
+            search_input,
+            cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            selection_dragging: false,
+            closed: Arc::new(AtomicBool::new(false)),
+            exited_banner: None,
+            initial_cwd,
+            pending_ssh_restore_cwd: None,
+            cached_font_request: String::new(),
+            cached_resolved_font: None,
+            cached_font_fallbacks: None,
+            _reader_task: None,
+            _blink_task: None,
+            _subscriptions: vec![search_sub],
+        };
+
+        view.attach_focus_observers(window, cx);
+        view.start_wsl_shell(cx);
+        view.sync_cursor_blink(window, cx);
+        view
     }
 
     fn new_local_with_elevation(
@@ -896,6 +1010,9 @@ impl TerminalView {
                     self.start_local_shell(cx);
                 }
             }
+            TerminalSessionKind::Wsl { .. } => {
+                self.start_wsl_shell(cx);
+            }
             TerminalSessionKind::Ssh { .. } => {
                 self.start_ssh_session(true, cx);
             }
@@ -910,7 +1027,7 @@ impl TerminalView {
             let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
             let shell = match &self.kind {
                 TerminalSessionKind::Local { shell, .. } => Some(shell.clone()),
-                TerminalSessionKind::Ssh { .. } => None,
+                TerminalSessionKind::Wsl { .. } | TerminalSessionKind::Ssh { .. } => None,
             };
             let current_exe = match std::env::current_exe() {
                 Ok(path) => path,
@@ -931,7 +1048,7 @@ impl TerminalView {
 
             let config = PtyConfig {
                 shell,
-                cwd: self.validated_local_cwd(),
+                cwd: self.validated_elevated_local_cwd(),
                 cols: cols as u16,
                 rows: rows as u16,
                 ..PtyConfig::default()
@@ -1106,7 +1223,7 @@ impl TerminalView {
         let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
         let shell = match &self.kind {
             TerminalSessionKind::Local { shell, .. } => Some(shell.clone()),
-            TerminalSessionKind::Ssh { .. } => None,
+            TerminalSessionKind::Wsl { .. } | TerminalSessionKind::Ssh { .. } => None,
         };
 
         // Launch macOS login shell (`-l`) so `.app` bundles inherit Homebrew & user PATH
@@ -1132,126 +1249,7 @@ impl TerminalView {
         };
 
         match LocalPty::spawn(config) {
-            Ok((pty, mut rx)) => {
-                let pty = Arc::new(pty);
-                self.backend = TerminalBackend::Local(Arc::clone(&pty));
-                self.exited_banner = None;
-                self.closed.store(false, Ordering::Release);
-
-                let engine = Arc::clone(&self.engine);
-                let closed = Arc::clone(&self.closed);
-                let pty_for_replies = Arc::clone(&pty);
-
-                // Event-driven reader awaiting `tokio::sync::mpsc::Receiver::recv()` directly
-                // (zero idle wakeups) with 4ms-8ms `FrameCoalescer` burst batching.
-                let task = cx.spawn(async move |this, cx| {
-                    let mut coalescer = FrameCoalescer::default();
-                    let mut exited_reason: Option<String> = None;
-
-                    loop {
-                        if closed.load(Ordering::Acquire) {
-                            break;
-                        }
-
-                        let mut disconnected = false;
-                        if coalescer.is_empty() {
-                            match rx.recv().await {
-                                Some(PtyEvent::Output(bytes)) => {
-                                    let _ = coalescer.push(&bytes);
-                                }
-                                Some(PtyEvent::Exit(code)) => {
-                                    exited_reason = Some(match code {
-                                        Some(c) => format!("Process exited (status {c})"),
-                                        None => "Process exited".to_string(),
-                                    });
-                                    disconnected = true;
-                                }
-                                Some(PtyEvent::Error(err)) => {
-                                    exited_reason = Some(format!("PTY error: {err}"));
-                                    disconnected = true;
-                                }
-                                None => {
-                                    disconnected = true;
-                                }
-                            }
-                        }
-
-                        if !disconnected {
-                            // Short 4ms coalescing window for rapid bursts before flushing frame.
-                            cx.background_executor()
-                                .timer(Duration::from_millis(4))
-                                .await;
-                            loop {
-                                match rx.try_recv() {
-                                    Ok(PtyEvent::Output(bytes)) => {
-                                        if coalescer.push(&bytes) {
-                                            break;
-                                        }
-                                    }
-                                    Ok(PtyEvent::Exit(code)) => {
-                                        exited_reason = Some(match code {
-                                            Some(c) => format!("Process exited (status {c})"),
-                                            None => "Process exited".to_string(),
-                                        });
-                                        disconnected = true;
-                                        break;
-                                    }
-                                    Ok(PtyEvent::Error(err)) => {
-                                        exited_reason = Some(format!("PTY error: {err}"));
-                                        disconnected = true;
-                                        break;
-                                    }
-                                    Err(mpsc::error::TryRecvError::Empty) => break,
-                                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                                        disconnected = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(batch) = coalescer.take_batch(true) {
-                            let (pty_writes, clipboards) = {
-                                if let Ok(mut eng) = engine.lock() {
-                                    eng.feed_bytes(&batch);
-                                    (eng.drain_pty_writes(), eng.drain_clipboard_stores())
-                                } else {
-                                    (Vec::new(), Vec::new())
-                                }
-                            };
-                            for reply in pty_writes {
-                                let _ = pty_for_replies.write(&reply);
-                            }
-
-                            let keep_going = this
-                                .update(cx, |view, cx| {
-                                    for clip in clipboards {
-                                        crate::clipboard::write_text(clip, cx);
-                                    }
-                                    if view.active {
-                                        cx.notify();
-                                    }
-                                })
-                                .is_ok();
-                            if !keep_going {
-                                break;
-                            }
-                        }
-
-                        if disconnected {
-                            let reason =
-                                exited_reason.unwrap_or_else(|| "Shell session ended".to_string());
-                            let _ = this.update(cx, |view, cx| {
-                                view.exited_banner = Some(reason);
-                                view.backend = TerminalBackend::Disconnected;
-                                cx.notify();
-                            });
-                            break;
-                        }
-                    }
-                });
-                self._reader_task = Some(task);
-            }
+            Ok((pty, rx)) => self.attach_local_pty_reader(pty, rx, cx),
             Err(err) => {
                 let reason = format!("Failed to spawn local shell: {err}");
                 self.exited_banner = Some(reason);
@@ -1260,10 +1258,157 @@ impl TerminalView {
         }
     }
 
+    fn start_wsl_shell(&mut self, cx: &mut Context<Self>) {
+        let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
+        let distro = match &self.kind {
+            TerminalSessionKind::Wsl { distro } => distro.clone(),
+            _ => return,
+        };
+        let config = build_wsl_pty_config(
+            distro.as_deref(),
+            self.initial_cwd.as_deref(),
+            cols as u16,
+            rows as u16,
+        );
+        match LocalPty::spawn(config) {
+            Ok((pty, rx)) => self.attach_local_pty_reader(pty, rx, cx),
+            Err(err) => {
+                let reason = format!("Failed to spawn WSL shell: {err}");
+                self.exited_banner = Some(reason);
+                self.backend = TerminalBackend::Disconnected;
+            }
+        }
+    }
+
+    fn attach_local_pty_reader(
+        &mut self,
+        pty: LocalPty,
+        mut rx: mpsc::Receiver<PtyEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let pty = Arc::new(pty);
+        self.backend = TerminalBackend::Local(Arc::clone(&pty));
+        self.exited_banner = None;
+        self.closed.store(false, Ordering::Release);
+
+        let engine = Arc::clone(&self.engine);
+        let closed = Arc::clone(&self.closed);
+        let pty_for_replies = Arc::clone(&pty);
+
+        // Event-driven reader awaiting `tokio::sync::mpsc::Receiver::recv()` directly
+        // (zero idle wakeups) with 4ms-8ms `FrameCoalescer` burst batching.
+        let task = cx.spawn(async move |this, cx| {
+            let mut coalescer = FrameCoalescer::default();
+            let mut exited_reason: Option<String> = None;
+
+            loop {
+                if closed.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let mut disconnected = false;
+                if coalescer.is_empty() {
+                    match rx.recv().await {
+                        Some(PtyEvent::Output(bytes)) => {
+                            let _ = coalescer.push(&bytes);
+                        }
+                        Some(PtyEvent::Exit(code)) => {
+                            exited_reason = Some(match code {
+                                Some(c) => format!("Process exited (status {c})"),
+                                None => "Process exited".to_string(),
+                            });
+                            disconnected = true;
+                        }
+                        Some(PtyEvent::Error(err)) => {
+                            exited_reason = Some(format!("PTY error: {err}"));
+                            disconnected = true;
+                        }
+                        None => {
+                            disconnected = true;
+                        }
+                    }
+                }
+
+                if !disconnected {
+                    // Short 4ms coalescing window for rapid bursts before flushing frame.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(4))
+                        .await;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(PtyEvent::Output(bytes)) => {
+                                if coalescer.push(&bytes) {
+                                    break;
+                                }
+                            }
+                            Ok(PtyEvent::Exit(code)) => {
+                                exited_reason = Some(match code {
+                                    Some(c) => format!("Process exited (status {c})"),
+                                    None => "Process exited".to_string(),
+                                });
+                                disconnected = true;
+                                break;
+                            }
+                            Ok(PtyEvent::Error(err)) => {
+                                exited_reason = Some(format!("PTY error: {err}"));
+                                disconnected = true;
+                                break;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(batch) = coalescer.take_batch(true) {
+                    let (pty_writes, clipboards) = {
+                        if let Ok(mut eng) = engine.lock() {
+                            eng.feed_bytes(&batch);
+                            (eng.drain_pty_writes(), eng.drain_clipboard_stores())
+                        } else {
+                            (Vec::new(), Vec::new())
+                        }
+                    };
+                    for reply in pty_writes {
+                        let _ = pty_for_replies.write(&reply);
+                    }
+
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            for clip in clipboards {
+                                crate::clipboard::write_text(clip, cx);
+                            }
+                            if view.active {
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !keep_going {
+                        break;
+                    }
+                }
+
+                if disconnected {
+                    let reason = exited_reason.unwrap_or_else(|| "Shell session ended".to_string());
+                    let _ = this.update(cx, |view, cx| {
+                        view.exited_banner = Some(reason);
+                        view.backend = TerminalBackend::Disconnected;
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        });
+        self._reader_task = Some(task);
+    }
+
     fn start_ssh_session(&mut self, force_new_session: bool, cx: &mut Context<Self>) {
         let host = match &self.kind {
             TerminalSessionKind::Ssh { host } => (**host).clone(),
-            TerminalSessionKind::Local { .. } => return,
+            TerminalSessionKind::Local { .. } | TerminalSessionKind::Wsl { .. } => return,
         };
         let host_id = host.id;
         let endpoint = host.endpoint_display();
@@ -1846,10 +1991,12 @@ impl TerminalView {
         if primary_cmd
             && (ks.key.eq_ignore_ascii_case("k")
                 || ks.key.eq_ignore_ascii_case("s")
-                || (cfg!(target_os = "windows") && ks.key.eq_ignore_ascii_case("t")))
+                || (cfg!(target_os = "windows")
+                    && (ks.key.eq_ignore_ascii_case("t") || ks.key.eq_ignore_ascii_case("l"))))
         {
             // Let WorkspaceView handle Command Palette (Cmd/Ctrl+Shift+K),
-            // Quick Scripts drawer (Cmd/Ctrl+Shift+S), and Windows Admin Terminal (Ctrl+Shift+T).
+            // Quick Scripts drawer (Cmd/Ctrl+Shift+S), Windows Admin Terminal (Ctrl+Shift+T),
+            // and Windows WSL Terminal (Ctrl+Shift+L).
             return;
         }
         if ks.modifiers.platform {
