@@ -343,7 +343,7 @@ pub fn run_elevated_pty_helper(spec_path: &Path) -> PtyResult<()> {
     let pty_cfg = PtyConfig {
         shell: spec.shell,
         args: spec.args,
-        cwd: spec.cwd,
+        cwd: spec.cwd.filter(|p| p.is_dir()),
         cols: spec.cols,
         rows: spec.rows,
         ..PtyConfig::default()
@@ -795,6 +795,64 @@ mod tests {
         assert_eq!(pty.size(), (110, 34));
 
         pty.kill().expect("kill bridge");
+    }
+
+    #[test]
+    fn elevated_bridge_preserves_requested_working_directory() {
+        let target_dir = std::env::temp_dir().join(format!("terratty-elev-cwd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&target_dir).expect("create target dir");
+        let dir_leaf = target_dir
+            .file_name()
+            .expect("leaf name")
+            .to_string_lossy()
+            .into_owned();
+
+        #[cfg(windows)]
+        let config = PtyConfig {
+            shell: Some("cmd.exe".to_string()),
+            cwd: Some(target_dir.clone()),
+            cols: 100,
+            rows: 24,
+            ..PtyConfig::default()
+        };
+        #[cfg(unix)]
+        let config = PtyConfig {
+            shell: Some("/bin/sh".to_string()),
+            cwd: Some(target_dir.clone()),
+            cols: 100,
+            rows: 24,
+            ..PtyConfig::default()
+        };
+
+        let (pty, mut rx) =
+            ElevatedPty::spawn_with_launcher(config, Duration::from_secs(10), |spec_path| {
+                let spec_owned = spec_path.to_path_buf();
+                thread::spawn(move || {
+                    let _ = run_elevated_pty_helper(&spec_owned);
+                });
+                Ok(())
+            })
+            .expect("spawn elevated bridge with cwd");
+
+        let _ = collect_until(
+            &pty,
+            &mut rx,
+            "TT_ELEV_CWD_WAIT",
+            Duration::from_millis(250),
+        );
+        #[cfg(windows)]
+        pty.write(b"cd\r\n").expect("write cd");
+        #[cfg(unix)]
+        pty.write(b"pwd\r\n").expect("write pwd");
+
+        let output = collect_until(&pty, &mut rx, &dir_leaf, Duration::from_secs(10));
+        assert!(
+            output.contains(&dir_leaf),
+            "expected elevated shell CWD to contain {dir_leaf:?}, got: {output:?}"
+        );
+
+        pty.kill().expect("kill bridge");
+        let _ = std::fs::remove_dir_all(&target_dir);
     }
 
     #[test]

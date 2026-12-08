@@ -1,4 +1,5 @@
 mod elevated;
+mod wsl;
 
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -14,6 +15,9 @@ pub use elevated::{
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
 use tokio::sync::mpsc;
+pub use wsl::{
+    WslDistro, build_wsl_pty_config, detect_wsl_distros, is_ignored_wsl_distro, wsl_exe_path,
+};
 
 /// Default bounded output channel capacity (in read chunks) for backpressure.
 pub const DEFAULT_OUTPUT_CHANNEL_CAPACITY: usize = 64;
@@ -563,6 +567,58 @@ mod tests {
         assert_eq!(observed.as_deref(), Some(canonical_target.as_path()));
 
         let _ = pty.kill();
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn spawns_real_shell_in_requested_working_directory() {
+        let target_dir =
+            std::env::temp_dir().join(format!("terratty pty cwd {}", std::process::id()));
+        std::fs::create_dir_all(&target_dir).expect("create temp target dir");
+        let dir_leaf = target_dir
+            .file_name()
+            .expect("leaf name")
+            .to_string_lossy()
+            .into_owned();
+
+        #[cfg(unix)]
+        let config = PtyConfig {
+            shell: Some("/bin/sh".to_string()),
+            cwd: Some(target_dir.clone()),
+            cols: 100,
+            rows: 24,
+            ..PtyConfig::default()
+        };
+
+        #[cfg(windows)]
+        let config = PtyConfig {
+            shell: Some("cmd.exe".to_string()),
+            cwd: Some(target_dir.clone()),
+            cols: 100,
+            rows: 24,
+            ..PtyConfig::default()
+        };
+
+        let (pty, mut rx) = LocalPty::spawn(config).expect("spawn shell in cwd");
+        let _ = collect_until_contains(
+            &pty,
+            &mut rx,
+            "TT_CWD_INIT_WAIT",
+            Duration::from_millis(250),
+        );
+
+        #[cfg(unix)]
+        pty.write(b"pwd\r\n").expect("write pwd");
+        #[cfg(windows)]
+        pty.write(b"cd\r\n").expect("write cd");
+
+        let output = collect_until_contains(&pty, &mut rx, &dir_leaf, Duration::from_secs(10));
+        assert!(
+            output.contains(&dir_leaf) || strip_ansi_csi(&output).contains(&dir_leaf),
+            "expected spawned shell CWD to contain {dir_leaf:?}, got: {output:?}"
+        );
+
+        pty.kill().expect("kill pty");
         let _ = std::fs::remove_dir_all(&target_dir);
     }
 
