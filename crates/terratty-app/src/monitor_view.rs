@@ -17,6 +17,7 @@ use terratty_ssh::SshSession;
 use uuid::Uuid;
 
 use crate::assets::render_os_icon;
+use crate::ssh_progress::SshAttemptOrigin;
 use crate::state::AppState;
 use crate::theme::{
     RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla,
@@ -152,12 +153,11 @@ impl MonitorPanel {
             return;
         }
 
-        let (existing, host_opt, cfg_opt) = {
+        let (existing, host_opt, ssh_progress) = {
             let st = self.app_state.read(cx);
             let existing = st.get_live_ssh_session(host_id);
             let host = st.hosts.iter().find(|h| h.id == host_id).cloned();
-            let cfg = host.as_ref().map(|h| st.build_ssh_connect_config(h));
-            (existing, host, cfg)
+            (existing, host, st.ssh_progress.clone())
         };
 
         let Some(host) = host_opt else {
@@ -172,9 +172,16 @@ impl MonitorPanel {
             return;
         }
 
-        let Some(cfg) = cfg_opt else {
-            return;
-        };
+        let attempt_id = ssh_progress.begin_attempt(
+            &host,
+            SshAttemptOrigin::Monitor,
+            terratty_ssh::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            false,
+        );
+        let cfg = self
+            .app_state
+            .read(cx)
+            .build_ssh_connect_config_with_progress(&host, attempt_id);
 
         self.stop_session();
         self.connecting_host_id = Some(host_id);
@@ -182,15 +189,41 @@ impl MonitorPanel {
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        SharedRuntime::global().spawn(async move {
+        let progress_for_task = ssh_progress.clone();
+        let join_handle = SharedRuntime::global().spawn(async move {
             let res = SshSession::connect(cfg).await;
+            match &res {
+                Ok(session) => {
+                    progress_for_task.mark_connected(
+                        attempt_id,
+                        Some(session.auth_method()),
+                        "SSH session connected for host monitor",
+                    );
+                }
+                Err(err) => {
+                    progress_for_task.mark_failed(attempt_id, format!("SSH connect failed: {err}"));
+                }
+            }
             let _ = tx.send(res);
         });
+        let abort_handle = join_handle.abort_handle();
+        ssh_progress.register_cancel_hook(attempt_id, Arc::new(move || abort_handle.abort()));
 
         let app_state = self.app_state.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(outcome) = rx.await else {
-                return;
+            let outcome = match rx.await {
+                Ok(res) => res,
+                Err(_) => {
+                    let _ = this.update_in(cx, |panel, _window, cx| {
+                        if panel.connecting_host_id == Some(host_id) {
+                            panel.connecting_host_id = None;
+                            panel.connecting_host_name = None;
+                            panel.connect_error = Some("SSH connection cancelled".to_string());
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
             };
             let _ = this.update_in(cx, |panel, _window, cx| {
                 // Ignore stale connection results if the user switched to another host while dialing.

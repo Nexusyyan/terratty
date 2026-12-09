@@ -24,6 +24,7 @@ use terratty_sftp::{
 use terratty_ssh::SshSession;
 use uuid::Uuid;
 
+use crate::ssh_progress::SshAttemptOrigin;
 use crate::state::AppState;
 use crate::theme::{
     RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, WarmPalette, rgb_hsla,
@@ -608,14 +609,13 @@ impl SftpPanel {
 
     /// Connect SFTP to a specific vault host (reusing live multiplexed SSH session or dialing).
     pub fn connect_host(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let (existing, host_opt, cfg_opt) = {
+        let (existing, host_opt, ssh_progress) = {
             let st = self.app_state.read(cx);
             let existing = st
                 .get_live_ssh_session(host_id)
                 .filter(SshSession::is_connected);
             let host = st.hosts.iter().find(|h| h.id == host_id).cloned();
-            let cfg = host.as_ref().map(|h| st.build_ssh_connect_config(h));
-            (existing, host, cfg)
+            (existing, host, st.ssh_progress.clone())
         };
 
         let Some(host) = host_opt else {
@@ -624,12 +624,26 @@ impl SftpPanel {
         let label = host.name.clone();
 
         if let Some(session) = existing {
+            let attempt_id = ssh_progress.begin_attempt(&host, SshAttemptOrigin::Sftp, 15, true);
+            ssh_progress.mark_connected(
+                attempt_id,
+                Some(session.auth_method()),
+                "Reused live multiplexed SSH session for SFTP",
+            );
             self.attach_sftp_session(host_id, label, session, window, cx);
             return;
         }
-        let Some(cfg) = cfg_opt else {
-            return;
-        };
+
+        let attempt_id = ssh_progress.begin_attempt(
+            &host,
+            SshAttemptOrigin::Sftp,
+            terratty_ssh::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            false,
+        );
+        let cfg = self
+            .app_state
+            .read(cx)
+            .build_ssh_connect_config_with_progress(&host, attempt_id);
 
         let (generation, switching_host) = self.session_tracker.begin_dial(host_id);
         if switching_host {
@@ -640,15 +654,43 @@ impl SftpPanel {
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        SharedRuntime::global().spawn(async move {
+        let progress_for_task = ssh_progress.clone();
+        let join_handle = SharedRuntime::global().spawn(async move {
             let res = SshSession::connect(cfg).await;
+            match &res {
+                Ok(session) => {
+                    progress_for_task.mark_connected(
+                        attempt_id,
+                        Some(session.auth_method()),
+                        "SSH session ready; attaching SFTP v3 subsystem",
+                    );
+                }
+                Err(err) => {
+                    progress_for_task.mark_failed(attempt_id, format!("SSH connect failed: {err}"));
+                }
+            }
             let _ = tx.send(res);
         });
+        let abort_handle = join_handle.abort_handle();
+        ssh_progress.register_cancel_hook(
+            attempt_id,
+            std::sync::Arc::new(move || abort_handle.abort()),
+        );
 
         let app_state = self.app_state.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(outcome) = rx.await else {
-                return;
+            let outcome = match rx.await {
+                Ok(res) => res,
+                Err(_) => {
+                    let _ = this.update_in(cx, |panel, _window, cx| {
+                        if panel.session_tracker.connect_generation == generation {
+                            panel.session_tracker.fail_attempt(generation);
+                            panel.error_message = Some("SSH connection cancelled".to_string());
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
             };
             let _ = this.update_in(cx, |panel, window, cx| {
                 if panel.session_tracker.connect_generation != generation {

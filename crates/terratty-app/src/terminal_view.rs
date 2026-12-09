@@ -39,6 +39,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use uuid::Uuid;
 
 use crate::session::{SavedTerminalPane, build_posix_ssh_cd_command};
+use crate::ssh_progress::{SshAttemptOrigin, SshAttemptStatus};
+use crate::ssh_progress_view::{InTabProgressCallbacks, render_terminal_ssh_progress_overlay};
 use crate::state::AppState;
 use crate::theme::{RADIUS_MD, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla};
 
@@ -69,12 +71,16 @@ pub fn bind_terminal_keys(cx: &mut App) {
     ]);
 }
 
-/// Lifecycle events emitted by `TerminalView` so `WorkspaceView` keeps Monitor/SFTP synced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Lifecycle events emitted by `TerminalView` so `WorkspaceView` keeps Monitor/SFTP/Progress synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalViewEvent {
     Connected,
     Focused,
     Disconnected,
+    ProgressUpdated,
+    OpenProgressWindow(Option<Uuid>),
+    EditHost(Uuid),
+    Toast(String),
 }
 
 /// Session origin descriptor for display, icons, and reconnect logic.
@@ -455,7 +461,12 @@ pub struct TerminalView {
     cached_font_request: String,
     cached_resolved_font: Option<String>,
     cached_font_fallbacks: Option<FontFallbacks>,
+    ssh_attempt_id: Option<Uuid>,
+    show_ssh_progress: bool,
+    has_ever_connected: bool,
+    ssh_connect_abort: Option<tokio::task::AbortHandle>,
     _reader_task: Option<Task<()>>,
+    _progress_task: Option<Task<()>>,
     _blink_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -477,6 +488,55 @@ impl TerminalView {
             TerminalSessionKind::Wsl { distro } => distro.clone(),
             _ => None,
         }
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        matches!(self.kind, TerminalSessionKind::Ssh { .. })
+    }
+
+    /// Return `(attempt_id, status, elapsed_ms)` for an SSH terminal pane's latest handshake.
+    pub fn ssh_progress_status(&self, cx: &App) -> Option<(Uuid, SshAttemptStatus, u64)> {
+        let id = self.ssh_attempt_id?;
+        let attempt = self.app_state.read(cx).ssh_progress.get(id)?;
+        Some((id, attempt.status, attempt.elapsed_ms()))
+    }
+
+    pub fn is_ssh_progress_overlay_open(&self) -> bool {
+        self.show_ssh_progress
+    }
+
+    pub fn toggle_ssh_progress_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_ssh() || self.ssh_attempt_id.is_none() {
+            return;
+        }
+        self.show_ssh_progress = !self.show_ssh_progress;
+        if !self.show_ssh_progress {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.sync_cursor_blink(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_ssh_progress_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_ssh_progress {
+            return;
+        }
+        self.show_ssh_progress = false;
+        window.focus(&self.focus_handle, cx);
+        self.sync_cursor_blink(window, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_ssh_connect(&mut self, cx: &mut Context<Self>) {
+        if let Some(abort) = self.ssh_connect_abort.take() {
+            abort.abort();
+        }
+        if let Some(id) = self.ssh_attempt_id {
+            self.app_state.read(cx).ssh_progress.cancel_attempt(id);
+        }
+        self.backend = TerminalBackend::Disconnected;
+        cx.emit(TerminalViewEvent::ProgressUpdated);
+        cx.notify();
     }
 
     /// Best-effort current working directory of this terminal pane:
@@ -690,7 +750,12 @@ impl TerminalView {
             cached_font_request: String::new(),
             cached_resolved_font: None,
             cached_font_fallbacks: None,
+            ssh_attempt_id: None,
+            show_ssh_progress: false,
+            has_ever_connected: true,
+            ssh_connect_abort: None,
             _reader_task: None,
+            _progress_task: None,
             _blink_task: None,
             _subscriptions: vec![search_sub],
         };
@@ -780,7 +845,12 @@ impl TerminalView {
             cached_font_request: String::new(),
             cached_resolved_font: None,
             cached_font_fallbacks: None,
+            ssh_attempt_id: None,
+            show_ssh_progress: false,
+            has_ever_connected: true,
+            ssh_connect_abort: None,
             _reader_task: None,
+            _progress_task: None,
             _blink_task: None,
             _subscriptions: vec![search_sub],
         };
@@ -877,7 +947,12 @@ impl TerminalView {
             cached_font_request: String::new(),
             cached_resolved_font: None,
             cached_font_fallbacks: None,
+            ssh_attempt_id: None,
+            show_ssh_progress: true,
+            has_ever_connected: false,
+            ssh_connect_abort: None,
             _reader_task: None,
+            _progress_task: None,
             _blink_task: None,
             _subscriptions: vec![search_sub],
         };
@@ -885,6 +960,70 @@ impl TerminalView {
         view.attach_focus_observers(window, cx);
         view.start_ssh_session(false, cx);
         view.sync_cursor_blink(window, cx);
+        view
+    }
+
+    /// Spawn a non-dialing SSH terminal pane pinned to an existing demo progress attempt
+    /// (used strictly by `--demo-workspace --open-panel terminal-ssh-progress` for visual QA).
+    pub fn new_ssh_progress_preview(
+        host: HostProfile,
+        attempt_id: Uuid,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scrollback = app_state.read(cx).settings.scrollback_lines as usize;
+        let scrollback = if scrollback == 0 {
+            DEFAULT_SCROLLBACK_LINES
+        } else {
+            scrollback
+        };
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(80, 24, scrollback)));
+        let focus_handle = cx.focus_handle();
+        let search_input = cx.new(|cx| {
+            let ph = app_state
+                .read(cx)
+                .i18n
+                .t("terminal.search_placeholder")
+                .to_string();
+            InputState::new(window, cx).placeholder(ph)
+        });
+        let title = host.name.clone();
+        let mut view = Self {
+            id: Uuid::new_v4(),
+            kind: TerminalSessionKind::Ssh {
+                host: Box::new(host),
+            },
+            title,
+            app_state,
+            engine,
+            backend: TerminalBackend::Disconnected,
+            focus_handle,
+            active: true,
+            cursor_blink_on: true,
+            marked_text: String::new(),
+            search_open: false,
+            search_input,
+            cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            selection_dragging: false,
+            closed: Arc::new(AtomicBool::new(false)),
+            exited_banner: None,
+            initial_cwd: None,
+            pending_ssh_restore_cwd: None,
+            cached_font_request: String::new(),
+            cached_resolved_font: None,
+            cached_font_fallbacks: None,
+            ssh_attempt_id: Some(attempt_id),
+            show_ssh_progress: true,
+            has_ever_connected: false,
+            ssh_connect_abort: None,
+            _reader_task: None,
+            _progress_task: None,
+            _blink_task: None,
+            _subscriptions: Vec::new(),
+        };
+        view.attach_focus_observers(window, cx);
         view
     }
 
@@ -1411,9 +1550,11 @@ impl TerminalView {
             TerminalSessionKind::Local { .. } | TerminalSessionKind::Wsl { .. } => return,
         };
         let host_id = host.id;
-        let endpoint = host.endpoint_display();
         let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
 
+        if let Some(abort) = self.ssh_connect_abort.take() {
+            abort.abort();
+        }
         // Close any previous SSH writer channel cleanly without dropping scrollback.
         if let TerminalBackend::Ssh { writer, .. } = &self.backend {
             writer.request_close();
@@ -1423,40 +1564,89 @@ impl TerminalView {
         self.exited_banner = None;
         self.closed.store(false, Ordering::Release);
 
-        if let Ok(mut eng) = self.engine.lock() {
-            let verb = if force_new_session {
-                "Reconnecting to"
-            } else {
-                "Connecting to"
-            };
-            let status_line = format!("\r\n\x1b[33m{verb} {endpoint}...\x1b[0m\r\n");
-            eng.feed_bytes(status_line.as_bytes());
-        }
-
-        let (existing_session, connect_cfg) = {
+        let (existing_session, ssh_progress) = {
             let st = self.app_state.read(cx);
             let existing = if force_new_session {
                 None
             } else {
                 st.get_live_ssh_session(host_id)
             };
-            (existing, st.build_ssh_connect_config(&host))
+            (existing, st.ssh_progress.clone())
         };
+
+        let attempt_id = ssh_progress.begin_attempt(
+            &host,
+            SshAttemptOrigin::Terminal,
+            terratty_ssh::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            existing_session.is_some(),
+        );
+        self.ssh_attempt_id = Some(attempt_id);
+        self.show_ssh_progress = true;
+        cx.emit(TerminalViewEvent::ProgressUpdated);
+
+        let connect_cfg = self
+            .app_state
+            .read(cx)
+            .build_ssh_connect_config_with_progress(&host, attempt_id);
+
+        // Reactive watcher + bounded elapsed timer that stops immediately once this attempt ends.
+        let mut progress_rx = ssh_progress.subscribe();
+        let progress_for_watch = ssh_progress.clone();
+        let closed_for_watch = Arc::clone(&self.closed);
+        self._progress_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if closed_for_watch.load(Ordering::Acquire) {
+                    break;
+                }
+                let is_active = progress_for_watch
+                    .get(attempt_id)
+                    .is_some_and(|a| a.status.is_active());
+                if !is_active {
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(TerminalViewEvent::ProgressUpdated);
+                        cx.notify();
+                    });
+                    break;
+                }
+                tokio::select! {
+                    changed = progress_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = cx.background_executor().timer(Duration::from_millis(160)) => {}
+                }
+                let keep = this
+                    .update(cx, |view, cx| {
+                        if view.ssh_attempt_id != Some(attempt_id) {
+                            return false;
+                        }
+                        if view.active {
+                            cx.emit(TerminalViewEvent::ProgressUpdated);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
 
         let (bridge_tx, mut bridge_rx) = mpsc::channel::<SshBridgeEvent>(128);
         let closed_for_rt = Arc::clone(&self.closed);
+        let progress_for_rt = ssh_progress.clone();
 
-        SharedRuntime::global().spawn(async move {
+        let connect_handle = SharedRuntime::global().spawn(async move {
             let session = match existing_session {
                 Some(s) => s,
                 None => match SshSession::connect(connect_cfg).await {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = bridge_tx
-                            .send(SshBridgeEvent::Disconnected(format!(
-                                "SSH connection failed: {err}"
-                            )))
-                            .await;
+                        let reason = format!("SSH connection failed: {err}");
+                        progress_for_rt.mark_failed(attempt_id, reason.clone());
+                        let _ = bridge_tx.send(SshBridgeEvent::Disconnected(reason)).await;
                         return;
                     }
                 },
@@ -1466,20 +1656,28 @@ impl TerminalView {
                 return;
             }
 
+            progress_for_rt.begin_channel_open(
+                attempt_id,
+                format!("Opening interactive PTY shell ({cols}x{rows}, xterm-256color)..."),
+            );
             let shell = match session
                 .open_shell(cols as u32, rows as u32, "xterm-256color")
                 .await
             {
                 Ok(ch) => ch,
                 Err(err) => {
-                    let _ = bridge_tx
-                        .send(SshBridgeEvent::Disconnected(format!(
-                            "Failed to open remote shell: {err}"
-                        )))
-                        .await;
+                    let reason = format!("Failed to open remote shell: {err}");
+                    progress_for_rt.mark_failed(attempt_id, reason.clone());
+                    let _ = bridge_tx.send(SshBridgeEvent::Disconnected(reason)).await;
                     return;
                 }
             };
+
+            progress_for_rt.mark_connected(
+                attempt_id,
+                Some(session.auth_method()),
+                format!("Interactive PTY shell ready ({cols}x{rows})"),
+            );
 
             let (writer, mut shell_rx) = shell.split();
             let write_queue = SshWriteQueue::new();
@@ -1575,6 +1773,11 @@ impl TerminalView {
             }
         });
 
+        let abort_for_view = connect_handle.abort_handle();
+        let abort_for_store = connect_handle.abort_handle();
+        self.ssh_connect_abort = Some(abort_for_view);
+        ssh_progress.register_cancel_hook(attempt_id, Arc::new(move || abort_for_store.abort()));
+
         let engine = Arc::clone(&self.engine);
         let closed = Arc::clone(&self.closed);
         let app_state = self.app_state.clone();
@@ -1605,6 +1808,9 @@ impl TerminalView {
                                         writer: writer.clone(),
                                     };
                                     view.exited_banner = None;
+                                    view.has_ever_connected = true;
+                                    view.show_ssh_progress = false;
+                                    view.ssh_connect_abort = None;
                                     app_state.update(cx, |st, _| {
                                         st.register_ssh_session(host_id, session);
                                     });
@@ -1631,7 +1837,14 @@ impl TerminalView {
                             disconnect_reason = Some(reason);
                         }
                         None => {
-                            disconnect_reason = Some("SSH session ended".to_string());
+                            let was_cancelled = ssh_progress
+                                .get(attempt_id)
+                                .is_some_and(|a| a.status == SshAttemptStatus::Cancelled);
+                            disconnect_reason = Some(if was_cancelled {
+                                "SSH connection cancelled".to_string()
+                            } else {
+                                "SSH session ended".to_string()
+                            });
                         }
                     }
                 }
@@ -1660,6 +1873,10 @@ impl TerminalView {
                                         _session: session.clone(),
                                         writer,
                                     };
+                                    view.exited_banner = None;
+                                    view.has_ever_connected = true;
+                                    view.show_ssh_progress = false;
+                                    view.ssh_connect_abort = None;
                                     app_state.update(cx, |st, _| {
                                         st.register_ssh_session(host_id, session);
                                     });
@@ -1673,7 +1890,14 @@ impl TerminalView {
                             }
                             Err(mpsc::error::TryRecvError::Empty) => break,
                             Err(mpsc::error::TryRecvError::Disconnected) => {
-                                disconnect_reason = Some("SSH session ended".to_string());
+                                let was_cancelled = ssh_progress
+                                    .get(attempt_id)
+                                    .is_some_and(|a| a.status == SshAttemptStatus::Cancelled);
+                                disconnect_reason = Some(if was_cancelled {
+                                    "SSH connection cancelled".to_string()
+                                } else {
+                                    "SSH session ended".to_string()
+                                });
                                 break;
                             }
                         }
@@ -1734,8 +1958,12 @@ impl TerminalView {
 
                 if let Some(reason) = disconnect_reason {
                     let _ = this.update(cx, |view, cx| {
+                        view.ssh_connect_abort = None;
                         view.exited_banner = Some(reason.clone());
                         view.backend = TerminalBackend::Disconnected;
+                        if !view.has_ever_connected {
+                            view.show_ssh_progress = true;
+                        }
                         app_state.update(cx, |st, _| {
                             st.remove_ssh_session_if_disconnected(host_id);
                         });
@@ -1753,6 +1981,7 @@ impl TerminalView {
     /// perform ZERO background wakeups or Metal repaints.
     fn sync_cursor_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
         let should_blink = self.active
+            && !self.show_ssh_progress
             && self.exited_banner.is_none()
             && !self.closed.load(Ordering::Acquire)
             && window.is_window_active()
@@ -2019,6 +2248,15 @@ impl TerminalView {
             }
             cx.notify();
             cx.stop_propagation();
+            return;
+        }
+
+        if ks.key == "escape" && self.show_ssh_progress && self.has_ever_connected {
+            self.close_ssh_progress_overlay(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.show_ssh_progress {
             return;
         }
 
@@ -2332,6 +2570,9 @@ impl TerminalView {
 impl Drop for TerminalView {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        if let Some(abort) = self.ssh_connect_abort.take() {
+            abort.abort();
+        }
         match &self.backend {
             TerminalBackend::Local(pty) => {
                 let _ = pty.kill();
@@ -2384,7 +2625,11 @@ impl BasePanel for TerminalView {
 
     fn on_removed(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         self.closed.store(true, Ordering::Release);
+        if let Some(abort) = self.ssh_connect_abort.take() {
+            abort.abort();
+        }
         self._blink_task = None;
+        self._progress_task = None;
         self._reader_task = None;
         match &self.backend {
             TerminalBackend::Local(pty) => {
@@ -2543,9 +2788,17 @@ impl Render for TerminalView {
         let state = self.app_state.read(cx);
         let ui_palette = state.palette(system_dark);
         let term_palette = state.term_palette(system_dark);
+        let i18n = state.i18n;
         let requested_font = state.settings.terminal_font_family.clone();
         let font_size = state.settings.terminal_font_size.clamp(10.0, 24.0);
-        let reconnect_label = state.i18n.t("terminal.reconnect").to_string();
+        let reconnect_label = i18n.t("terminal.reconnect").to_string();
+        let details_label = i18n.t("ssh_progress.view_details").to_string();
+        let ssh_attempt = if self.show_ssh_progress {
+            self.ssh_attempt_id
+                .and_then(|id| state.ssh_progress.get(id))
+        } else {
+            None
+        };
 
         if self.cached_resolved_font.is_none()
             || self.cached_font_fallbacks.is_none()
@@ -2620,12 +2873,16 @@ impl Render for TerminalView {
             root = root.on_action(cx.listener(Self::handle_copy_action));
         }
 
-        if let Some(banner) = &self.exited_banner {
+        if !self.show_ssh_progress
+            && let Some(banner) = &self.exited_banner
+        {
+            let show_details_btn = self.is_ssh() && self.ssh_attempt_id.is_some();
             root = root.child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(10.0))
                     .px(px(14.0))
                     .py(px(8.0))
                     .bg(rgb_hsla(ui_palette.warn_soft))
@@ -2636,27 +2893,96 @@ impl Render for TerminalView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .min_w_0()
+                            .flex_1()
                             .text_xs()
                             .text_color(rgb_hsla(ui_palette.warn))
                             .child(Icon::new(IconName::TriangleAlert))
-                            .child(SharedString::from(banner.clone())),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(banner.clone())),
+                            ),
                     )
                     .child(
                         div()
-                            .id("term-reconnect-btn")
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(rgb_hsla(ui_palette.accent))
-                            .text_color(rgb_hsla(ui_palette.on_accent))
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reconnect(window, cx);
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap(px(6.0))
+                            .children(show_details_btn.then(|| {
+                                div()
+                                    .id("term-handshake-details-btn")
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb_hsla(ui_palette.bg_surface))
+                                    .border_1()
+                                    .border_color(rgba_hsla(ui_palette.border_control))
+                                    .text_color(rgb_hsla(ui_palette.text_primary))
+                                    .text_xs()
+                                    .hover(|s| s.bg(rgb_hsla(ui_palette.bg_selected)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_ssh_progress_overlay(window, cx);
+                                    }))
+                                    .child(SharedString::from(details_label.clone()))
                             }))
-                            .child(SharedString::from(reconnect_label)),
+                            .child(
+                                div()
+                                    .id("term-reconnect-btn")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb_hsla(ui_palette.accent))
+                                    .text_color(rgb_hsla(ui_palette.on_accent))
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reconnect(window, cx);
+                                    }))
+                                    .child(SharedString::from(reconnect_label)),
+                            ),
                     ),
             );
+        }
+
+        if let Some(ref attempt) = ssh_attempt {
+            let attempt_id = attempt.id;
+            let host_id = attempt.host_id;
+            let report = attempt.format_diagnostic_report();
+            let copied_toast = i18n.t("ssh_progress.copied_toast").to_string();
+            let can_return = self.has_ever_connected;
+            root = root.child(render_terminal_ssh_progress_overlay(
+                attempt,
+                can_return,
+                i18n,
+                ui_palette,
+                InTabProgressCallbacks {
+                    on_cancel: cx.listener(|this, _, _, cx| {
+                        this.cancel_ssh_connect(cx);
+                    }),
+                    on_retry: cx.listener(|this, _, window, cx| {
+                        this.reconnect(window, cx);
+                    }),
+                    on_edit_host: cx.listener(move |_this, _, _, cx| {
+                        if let Some(hid) = host_id {
+                            cx.emit(TerminalViewEvent::EditHost(hid));
+                        }
+                    }),
+                    on_copy: cx.listener(move |_this, _, _, cx| {
+                        crate::clipboard::write_text(report.clone(), cx);
+                        cx.emit(TerminalViewEvent::Toast(copied_toast.clone()));
+                    }),
+                    on_popout: cx.listener(move |_this, _, _, cx| {
+                        cx.emit(TerminalViewEvent::OpenProgressWindow(Some(attempt_id)));
+                    }),
+                    on_back_to_terminal: cx.listener(|this, _, window, cx| {
+                        this.close_ssh_progress_overlay(window, cx);
+                    }),
+                },
+            ));
         }
 
         if self.search_open {

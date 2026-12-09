@@ -26,6 +26,7 @@ use terratty_term::WarmTermPalette;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::ssh_progress::{SshAttemptOrigin, SshProgressStore};
 use crate::theme::{WarmPalette, resolve_is_dark};
 
 /// Source location for an entry displayed in the Known Hosts manager.
@@ -56,6 +57,8 @@ pub enum StartupPanel {
     KnownHosts,
     Terminal,
     TerminalScripts,
+    TerminalSshProgress,
+    SshProgress,
     Settings,
     SettingsTerminal,
     SettingsVault,
@@ -76,6 +79,8 @@ impl StartupPanel {
             | "admin-terminal" | "admin_terminal" | "admin" | "wsl" | "wsl-terminal"
             | "wsl_terminal" => Some(Self::Terminal),
             "terminal-scripts" | "term-scripts" => Some(Self::TerminalScripts),
+            "terminal-ssh-progress" | "ssh-card" => Some(Self::TerminalSshProgress),
+            "ssh-progress" | "ssh_progress" | "progress" => Some(Self::SshProgress),
             "settings" | "settings-appearance" => Some(Self::Settings),
             "settings-terminal" => Some(Self::SettingsTerminal),
             "settings-vault" => Some(Self::SettingsVault),
@@ -631,6 +636,8 @@ pub struct AppState {
     pub active_ssh_host_id: Option<Uuid>,
     /// Shared port-forwarding supervisor (`-L`, `-R`, `-D` SOCKS5).
     pub forward_manager: Arc<ForwardManager>,
+    /// Unified live SSH handshake progress registry shared across tabs and the progress window.
+    pub ssh_progress: SshProgressStore,
     /// Live cross-platform auto-updater state shared by top chrome and Settings modal.
     pub update_status: UpdateStatus,
     /// Last observed SQLite `PRAGMA data_version` for cross-process CLI/MCP hot-reload.
@@ -665,14 +672,14 @@ impl SshConfigBuilder {
         self.build_recursive(profile, all_hosts, &mut visited)
     }
 
-    fn build_for_host_id(&self, host_id: Uuid) -> ForwardResult<SshConnectConfig> {
+    fn build_for_host_id(&self, host_id: Uuid) -> ForwardResult<(HostProfile, SshConnectConfig)> {
         let hosts = self.vault.list_hosts().map_err(|err| {
             ForwardError::Transport(format!("failed to load hosts from vault: {err}"))
         })?;
         let profile = hosts.iter().find(|h| h.id == host_id).ok_or_else(|| {
             ForwardError::Transport("target SSH host no longer exists in vault".to_string())
         })?;
-        Ok(self.build_for_profile(profile, &hosts))
+        Ok((profile.clone(), self.build_for_profile(profile, &hosts)))
     }
 
     fn build_recursive(
@@ -895,6 +902,7 @@ impl AppState {
             ssh_connect_locks: Arc::new(StdMutex::new(HashMap::new())),
             active_ssh_host_id: None,
             forward_manager: Arc::new(ForwardManager::new()),
+            ssh_progress: SshProgressStore::new(),
             update_status: UpdateStatus::Idle,
             last_vault_data_version: initial_data_version,
             host_key_tx,
@@ -907,6 +915,9 @@ impl AppState {
             state.seed_demo_data_if_empty()?;
         }
         state.reload_all()?;
+        if cli.demo_workspace {
+            state.ssh_progress.seed_demo_attempts(&state.hosts);
+        }
         tracing::info!(
             audit_mode = state.audit_mode,
             data_dir = %state.data_dir.display(),
@@ -1033,6 +1044,16 @@ impl AppState {
             .build_for_profile(profile, &self.hosts)
     }
 
+    /// Build a complete `SshConnectConfig` wired to emit live handshake progress into `attempt_id`.
+    pub fn build_ssh_connect_config_with_progress(
+        &self,
+        profile: &HostProfile,
+        attempt_id: Uuid,
+    ) -> SshConnectConfig {
+        self.build_ssh_connect_config(profile)
+            .with_progress_sink(self.ssh_progress.sink_for(attempt_id))
+    }
+
     /// Build a reconnecting [`TransportProvider`] for desktop-initiated port forwards.
     ///
     /// Reuses an existing healthy SSH session when present, and dials a fresh session through
@@ -1053,24 +1074,60 @@ impl AppState {
         let sessions_for_lookup = Arc::clone(&self.shared_ssh_sessions);
         let sessions_for_store = Arc::clone(&self.shared_ssh_sessions);
         let connect_lock = self.connect_lock_for(host_id);
+        let progress_for_cfg = self.ssh_progress.clone();
+        let progress_for_ok = self.ssh_progress.clone();
+        let progress_for_err = self.ssh_progress.clone();
+        let active_attempt: Arc<StdMutex<Option<Uuid>>> = Arc::new(StdMutex::new(None));
+        let attempt_for_cfg = Arc::clone(&active_attempt);
+        let attempt_for_ok = Arc::clone(&active_attempt);
+        let attempt_for_err = Arc::clone(&active_attempt);
 
-        let provider =
-            SshTransportProvider::new(Arc::new(move || builder.build_for_host_id(host_id)))
-                .with_live_session_lookup(Arc::new(move || {
-                    sessions_for_lookup
-                        .read()
-                        .ok()
-                        .and_then(|map| map.get(&host_id).filter(|s| s.is_connected()).cloned())
-                }))
-                .with_on_connected(Arc::new(move |session| {
-                    if let Ok(mut map) = sessions_for_store.write() {
-                        map.insert(host_id, session.clone());
-                    }
-                    if let Some(ref cb) = on_connected {
-                        cb(session);
-                    }
-                }))
-                .with_connect_lock(connect_lock);
+        let provider = SshTransportProvider::new(Arc::new(move || {
+            let (profile, cfg) = builder.build_for_host_id(host_id)?;
+            let timeout_secs = cfg.connect_timeout.as_secs().max(1);
+            let attempt_id = progress_for_cfg.begin_attempt(
+                &profile,
+                SshAttemptOrigin::Forward,
+                timeout_secs,
+                false,
+            );
+            if let Ok(mut slot) = attempt_for_cfg.lock() {
+                *slot = Some(attempt_id);
+            }
+            Ok(cfg.with_progress_sink(progress_for_cfg.sink_for(attempt_id)))
+        }))
+        .with_live_session_lookup(Arc::new(move || {
+            sessions_for_lookup
+                .read()
+                .ok()
+                .and_then(|map| map.get(&host_id).filter(|s| s.is_connected()).cloned())
+        }))
+        .with_on_connected(Arc::new(move |session| {
+            if let Ok(mut map) = sessions_for_store.write() {
+                map.insert(host_id, session.clone());
+            }
+            if let Ok(mut slot) = attempt_for_ok.lock()
+                && let Some(attempt_id) = slot.take()
+            {
+                progress_for_ok.mark_connected(
+                    attempt_id,
+                    Some(session.auth_method()),
+                    "SSH transport ready for port forwarding",
+                );
+            }
+            if let Some(ref cb) = on_connected {
+                cb(session);
+            }
+        }))
+        .with_on_failed(Arc::new(move |err_msg| {
+            if let Ok(mut slot) = attempt_for_err.lock()
+                && let Some(attempt_id) = slot.take()
+            {
+                progress_for_err
+                    .mark_failed(attempt_id, format!("SSH tunnel connect failed: {err_msg}"));
+            }
+        }))
+        .with_connect_lock(connect_lock);
 
         Some(Arc::new(provider))
     }

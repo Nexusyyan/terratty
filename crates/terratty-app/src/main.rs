@@ -10,6 +10,8 @@ mod monitor_view;
 mod scripts_view;
 mod session;
 mod sftp_view;
+mod ssh_progress;
+mod ssh_progress_view;
 mod state;
 mod terminal_view;
 mod theme;

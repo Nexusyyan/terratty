@@ -1215,6 +1215,7 @@ fn render_command_palette(
     let hosts_sec = i18n.t("palette.hosts_section").to_string();
     let actions_sec = i18n.t("palette.actions_section").to_string();
     let new_local_label = i18n.t("chrome.new_local_tab").to_string();
+    let ssh_progress_label = i18n.t("ssh_progress.open_window").to_string();
     let settings_label = i18n.t("chrome.settings").to_string();
     let import_label = i18n.t("sidebar.import_ssh_config").to_string();
 
@@ -1416,6 +1417,18 @@ fn render_command_palette(
             cx.listener(|this, _, window, cx| {
                 this.active_modal = None;
                 this.toggle_sftp_panel(window, cx);
+            }),
+        ))
+        .child(palette_row(
+            "palette-open-ssh-progress",
+            IconName::Activity,
+            TagColor::Peach,
+            ssh_progress_label,
+            "SSH".to_string(),
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.active_modal = None;
+                this.open_ssh_progress_window(None, window, cx);
             }),
         ))
         .child(palette_row(

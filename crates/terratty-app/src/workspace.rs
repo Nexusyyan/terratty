@@ -10,9 +10,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle, PanelStyle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
+    px,
 };
 use terratty_core::{
     DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, QuickScript, SecretString,
@@ -41,6 +42,8 @@ use crate::session::{
     compact_cwd_display,
 };
 use crate::sftp_view::{SftpPanel, SftpPanelEvent};
+use crate::ssh_progress::{SshAttemptOrigin, SshAttemptStatus, format_duration_compact};
+use crate::ssh_progress_view::{SshProgressWindowView, open_ssh_progress_window};
 use crate::state::{
     AppState, KnownHostRecord, LaunchIntent, SshUiPrompt, StartupPanel, UpdateStatus,
     infer_wsl_host_os, parse_quick_connect_ssh,
@@ -131,7 +134,9 @@ pub struct WorkspaceView {
     session_dirty: bool,
     restoring_session: bool,
     ipc_server: Option<SingleInstanceServer>,
+    ssh_progress_window: Option<(AnyWindowHandle, WeakEntity<SshProgressWindowView>)>,
     _rss_task: Task<()>,
+    _progress_watch_task: Task<()>,
     _updater_task: Option<Task<()>>,
     _prompt_tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -317,6 +322,7 @@ impl WorkspaceView {
             let _ = close_weak.update(cx, |this, cx| {
                 this.persist_session_now(Some(window), cx);
                 this.shutdown_ipc();
+                this.close_ssh_progress_window(cx);
             });
             true
         });
@@ -407,6 +413,20 @@ impl WorkspaceView {
             }
         });
 
+        let mut ssh_progress_rx = app_state.read(cx).ssh_progress.subscribe();
+        let progress_watch_task = cx.spawn_in(window, async move |this, cx| {
+            while ssh_progress_rx.changed().await.is_ok() {
+                let ok = this
+                    .update_in(cx, |_view, _window, cx| {
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
+
         let (demo_workspace, startup_intent, should_auto_check) = {
             app_state.update(cx, |st, _| st.refresh_memory());
             let st = app_state.read(cx);
@@ -451,7 +471,9 @@ impl WorkspaceView {
             session_dirty: false,
             restoring_session: false,
             ipc_server,
+            ssh_progress_window: None,
             _rss_task: rss_task,
+            _progress_watch_task: progress_watch_task,
             _updater_task: None,
             _prompt_tasks: prompt_tasks,
             _subscriptions: vec![
@@ -587,6 +609,44 @@ impl WorkspaceView {
                 }
                 self.term_scripts_drawer_open = true;
                 cx.notify();
+            }
+            StartupPanel::TerminalSshProgress => {
+                let preview_info = {
+                    let st = self.app_state.read(cx);
+                    let attempt = st.ssh_progress.list().into_iter().next();
+                    attempt.map(|a| {
+                        let host = a
+                            .host_id
+                            .and_then(|hid| st.hosts.iter().find(|h| h.id == hid).cloned())
+                            .unwrap_or_else(|| {
+                                let mut h =
+                                    HostProfile::new(&a.host_name, &a.hostname, &a.username);
+                                h.port = a.port;
+                                h.os = a.host_os;
+                                h.tag_color = a.tag_color;
+                                h
+                            });
+                        (host, a.id)
+                    })
+                };
+                if let Some((host, attempt_id)) = preview_info {
+                    let title = host.name.clone();
+                    let host_id = host.id;
+                    let term = cx.new(|cx| {
+                        TerminalView::new_ssh_progress_preview(
+                            host,
+                            attempt_id,
+                            self.app_state.clone(),
+                            window,
+                            cx,
+                        )
+                    });
+                    self.subscribe_ssh_terminal(host_id, &term, window, cx);
+                    self.spawn_terminal_tab(title, Some(host_id), term, true, window, cx);
+                }
+            }
+            StartupPanel::SshProgress => {
+                self.open_ssh_progress_window(None, window, cx);
             }
             StartupPanel::Settings => {
                 self.open_settings_modal_tab(SettingsTab::Appearance, window, cx)
@@ -1242,9 +1302,165 @@ impl WorkspaceView {
                         .update(cx, |m, cx| m.sync_active_session(cx));
                     cx.notify();
                 }
+                TerminalViewEvent::ProgressUpdated => {
+                    cx.notify();
+                }
+                TerminalViewEvent::OpenProgressWindow(attempt_id) => {
+                    this.open_ssh_progress_window(*attempt_id, window, cx);
+                }
+                TerminalViewEvent::EditHost(hid) => {
+                    this.open_host_editor_by_id(*hid, window, cx);
+                }
+                TerminalViewEvent::Toast(msg) => {
+                    this.show_toast(msg.clone(), cx);
+                }
             },
         );
         self._subscriptions.push(term_sub);
+    }
+
+    pub fn is_ssh_progress_window_open(&self) -> bool {
+        self.ssh_progress_window
+            .as_ref()
+            .is_some_and(|(_, weak)| weak.upgrade().is_some())
+    }
+
+    pub fn close_ssh_progress_window(&mut self, cx: &mut Context<Self>) {
+        if let Some((handle, _)) = self.ssh_progress_window.take() {
+            let _ = handle.update(cx, |_, progress_window, _| {
+                progress_window.remove_window();
+            });
+        }
+    }
+
+    /// Open (or focus and update) the dedicated native SSH Connection Progress window.
+    pub fn open_ssh_progress_window(
+        &mut self,
+        attempt_id: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_tab_menu_open = false;
+        if let Some((handle, weak_view)) = self.ssh_progress_window.clone() {
+            let focused = handle
+                .update(cx, |_, progress_window, cx| {
+                    let _ = weak_view.update(cx, |view, cx| {
+                        view.select_attempt(attempt_id, cx);
+                    });
+                    progress_window.activate_window();
+                })
+                .is_ok();
+            if focused {
+                cx.notify();
+                return;
+            }
+            self.ssh_progress_window = None;
+        }
+
+        let app_state = self.app_state.clone();
+        let main_window = window.window_handle();
+        let workspace = cx.entity().downgrade();
+        match open_ssh_progress_window(app_state, main_window, workspace, attempt_id, cx) {
+            Ok((handle, entity)) => {
+                self.ssh_progress_window = Some((handle, entity.downgrade()));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to open ssh progress window");
+                self.show_toast(format!("Failed to open SSH Progress window: {err}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_host_editor_by_id(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self
+            .app_state
+            .read(cx)
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned();
+        if let Some(profile) = host {
+            self.open_host_editor(Some(profile), window, cx);
+        }
+    }
+
+    pub fn retry_ssh_from_progress_window(
+        &mut self,
+        host_id: Uuid,
+        origin: SshAttemptOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match origin {
+            SshAttemptOrigin::Terminal => {
+                if let Some(tab) = self
+                    .terminal_tabs
+                    .iter()
+                    .find(|t| t.host_id == Some(host_id))
+                    && let Some(pane) = tab.panes.iter().rev().find_map(WeakEntity::upgrade)
+                {
+                    let tab_id = tab.id;
+                    pane.update(cx, |view, cx| view.reconnect(window, cx));
+                    self.select_top_tab(TopTab::Terminal(tab_id), window, cx);
+                    return;
+                }
+                let host = self
+                    .app_state
+                    .read(cx)
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == host_id)
+                    .cloned();
+                if let Some(profile) = host {
+                    self.connect_host(profile, window, cx);
+                }
+            }
+            SshAttemptOrigin::Sftp => {
+                self.sftp_panel
+                    .update(cx, |sftp, cx| sftp.connect_host(host_id, window, cx));
+            }
+            SshAttemptOrigin::Monitor => {
+                self.monitor_panel.update(cx, |mon, cx| {
+                    mon.select_and_connect_host(host_id, window, cx)
+                });
+            }
+            SshAttemptOrigin::Forward => {
+                let host = self
+                    .app_state
+                    .read(cx)
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == host_id)
+                    .cloned();
+                if let Some(profile) = host {
+                    self.connect_host(profile, window, cx);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_active_terminal_ssh_progress(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let TopTab::Terminal(tab_id) = self.active_tab else {
+            return;
+        };
+        if let Some(tab) = self.terminal_tabs.iter().find(|t| t.id == tab_id)
+            && let Some(pane) = tab.panes.iter().rev().find_map(WeakEntity::upgrade)
+        {
+            pane.update(cx, |view, cx| {
+                view.toggle_ssh_progress_overlay(window, cx);
+            });
+            cx.notify();
+        }
     }
 
     /// Connect to a saved or quick-connect SSH host using live multiplexed `terratty-ssh`.
@@ -1510,9 +1726,10 @@ impl WorkspaceView {
             window.appearance(),
             gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
         );
-        self.app_state.update(cx, |st, _| {
+        self.app_state.update(cx, |st, cx| {
             st.settings.theme = mode;
             let _ = st.save_settings();
+            cx.notify();
         });
         apply_warm_theme(mode, system_dark, cx);
         cx.notify();
@@ -1527,9 +1744,10 @@ impl WorkspaceView {
     }
 
     pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |st, _| {
+        self.app_state.update(cx, |st, cx| {
             st.settings.locale = locale;
             let _ = st.save_settings();
+            cx.notify();
         });
         cx.notify();
     }
@@ -2427,6 +2645,13 @@ impl WorkspaceView {
             .last()
             .and_then(|p| p.read(cx).current_cwd())
             .map(|cwd| compact_cwd_display(&cwd, 40));
+        let ssh_progress_info = live_panes.last().and_then(|p| {
+            let view = p.read(cx);
+            view.ssh_progress_status(cx)
+                .map(|(id, st, ms)| (id, st, ms, view.is_ssh_progress_overlay_open()))
+        });
+        let handshake_label = i18n.t("ssh_progress.view_details").to_string();
+        let popout_label = i18n.t("ssh_progress.popout").to_string();
 
         let pane_word = if pane_count == 1 {
             i18n.t("status.pane")
@@ -2456,7 +2681,12 @@ impl WorkspaceView {
         let dot_color = if is_live {
             rgb_hsla(palette.ok)
         } else {
-            rgb_hsla(palette.text_muted)
+            match ssh_progress_info.map(|(_, st, _, _)| st) {
+                Some(SshAttemptStatus::Connecting) => rgb_hsla(palette.accent),
+                Some(SshAttemptStatus::WaitingPrompt) => rgb_hsla(palette.warn),
+                Some(SshAttemptStatus::Failed) => rgb_hsla(palette.danger),
+                _ => rgb_hsla(palette.text_muted),
+            }
         };
 
         let dims_text = if cols > 0 && rows > 0 {
@@ -2567,7 +2797,103 @@ impl WorkspaceView {
                             .flex_shrink_0()
                             .text_color(rgb_hsla(palette.text_muted))
                             .child(SharedString::from(dims_text)),
-                    ),
+                    )
+                    .children(ssh_progress_info.map(
+                        |(attempt_id, st, elapsed_ms, overlay_open)| {
+                            let status_chip_text = match st {
+                                SshAttemptStatus::Connecting | SshAttemptStatus::WaitingPrompt => {
+                                    format!(
+                                        "{} {}",
+                                        i18n.t(st.i18n_key()),
+                                        format_duration_compact(elapsed_ms)
+                                    )
+                                }
+                                SshAttemptStatus::Connected => {
+                                    format!(
+                                        "{handshake_label} ({})",
+                                        format_duration_compact(elapsed_ms)
+                                    )
+                                }
+                                SshAttemptStatus::Failed | SshAttemptStatus::Cancelled => {
+                                    format!("{handshake_label} - {}", i18n.t(st.i18n_key()))
+                                }
+                            };
+                            let (chip_bg, chip_fg) = if overlay_open {
+                                (
+                                    rgba_hsla(palette.accent_soft),
+                                    rgb_hsla(palette.accent_text),
+                                )
+                            } else if st == SshAttemptStatus::Failed {
+                                (rgb_hsla(palette.danger_soft), rgb_hsla(palette.danger))
+                            } else {
+                                (
+                                    rgba_hsla(palette.bg_inset),
+                                    rgb_hsla(palette.text_secondary),
+                                )
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("status-toggle-ssh-progress")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.5))
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(chip_bg)
+                                        .text_size(px(11.5))
+                                        .font_medium()
+                                        .text_color(chip_fg)
+                                        .hover(|s| {
+                                            s.bg(rgb_hsla(palette.bg_selected))
+                                                .text_color(rgb_hsla(palette.text_primary))
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_active_terminal_ssh_progress(window, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Activity).w(px(11.5)).h(px(11.5)),
+                                        )
+                                        .child(SharedString::from(status_chip_text)),
+                                )
+                                .child(
+                                    div()
+                                        .id("status-popout-ssh-progress")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.5))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(RADIUS_SM))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb_hsla(palette.text_muted))
+                                        .hover(|s| {
+                                            s.bg(rgb_hsla(palette.bg_selected))
+                                                .text_color(rgb_hsla(palette.text_primary))
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_ssh_progress_window(
+                                                Some(attempt_id),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::ExternalLink)
+                                                .w(px(11.0))
+                                                .h(px(11.0)),
+                                        )
+                                        .child(SharedString::from(popout_label.clone())),
+                                )
+                        },
+                    )),
             )
             .child(
                 div()

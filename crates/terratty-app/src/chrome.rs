@@ -12,6 +12,7 @@ use gpui_kit::{
 use terratty_core::{HostOs, Locale, TagColor};
 
 use crate::assets::render_os_icon;
+use crate::ssh_progress::SshAttemptStatus;
 use crate::state::{UpdateStatus, infer_wsl_host_os};
 use crate::theme::{
     FONT_SM, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, WarmPalette, rgb_hsla, rgba_hsla,
@@ -121,11 +122,21 @@ pub fn render_titlebar(
             .map(infer_wsl_host_os)
             .unwrap_or(HostOs::Linux);
         let (_, wsl_icon_fg) = palette.tag_pair_hsla(TagColor::Sage);
-        let is_live = tab
-            .panes
+        let upgraded_panes: Vec<_> = tab.panes.iter().filter_map(|w| w.upgrade()).collect();
+        let is_live = upgraded_panes.iter().any(|p| p.read(cx).status_summary().2);
+        let ssh_status = upgraded_panes
             .iter()
-            .filter_map(|w| w.upgrade())
-            .any(|p| p.read(cx).status_summary().2);
+            .find_map(|p| p.read(cx).ssh_progress_status(cx).map(|(_, st, _)| st));
+        let dot_color = if is_live {
+            rgb_hsla(palette.ok)
+        } else {
+            match ssh_status {
+                Some(SshAttemptStatus::Connecting) => rgb_hsla(palette.accent),
+                Some(SshAttemptStatus::WaitingPrompt) => rgb_hsla(palette.warn),
+                Some(SshAttemptStatus::Failed) => rgb_hsla(palette.danger),
+                _ => rgb_hsla(palette.text_muted),
+            }
+        };
         let title = tab.title.clone();
 
         let (bg, fg, border) = if is_active {
@@ -210,11 +221,7 @@ pub fn render_titlebar(
                     .h(px(7.0))
                     .flex_shrink_0()
                     .rounded(px(RADIUS_PILL))
-                    .bg(if is_live {
-                        rgb_hsla(palette.ok)
-                    } else {
-                        rgb_hsla(palette.text_muted)
-                    }),
+                    .bg(dot_color),
             )
             .child(
                 div()
@@ -348,6 +355,73 @@ pub fn render_titlebar(
             );
     }
 
+    let ssh_counts = workspace.app_state.read(cx).ssh_progress.summary_counts();
+    let ssh_progress_open = workspace.is_ssh_progress_window_open();
+    let ssh_progress_btn = {
+        let has_active = ssh_counts.active > 0;
+        let has_failed = ssh_counts.failed > 0 && !has_active;
+        let (bg, fg, border) = if has_active || ssh_progress_open {
+            (
+                rgba_hsla(palette.accent_soft),
+                rgb_hsla(palette.accent_text),
+                rgba_hsla(palette.accent_border),
+            )
+        } else if has_failed {
+            (
+                rgb_hsla(palette.danger_soft),
+                rgb_hsla(palette.danger),
+                rgba_hsla(palette.border_subtle),
+            )
+        } else {
+            (
+                rgba_hsla(terratty_term::TermRgba::new(0, 0, 0, 0)),
+                rgb_hsla(palette.text_secondary),
+                rgba_hsla(terratty_term::TermRgba::new(0, 0, 0, 0)),
+            )
+        };
+        let badge_count = if has_active {
+            Some(ssh_counts.active)
+        } else if has_failed {
+            Some(ssh_counts.failed)
+        } else {
+            None
+        };
+
+        let mut btn = div()
+            .id("chrome-ssh-progress")
+            .cursor_pointer()
+            .h(px(28.0))
+            .px(px(if badge_count.is_some() { 8.0 } else { 6.5 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .rounded(px(RADIUS_MD - 2.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .text_color(fg)
+            .hover(|s| {
+                s.bg(rgba_hsla(palette.bg_hover))
+                    .text_color(rgb_hsla(palette.text_primary))
+            })
+            .on_mouse_down(MouseButton::Left, stop_titlebar_drag)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_ssh_progress_window(None, window, cx);
+            }))
+            .child(Icon::new(IconName::Activity).w(px(15.0)).h(px(15.0)));
+
+        if let Some(count) = badge_count {
+            btn = btn.child(
+                div()
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .child(SharedString::from(format!("{count}"))),
+            );
+        }
+        btn
+    };
+
     right_cluster = right_cluster
         .child(chrome_icon_button(
             "chrome-quick-connect",
@@ -358,6 +432,7 @@ pub fn render_titlebar(
                 this.open_command_palette(window, cx);
             }),
         ))
+        .child(ssh_progress_btn)
         .children(is_terminal_active.then(|| {
             chrome_icon_button(
                 "chrome-terminal-scripts",
