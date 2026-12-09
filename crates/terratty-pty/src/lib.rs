@@ -224,33 +224,53 @@ impl LocalPty {
         thread::Builder::new()
             .name("terratty-pty-reader".to_string())
             .spawn(move || {
+                let send_or_abort = |mut event: PtyEvent| -> bool {
+                    loop {
+                        if reader_closed.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        match tx.try_send(event) {
+                            Ok(()) => return true,
+                            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                            Err(mpsc::error::TrySendError::Full(unsent)) => {
+                                event = unsent;
+                                thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                    }
+                };
+
                 let mut buf = vec![0u8; chunk_size];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx
-                                .blocking_send(PtyEvent::Output(buf[..n].to_vec()))
-                                .is_err()
-                            {
+                            if !send_or_abort(PtyEvent::Output(buf[..n].to_vec())) {
                                 break;
                             }
                         }
                         Err(err) => {
                             if !reader_closed.load(Ordering::Acquire) {
-                                let _ = tx.blocking_send(PtyEvent::Error(err.to_string()));
+                                let _ = send_or_abort(PtyEvent::Error(err.to_string()));
                             }
                             break;
                         }
                     }
                 }
 
-                let exit_code = reader_child
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| guard.try_wait().ok().flatten())
-                    .map(|status| status.exit_code());
-                let _ = tx.blocking_send(PtyEvent::Exit(exit_code));
+                // Explicitly drop the duplicated master PTY reader fd BEFORE acquiring
+                // locks or notifying exit so macOS XNU `tty_drain` never deadlocks an
+                // exiting child waiting for all master fds to close.
+                drop(reader);
+
+                if !reader_closed.load(Ordering::Acquire) {
+                    let exit_code = reader_child
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.try_wait().ok().flatten())
+                        .map(|status| status.exit_code());
+                    let _ = tx.try_send(PtyEvent::Exit(exit_code));
+                }
             })
             .map_err(PtyError::Io)?;
 
@@ -393,24 +413,36 @@ impl LocalPty {
     fn shutdown_internal(&self) {
         self.closed.store(true, Ordering::Release);
 
-        // Drop writer first to signal EOF.
+        // Drop writer and master first to signal EOF/hangup on the PTY side immediately.
         if let Ok(mut guard) = self.writer.lock() {
             guard.take();
         }
+        if let Ok(mut master) = self.master.lock() {
+            master.take();
+        }
 
-        // Terminate child process if still running.
+        // Request graceful termination (`SIGHUP` on Unix, `TerminateProcess` on Windows).
         if let Ok(mut killer) = self.killer.lock() {
             let _ = killer.kill();
         }
 
-        // Reap child to prevent zombie accumulation.
+        // Reap child without hanging forever if the process ignores `SIGHUP`: poll briefly,
+        // then escalate to `child.kill()` (`SIGKILL` on Unix) before final `wait()`.
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.wait();
-        }
-
-        // Close master handle so any blocked reader exits promptly.
-        if let Ok(mut master) = self.master.lock() {
-            master.take();
+            let mut reaped = false;
+            for _ in 0..10 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        reaped = true;
+                        break;
+                    }
+                    Ok(None) => thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            if !reaped {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
