@@ -341,6 +341,42 @@ pub struct RenderSnapshot {
     pub palette: WarmTermPalette,
 }
 
+impl RenderSnapshot {
+    /// Allocate an empty snapshot shell that can be reused across frames via
+    /// [`TerminalEngine::render_snapshot_into`].
+    pub fn empty(palette: WarmTermPalette) -> Self {
+        Self {
+            cols: 0,
+            rows: 0,
+            lines: Vec::new(),
+            cursor: RenderCursor {
+                col: 0,
+                row: 0,
+                shape: CursorKind::Block,
+                visible: false,
+            },
+            display_offset: 0,
+            history_size: 0,
+            title: None,
+            bell_count: 0,
+            input_modes: TerminalInputModes::default(),
+            has_selection: false,
+            search_match_count: 0,
+            active_search_index: None,
+            palette,
+        }
+    }
+
+    /// Release cached viewport row allocations when a terminal pane becomes hidden.
+    pub fn clear_and_shrink(&mut self) {
+        self.cols = 0;
+        self.rows = 0;
+        self.lines.clear();
+        self.lines.shrink_to_fit();
+        self.title = None;
+    }
+}
+
 /// Pure-Rust headless terminal emulator wrapping `alacritty_terminal::Term` and `vte::ansi::Processor`.
 pub struct TerminalEngine {
     term: Term<TermEventProxy>,
@@ -813,6 +849,14 @@ impl TerminalEngine {
 
     /// Extract a self-contained snapshot of ONLY the visible viewport rows for GPUI painting.
     pub fn render_snapshot(&self, palette: &WarmTermPalette) -> RenderSnapshot {
+        let mut out = RenderSnapshot::empty(palette.clone());
+        self.render_snapshot_into(palette, &mut out);
+        out
+    }
+
+    /// Populate `out` in place with ONLY the visible viewport rows, reusing existing row,
+    /// cell, run, and string capacities across frames to eliminate steady-state heap churn.
+    pub fn render_snapshot_into(&self, palette: &WarmTermPalette, out: &mut RenderSnapshot) {
         let content = self.term.renderable_content();
         let cols = self.term.columns();
         let rows = self.term.screen_lines();
@@ -820,35 +864,54 @@ impl TerminalEngine {
         let selection = content.selection;
         let dynamic_colors = Some(content.colors);
 
-        // Pre-index only search matches that fall inside the visible viewport.
+        // Pre-index only search matches that fall inside the visible viewport; skip
+        // allocating per-row match vectors entirely when search is inactive.
         let active_idx = self.active_search_index;
-        let mut visible_matches: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); rows];
-        for (idx, m) in self.search_matches.iter().enumerate() {
-            let vp_line = m.line + display_offset as i32;
-            if vp_line >= 0 && (vp_line as usize) < rows {
-                visible_matches[vp_line as usize].push((
-                    m.start_col,
-                    m.end_col,
-                    active_idx == Some(idx),
-                ));
-            }
-        }
+        let visible_matches: Option<Vec<Vec<(usize, usize, bool)>>> =
+            if self.search_matches.is_empty() {
+                None
+            } else {
+                let mut per_row: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); rows];
+                for (idx, m) in self.search_matches.iter().enumerate() {
+                    let vp_line = m.line + display_offset as i32;
+                    if vp_line >= 0 && (vp_line as usize) < rows {
+                        per_row[vp_line as usize].push((
+                            m.start_col,
+                            m.end_col,
+                            active_idx == Some(idx),
+                        ));
+                    }
+                }
+                Some(per_row)
+            };
 
-        let mut lines = Vec::with_capacity(rows);
-        for row_idx in 0..rows {
-            lines.push(RenderRow {
-                row: row_idx,
-                cells: Vec::with_capacity(cols),
-                runs: Vec::new(),
-            });
+        if out.lines.len() > rows {
+            out.lines.truncate(rows);
+        } else if out.lines.len() < rows {
+            out.lines.reserve(rows - out.lines.len());
+            for row_idx in out.lines.len()..rows {
+                out.lines.push(RenderRow {
+                    row: row_idx,
+                    cells: Vec::with_capacity(cols),
+                    runs: Vec::new(),
+                });
+            }
         }
 
         let grid = self.term.grid();
         for row_idx in 0..rows {
             let grid_line = Line(row_idx as i32 - display_offset as i32);
             let grid_row = &grid[grid_line];
-            let row_matches = &visible_matches[row_idx];
-            let out_row = &mut lines[row_idx];
+            let row_matches: &[(usize, usize, bool)] = visible_matches
+                .as_ref()
+                .map(|m| m[row_idx].as_slice())
+                .unwrap_or(&[]);
+            let out_row = &mut out.lines[row_idx];
+            out_row.row = row_idx;
+            out_row.cells.clear();
+            if out_row.cells.capacity() < cols {
+                out_row.cells.reserve(cols - out_row.cells.capacity());
+            }
 
             for col_idx in 0..cols {
                 let cell = &grid_row[Column(col_idx)];
@@ -856,7 +919,11 @@ impl TerminalEngine {
                 let (fg, bg) = palette.resolve_cell_colors(cell, dynamic_colors);
                 let flags = CellStyleFlags::from_cell(cell.flags, cell.hyperlink().is_some());
                 let selected = selection.is_some_and(|sel| sel.contains(point));
-                let search_highlight = classify_search_highlight(row_matches, col_idx);
+                let search_highlight = if row_matches.is_empty() {
+                    SearchHighlight::None
+                } else {
+                    classify_search_highlight(row_matches, col_idx)
+                };
 
                 out_row.cells.push(RenderCell {
                     col: col_idx,
@@ -870,7 +937,7 @@ impl TerminalEngine {
                 });
             }
 
-            out_row.runs = build_styled_runs(&out_row.cells);
+            build_styled_runs_into(&out_row.cells, &mut out_row.runs);
         }
 
         let cursor_vp = point_to_viewport(display_offset, content.cursor.point);
@@ -884,25 +951,24 @@ impl TerminalEngine {
             _ => (0, 0, false),
         };
 
-        RenderSnapshot {
-            cols,
-            rows,
-            lines,
-            cursor: RenderCursor {
-                col: cursor_col,
-                row: cursor_row,
-                shape: cursor_shape,
-                visible: cursor_visible,
-            },
-            display_offset,
-            history_size: self.history_size(),
-            title: self.title(),
-            bell_count: self.bell_count(),
-            input_modes: TerminalInputModes::from_term_mode(content.mode),
-            has_selection: selection.is_some(),
-            search_match_count: self.search_matches.len(),
-            active_search_index: self.active_search_index,
-            palette: palette.clone(),
+        out.cols = cols;
+        out.rows = rows;
+        out.cursor = RenderCursor {
+            col: cursor_col,
+            row: cursor_row,
+            shape: cursor_shape,
+            visible: cursor_visible,
+        };
+        out.display_offset = display_offset;
+        out.history_size = self.history_size();
+        out.title = self.title();
+        out.bell_count = self.bell_count();
+        out.input_modes = TerminalInputModes::from_term_mode(content.mode);
+        out.has_selection = selection.is_some();
+        out.search_match_count = self.search_matches.len();
+        out.active_search_index = self.active_search_index;
+        if out.palette != *palette {
+            out.palette = palette.clone();
         }
     }
 }
@@ -920,23 +986,25 @@ fn classify_search_highlight(row_matches: &[(usize, usize, bool)], col: usize) -
     result
 }
 
-fn build_styled_runs(cells: &[RenderCell]) -> Vec<StyledRun> {
-    let mut runs: Vec<StyledRun> = Vec::new();
+fn build_styled_runs_into(cells: &[RenderCell], runs: &mut Vec<StyledRun>) {
+    let mut active_len: usize = 0;
     for cell in cells {
         if cell.flags.is_wide_spacer() {
             continue;
         }
         let span = if cell.flags.is_wide() { 2 } else { 1 };
-        let can_merge = runs.last().is_some_and(|prev| {
+        let can_merge = active_len > 0 && {
+            let prev = &runs[active_len - 1];
             prev.start_col + prev.col_span == cell.col
                 && prev.fg == cell.fg
                 && prev.bg == cell.bg
                 && prev.flags.visual_style_key() == cell.flags.visual_style_key()
                 && prev.selected == cell.selected
                 && prev.search_highlight == cell.search_highlight
-        });
+        };
 
-        if can_merge && let Some(prev) = runs.last_mut() {
+        if can_merge {
+            let prev = &mut runs[active_len - 1];
             prev.col_span += span;
             prev.text.push(cell.c);
             if let Some(zw) = &cell.zerowidth {
@@ -944,6 +1012,23 @@ fn build_styled_runs(cells: &[RenderCell]) -> Vec<StyledRun> {
                     prev.text.push(ch);
                 }
             }
+        } else if active_len < runs.len() {
+            let slot = &mut runs[active_len];
+            slot.start_col = cell.col;
+            slot.col_span = span;
+            slot.text.clear();
+            slot.text.push(cell.c);
+            if let Some(zw) = &cell.zerowidth {
+                for &ch in zw {
+                    slot.text.push(ch);
+                }
+            }
+            slot.fg = cell.fg;
+            slot.bg = cell.bg;
+            slot.flags = cell.flags;
+            slot.selected = cell.selected;
+            slot.search_highlight = cell.search_highlight;
+            active_len += 1;
         } else {
             let mut text = String::new();
             text.push(cell.c);
@@ -962,9 +1047,10 @@ fn build_styled_runs(cells: &[RenderCell]) -> Vec<StyledRun> {
                 selected: cell.selected,
                 search_highlight: cell.search_highlight,
             });
+            active_len += 1;
         }
     }
-    runs
+    runs.truncate(active_len);
 }
 
 fn find_url_spanning_byte(text: &str, target_byte: usize) -> Option<String> {
@@ -1365,6 +1451,43 @@ mod tests {
         assert_eq!(engine.live_osc_cwd().as_deref(), Some("/srv/app"));
         assert_eq!(engine.title_cwd().as_deref(), Some("/tmp"));
         assert_eq!(engine.current_cwd().as_deref(), Some("/srv/app"));
+    }
+
+    #[test]
+    fn render_snapshot_into_reuses_buffers_and_matches_fresh_snapshot() {
+        let mut engine = TerminalEngine::with_default_scrollback(40, 6);
+        let palette = WarmTermPalette::light();
+        let mut reused = RenderSnapshot::empty(palette.clone());
+
+        engine.feed_bytes(b"\x1b[32mhello\x1b[0m world\r\nsecond line \xe4\xb8\xad\xe6\x96\x87");
+        engine.render_snapshot_into(&palette, &mut reused);
+        assert_eq!(reused, engine.render_snapshot(&palette));
+
+        let rows_cap_before = reused.lines.capacity();
+        let first_row_cells_cap = reused.lines[0].cells.capacity();
+
+        // Steady-state update reuses existing allocations without growing capacities.
+        engine.feed_bytes(b"\r\n\x1b[1;31mthird\x1b[0m line");
+        engine.render_snapshot_into(&palette, &mut reused);
+        assert_eq!(reused, engine.render_snapshot(&palette));
+        assert_eq!(reused.lines.capacity(), rows_cap_before);
+        assert_eq!(reused.lines[0].cells.capacity(), first_row_cells_cap);
+
+        // Resizing down then up keeps snapshot output exact.
+        engine.resize(24, 3);
+        engine.render_snapshot_into(&palette, &mut reused);
+        assert_eq!(reused, engine.render_snapshot(&palette));
+        assert_eq!(reused.lines.len(), 3);
+
+        engine.resize(60, 8);
+        engine.render_snapshot_into(&palette, &mut reused);
+        assert_eq!(reused, engine.render_snapshot(&palette));
+        assert_eq!(reused.lines.len(), 8);
+
+        reused.clear_and_shrink();
+        assert!(reused.lines.is_empty());
+        assert_eq!(reused.cols, 0);
+        assert_eq!(reused.rows, 0);
     }
 }
 

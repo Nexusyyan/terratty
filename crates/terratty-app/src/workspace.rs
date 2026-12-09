@@ -376,16 +376,19 @@ impl WorkspaceView {
             prompt_tasks.push(ipc_task);
         }
 
-        // Initial post-Metal-init RSS refresh (~1.2s), then low-cadence (3s) updates only while active.
+        // Initial post-init app-memory refresh (~1.2s), then low-cadence (3s) checks while active
+        // that only trigger a repaint when the memory badge text or vault state actually changes.
         let rss_task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1200))
                 .await;
             let ok = this
                 .update_in(cx, |view, window, cx| {
-                    view.app_state.update(cx, |st, _| st.refresh_memory());
+                    let changed = view.app_state.update(cx, |st, _| st.refresh_memory());
                     view.persist_session_if_changed(Some(window), cx);
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 })
                 .is_ok();
             if !ok {
@@ -396,12 +399,15 @@ impl WorkspaceView {
                 let ok = this
                     .update_in(cx, |view, window, cx| {
                         if window.is_window_active() {
-                            view.app_state.update(cx, |st, _| {
-                                st.refresh_memory();
-                                st.sync_external_vault_changes();
+                            let changed = view.app_state.update(cx, |st, _| {
+                                let mem_changed = st.refresh_memory();
+                                let vault_changed = st.sync_external_vault_changes();
+                                mem_changed || vault_changed
                             });
                             view.persist_session_if_changed(Some(window), cx);
-                            cx.notify();
+                            if changed {
+                                cx.notify();
+                            }
                         } else if view.session_dirty {
                             view.persist_session_if_changed(Some(window), cx);
                         }

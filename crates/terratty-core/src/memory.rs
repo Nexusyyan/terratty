@@ -1,11 +1,11 @@
-/// Resident Set Size (RSS) snapshot for the current process.
+/// Process private CPU memory snapshot (excluding GPU rendering framebuffers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemorySnapshot {
     pub rss_kib: u64,
 }
 
 impl MemorySnapshot {
-    /// Resident memory in mebibytes (MiB).
+    /// Application private memory in mebibytes (MiB).
     pub fn rss_mib(&self) -> f64 {
         (self.rss_kib as f64) / 1024.0
     }
@@ -16,28 +16,30 @@ impl MemorySnapshot {
     }
 }
 
-/// Read the current process's resident memory snapshot, if supported on this OS.
+/// Read the current process's private CPU memory snapshot, if supported on this OS.
 pub fn current_memory_snapshot() -> Option<MemorySnapshot> {
     current_process_rss_kib().map(|rss_kib| MemorySnapshot { rss_kib })
 }
 
-/// Read the current process's resident set size (RSS) in KiB.
+/// Read the current process's private CPU memory usage in KiB (excluding GPU framebuffers).
 pub fn current_process_rss_kib() -> Option<u64> {
     platform_rss_kib()
 }
 
 #[cfg(target_os = "macos")]
 fn platform_rss_kib() -> Option<u64> {
-    macos_task_vm_footprint_kib()
+    macos_task_vm_app_memory_kib()
         .or_else(macos_mach_task_rss_kib)
         .or_else(macos_rusage_rss_kib)
 }
 
-/// Query macOS `TASK_VM_INFO` (`phys_footprint`) to match Activity Monitor's physical
-/// memory footprint readout without double-counting shared read-only dyld frameworks.
-/// Falls back to `resident_size` if `phys_footprint` is reported as zero.
+/// Query macOS `TASK_VM_INFO` (`internal + compressed`) for private anonymous CPU memory.
+///
+/// Unlike `phys_footprint`, `internal + compressed` excludes GPU `IOSurface` swapchain
+/// drawables, Metal `IOAccelerator` textures, and shared read-only dyld frameworks while
+/// still accounting for Rust/ObjC heap, stacks, dirty globals, and compressed private pages.
 #[cfg(target_os = "macos")]
-fn macos_task_vm_footprint_kib() -> Option<u64> {
+fn macos_task_vm_app_memory_kib() -> Option<u64> {
     use std::mem::{MaybeUninit, size_of};
 
     const TASK_VM_INFO: u32 = 22;
@@ -97,9 +99,13 @@ fn macos_task_vm_footprint_kib() -> Option<u64> {
 
     // SAFETY: `task_info` returned `KERN_SUCCESS`, populating `info` through `phys_footprint`.
     let info = unsafe { info.assume_init() };
-    let footprint_bytes = { info.phys_footprint };
-    let bytes = if footprint_bytes > 0 {
-        footprint_bytes
+    let internal_bytes = { info.internal };
+    let compressed_bytes = { info.compressed };
+    let app_bytes = internal_bytes.saturating_add(compressed_bytes);
+    let bytes = if app_bytes > 0 {
+        app_bytes
+    } else if { info.phys_footprint } > 0 {
+        info.phys_footprint
     } else {
         info.resident_size
     };
@@ -185,6 +191,11 @@ fn macos_rusage_rss_kib() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn platform_rss_kib() -> Option<u64> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(anon_kib) = parse_linux_rss_anon_kib(&status)
+    {
+        return Some(anon_kib);
+    }
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
@@ -193,13 +204,28 @@ fn platform_rss_kib() -> Option<u64> {
     Some((resident_pages.saturating_mul(page_size)) / 1024)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_rss_anon_kib(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("RssAnon:") {
+            let value = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            if value > 0 {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn platform_rss_kib() -> Option<u64> {
     use std::ffi::c_void;
-    use std::mem::{MaybeUninit, size_of};
+    use std::mem::size_of;
 
+    // Matches Win32 `PROCESS_MEMORY_COUNTERS_EX` so we can read `PrivateUsage` (private
+    // committed CPU memory excluding shared system DLLs and DWM/GPU framebuffers).
     #[repr(C)]
-    struct ProcessMemoryCounters {
+    struct ProcessMemoryCountersEx {
         cb: u32,
         page_fault_count: u32,
         peak_working_set_size: usize,
@@ -210,6 +236,7 @@ fn platform_rss_kib() -> Option<u64> {
         quota_non_paged_pool_usage: usize,
         pagefile_usage: usize,
         peak_pagefile_usage: usize,
+        private_usage: usize,
     }
 
     #[link(name = "kernel32")]
@@ -217,24 +244,39 @@ fn platform_rss_kib() -> Option<u64> {
         fn GetCurrentProcess() -> *mut c_void;
         fn K32GetProcessMemoryInfo(
             process: *mut c_void,
-            ppsmem_counters: *mut ProcessMemoryCounters,
+            ppsmem_counters: *mut ProcessMemoryCountersEx,
             cb: u32,
         ) -> i32;
     }
 
-    let mut counters = MaybeUninit::<ProcessMemoryCounters>::zeroed();
-    let cb = size_of::<ProcessMemoryCounters>() as u32;
+    let cb = size_of::<ProcessMemoryCountersEx>() as u32;
+    let mut counters = ProcessMemoryCountersEx {
+        cb,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+        private_usage: 0,
+    };
     // SAFETY: Calling Win32 API on the current pseudo-handle with an initialized output buffer.
     let ok = unsafe {
         let handle = GetCurrentProcess();
-        K32GetProcessMemoryInfo(handle, counters.as_mut_ptr(), cb)
+        K32GetProcessMemoryInfo(handle, &mut counters as *mut ProcessMemoryCountersEx, cb)
     };
     if ok == 0 {
         return None;
     }
-    // SAFETY: `K32GetProcessMemoryInfo` succeeded.
-    let counters = unsafe { counters.assume_init() };
-    Some((counters.working_set_size as u64) / 1024)
+    let bytes = if counters.private_usage > 0 {
+        counters.private_usage
+    } else {
+        counters.working_set_size
+    };
+    Some((bytes as u64) / 1024)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -247,16 +289,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_nonzero_current_process_rss() {
+    fn reads_nonzero_current_process_app_memory() {
         #[cfg(target_os = "macos")]
         {
-            let fp = macos_task_vm_footprint_kib().expect("TASK_VM_INFO phys_footprint available");
-            assert!(fp > 0, "expected positive phys_footprint, got {fp}");
+            let app_mem =
+                macos_task_vm_app_memory_kib().expect("TASK_VM_INFO app memory available");
+            assert!(app_mem > 0, "expected positive app memory, got {app_mem}");
         }
-        let rss_kib = current_process_rss_kib().expect("RSS should be available on this OS");
-        assert!(rss_kib > 0, "expected positive RSS, got {rss_kib}");
+        let rss_kib = current_process_rss_kib().expect("memory should be available on this OS");
+        assert!(rss_kib > 0, "expected positive memory, got {rss_kib}");
         let snap = current_memory_snapshot().unwrap();
         assert!(snap.rss_mib() > 0.0);
         assert!(snap.format_compact().ends_with(" MB"));
+    }
+
+    #[test]
+    fn parses_linux_rss_anon_from_proc_status() {
+        let sample =
+            "Name:\tterratty\nVmRSS:\t   94208 kB\nRssAnon:\t   28672 kB\nRssFile:\t   65536 kB\n";
+        assert_eq!(parse_linux_rss_anon_kib(sample), Some(28_672));
+        assert_eq!(parse_linux_rss_anon_kib("VmRSS:\t 1024 kB\n"), None);
     }
 }

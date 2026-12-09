@@ -1397,8 +1397,12 @@ impl AppState {
         Ok(())
     }
 
-    pub fn refresh_memory(&mut self) {
+    /// Refresh the process private memory snapshot; returns `true` only when the
+    /// formatted badge readout actually changes so idle timers avoid redundant repaints.
+    pub fn refresh_memory(&mut self) -> bool {
+        let prev = self.rss_compact();
         self.rss_snapshot = current_memory_snapshot();
+        self.rss_compact() != prev
     }
 
     /// Re-scan installed WSL distributions from the Windows Registry (<1 ms, zero subprocesses).

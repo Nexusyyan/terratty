@@ -1,5 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Use mimalloc for Rust heap allocations to curb small-slab fragmentation across
+// long-lived terminal scrollback rows and high-frequency UI rendering frames.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod assets;
 mod chrome;
 mod clipboard;

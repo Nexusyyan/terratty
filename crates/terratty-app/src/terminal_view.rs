@@ -1,12 +1,12 @@
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
 use std::panic::Location;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -32,8 +32,9 @@ use terratty_pty::{
 use terratty_ssh::{SessionEvent, SshSession, SshShellEvent, SshShellWriter};
 use terratty_term::{
     CursorKind, DEFAULT_SCROLLBACK_LINES, FrameCoalescer, KeyInput, Modifiers as TermModifiers,
-    MouseButton as TermMouseButton, MouseEventKind, MouseInput, RenderSnapshot, SearchHighlight,
-    SelectionMode, TerminalEngine, WarmTermPalette, encode_key, encode_mouse, encode_paste,
+    MouseButton as TermMouseButton, MouseEventKind, MouseInput, RenderCursor, RenderSnapshot,
+    SearchHighlight, SelectionMode, TerminalEngine, WarmTermPalette, encode_key, encode_mouse,
+    encode_paste,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use uuid::Uuid;
@@ -453,13 +454,14 @@ pub struct TerminalView {
     search_input: Entity<InputState>,
     cell_metrics: Rc<Cell<CellMetrics>>,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    snapshot_cache: Rc<RefCell<RenderSnapshot>>,
     selection_dragging: bool,
     closed: Arc<AtomicBool>,
     exited_banner: Option<String>,
     initial_cwd: Option<String>,
     pending_ssh_restore_cwd: Option<String>,
     cached_font_request: String,
-    cached_resolved_font: Option<String>,
+    cached_resolved_font: Option<SharedString>,
     cached_font_fallbacks: Option<FontFallbacks>,
     ssh_attempt_id: Option<Uuid>,
     show_ssh_progress: bool,
@@ -742,6 +744,9 @@ impl TerminalView {
             search_input,
             cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            snapshot_cache: Rc::new(RefCell::new(
+                RenderSnapshot::empty(WarmTermPalette::light()),
+            )),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -837,6 +842,9 @@ impl TerminalView {
             search_input,
             cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            snapshot_cache: Rc::new(RefCell::new(
+                RenderSnapshot::empty(WarmTermPalette::light()),
+            )),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -939,6 +947,9 @@ impl TerminalView {
             search_input,
             cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            snapshot_cache: Rc::new(RefCell::new(
+                RenderSnapshot::empty(WarmTermPalette::light()),
+            )),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -1006,6 +1017,9 @@ impl TerminalView {
             search_input,
             cell_metrics: Rc::new(Cell::new(CellMetrics::default())),
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            snapshot_cache: Rc::new(RefCell::new(
+                RenderSnapshot::empty(WarmTermPalette::light()),
+            )),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -2008,6 +2022,7 @@ impl TerminalView {
                 let keep = this
                     .update_in(cx, |view, window, cx| {
                         let active_focus = view.active
+                            && !view.show_ssh_progress
                             && view.exited_banner.is_none()
                             && window.is_window_active()
                             && view.focus_handle.is_focused(window);
@@ -2620,6 +2635,8 @@ impl BasePanel for TerminalView {
                 cx.emit(TerminalViewEvent::Focused);
             }
             cx.notify();
+        } else {
+            self.snapshot_cache.borrow_mut().clear_and_shrink();
         }
     }
 
@@ -2804,9 +2821,7 @@ impl Render for TerminalView {
             || self.cached_font_fallbacks.is_none()
             || self.cached_font_request != requested_font
         {
-            let installed = window.text_system().all_font_names();
-            let resolved = resolve_installed_mono_family_from(&requested_font, &installed);
-            let fallbacks = resolve_mono_fallbacks(&resolved, &installed);
+            let (resolved, fallbacks) = resolve_terminal_font_cached(&requested_font, window);
             self.cached_font_request = requested_font.clone();
             self.cached_resolved_font = Some(resolved);
             self.cached_font_fallbacks = Some(fallbacks);
@@ -2814,11 +2829,11 @@ impl Render for TerminalView {
         let font_family = self
             .cached_resolved_font
             .clone()
-            .unwrap_or_else(|| default_mono_family().to_string());
+            .unwrap_or_else(|| SharedString::from(default_mono_family()));
         let font_fallbacks = self
             .cached_font_fallbacks
             .clone()
-            .unwrap_or_else(|| resolve_mono_fallbacks(&font_family, &[]));
+            .unwrap_or_else(|| resolve_mono_fallbacks(font_family.as_ref(), &[]));
 
         let is_focused = self.focus_handle.is_focused(window);
         let view_entity = cx.entity().clone();
@@ -2826,6 +2841,7 @@ impl Render for TerminalView {
         let element = TerminalElement {
             view: view_entity,
             engine: Arc::clone(&self.engine),
+            snapshot_cache: Rc::clone(&self.snapshot_cache),
             focus_handle: self.focus_handle.clone(),
             active: self.active,
             is_focused,
@@ -3003,7 +3019,7 @@ struct TerminalPrepaintState {
     hitbox: Hitbox,
     cell_width: f32,
     cell_height: f32,
-    snapshot: Option<RenderSnapshot>,
+    cursor: Option<RenderCursor>,
     prepared_rows: Vec<PreparedRow>,
     marked_line: Option<ShapedLine>,
 }
@@ -3013,12 +3029,13 @@ struct TerminalPrepaintState {
 struct TerminalElement {
     view: Entity<TerminalView>,
     engine: Arc<Mutex<TerminalEngine>>,
+    snapshot_cache: Rc<RefCell<RenderSnapshot>>,
     focus_handle: FocusHandle,
     active: bool,
     is_focused: bool,
     cursor_blink_on: bool,
     term_palette: WarmTermPalette,
-    font_family: String,
+    font_family: SharedString,
     font_fallbacks: FontFallbacks,
     font_size: f32,
     marked_text: String,
@@ -3072,7 +3089,7 @@ impl Element for TerminalElement {
                 hitbox,
                 cell_width: self.cell_metrics.get().width,
                 cell_height: self.cell_metrics.get().height,
-                snapshot: None,
+                cursor: None,
                 prepared_rows: Vec::new(),
                 marked_line: None,
             };
@@ -3116,14 +3133,16 @@ impl Element for TerminalElement {
             view.sync_resize(cols, rows, cx);
         });
 
-        let snapshot = self
-            .engine
-            .lock()
-            .ok()
-            .map(|eng| eng.render_snapshot(&self.term_palette));
+        let mut snap = self.snapshot_cache.borrow_mut();
+        let has_snapshot = if let Ok(eng) = self.engine.lock() {
+            eng.render_snapshot_into(&self.term_palette, &mut snap);
+            true
+        } else {
+            false
+        };
 
         let mut prepared_rows = Vec::new();
-        if let Some(ref snap) = snapshot {
+        let cursor = if has_snapshot {
             prepared_rows.reserve(snap.lines.len());
             for row in &snap.lines {
                 let mut bg_quads = Vec::new();
@@ -3320,7 +3339,11 @@ impl Element for TerminalElement {
                     shaped_runs,
                 });
             }
-        }
+            Some(snap.cursor)
+        } else {
+            None
+        };
+        drop(snap);
 
         let marked_line = if !self.marked_text.is_empty() {
             let fg_hsla = rgb_hsla(self.term_palette.foreground);
@@ -3350,7 +3373,7 @@ impl Element for TerminalElement {
             hitbox,
             cell_width,
             cell_height,
-            snapshot,
+            cursor,
             prepared_rows,
             marked_line,
         }
@@ -3376,7 +3399,7 @@ impl Element for TerminalElement {
         // Paint warm canvas background.
         window.paint_quad(fill(bounds, rgb_hsla(self.term_palette.background)));
 
-        let Some(ref snapshot) = prepaint.snapshot else {
+        let Some(cursor) = prepaint.cursor else {
             return;
         };
 
@@ -3399,14 +3422,14 @@ impl Element for TerminalElement {
         }
 
         // 2. Paint cursor behind/around glyph (focus-only blink).
-        if snapshot.cursor.visible && self.cursor_blink_on {
-            let cx_px = origin_x + (snapshot.cursor.col as f32) * cell_w;
-            let cy_px = origin_y + (snapshot.cursor.row as f32) * cell_h;
+        if cursor.visible && self.cursor_blink_on {
+            let cx_px = origin_x + (cursor.col as f32) * cell_w;
+            let cy_px = origin_y + (cursor.row as f32) * cell_h;
             let cursor_color = rgb_hsla(self.term_palette.cursor);
             let effective_shape = if !self.is_focused {
                 CursorKind::HollowBlock
             } else {
-                snapshot.cursor.shape
+                cursor.shape
             };
 
             match effective_shape {
@@ -3461,8 +3484,8 @@ impl Element for TerminalElement {
 
         // 4. Paint active CJK IME preedit string directly at the cursor position.
         if let Some(ref marked) = prepaint.marked_line {
-            let cx_px = origin_x + (snapshot.cursor.col as f32) * cell_w;
-            let cy_px = origin_y + (snapshot.cursor.row as f32) * cell_h;
+            let cx_px = origin_x + (cursor.col as f32) * cell_w;
+            let cy_px = origin_y + (cursor.row as f32) * cell_h;
             let preedit_w = f32::from(marked.width).max(cell_w);
             window.paint_quad(fill(
                 Bounds::new(point(px(cx_px), px(cy_px)), size(px(preedit_w), px(cell_h))),
@@ -3671,20 +3694,149 @@ fn resolve_mono_fallbacks(primary: &str, installed: &[String]) -> FontFallbacks 
     FontFallbacks::from_fonts(build_mono_fallback_list(primary, installed))
 }
 
+static INSTALLED_FONT_FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
+static RESOLVED_TERMINAL_FONT_CACHE: OnceLock<
+    Mutex<HashMap<String, (SharedString, FontFallbacks)>>,
+> = OnceLock::new();
+
+/// Enumerate macOS font family names via `CTFontManagerCopyAvailableFontFamilyNames`
+/// without calling `CTFontCollectionCreateMatchingFontDescriptors`, avoiding ~340+
+/// permanent CoreText `TBaseFont` descriptor allocations across the entire system font library.
+#[cfg(target_os = "macos")]
+fn macos_available_font_family_names() -> Vec<String> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    const UTF8_ENCODING: u32 = 0x0800_0100;
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTFontManagerCopyAvailableFontFamilyNames() -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    // SAFETY: CoreText returns a retained CFArray of CFString names; we copy UTF-8 bytes
+    // out and release the array before returning.
+    unsafe {
+        let array = CTFontManagerCopyAvailableFontFamilyNames();
+        if array.is_null() {
+            return Vec::new();
+        }
+        let count = CFArrayGetCount(array);
+        let mut names = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        let mut stack_buf = [0u8; 512];
+        for idx in 0..count {
+            let cf_str = CFArrayGetValueAtIndex(array, idx);
+            if cf_str.is_null() {
+                continue;
+            }
+            if CFStringGetCString(
+                cf_str,
+                stack_buf.as_mut_ptr().cast::<c_char>(),
+                stack_buf.len() as isize,
+                UTF8_ENCODING,
+            ) != 0
+                && let Ok(text) = CStr::from_ptr(stack_buf.as_ptr().cast::<c_char>()).to_str()
+            {
+                names.push(text.to_string());
+            }
+        }
+        CFRelease(array);
+        names
+    }
+}
+
+fn probe_direct_font(text_system: &gpui_kit::WindowTextSystem, family: &str) -> bool {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let probe = Font {
+        family: SharedString::from(trimmed.to_string()),
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+    };
+    let font_id = text_system.resolve_font(&probe);
+    text_system
+        .get_font_for_id(font_id)
+        .is_some_and(|resolved| resolved.family.eq_ignore_ascii_case(trimmed))
+}
+
+fn is_hidden_macos_system_font(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.starts_with('.') || trimmed.eq_ignore_ascii_case("SF Mono")
+}
+
+/// Resolve and globally cache the primary monospace family and fallback stack so opening
+/// additional terminal tabs performs zero system font enumeration.
+fn resolve_terminal_font_cached(requested: &str, window: &Window) -> (SharedString, FontFallbacks) {
+    let cache_key = requested.trim().to_ascii_lowercase();
+    let cache = RESOLVED_TERMINAL_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return hit.clone();
+    }
+
+    let installed = INSTALLED_FONT_FAMILIES.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            macos_available_font_family_names()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            window.text_system().all_font_names()
+        }
+    });
+
+    let trimmed = requested.trim();
+    let resolved = if !trimmed.is_empty()
+        && is_hidden_macos_system_font(trimmed)
+        && !installed
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(trimmed))
+        && probe_direct_font(window.text_system(), trimmed)
+    {
+        trimmed.to_string()
+    } else {
+        resolve_installed_mono_family_from(requested, installed)
+    };
+    let fallbacks = resolve_mono_fallbacks(&resolved, installed);
+    let entry = (SharedString::from(resolved), fallbacks);
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, entry.clone());
+    }
+    entry
+}
+
 fn resolve_mono_font(
-    family: &str,
+    family: &SharedString,
     fallbacks: &FontFallbacks,
     weight: FontWeight,
     style: FontStyle,
 ) -> Font {
     let resolved = if family.trim().is_empty() {
-        default_mono_family()
+        SharedString::from(default_mono_family())
     } else {
-        family
+        family.clone()
     };
 
     Font {
-        family: SharedString::from(resolved.to_string()),
+        family: resolved,
         features: FontFeatures::default(),
         fallbacks: Some(fallbacks.clone()),
         weight,
@@ -4217,5 +4369,21 @@ mod tests {
                     .is_some_and(std::path::Path::is_dir)
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_font_family_enumeration_finds_builtin_mono_without_descriptor_scan() {
+        let families = macos_available_font_family_names();
+        assert!(
+            !families.is_empty(),
+            "expected non-empty macOS font families"
+        );
+        assert!(
+            families
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("Menlo")),
+            "expected Menlo in macOS available font families"
+        );
     }
 }
