@@ -7548,7 +7548,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-app"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -7573,7 +7573,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-core"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -7599,7 +7599,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-forward"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "serde",
  "terratty-core",
@@ -7612,7 +7612,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-monitor"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7625,7 +7625,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-pty"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "libc",
  "portable-pty",
@@ -7641,7 +7641,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-sftp"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "russh-sftp",
  "serde",
@@ -7656,7 +7656,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-ssh"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "chrono",
  "russh",
@@ -7669,7 +7669,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-term"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "alacritty_terminal",
  "serde",
