@@ -326,23 +326,39 @@ impl LocalPty {
         }
         #[cfg(target_os = "macos")]
         {
-            let output = std::process::Command::new("lsof")
-                .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
-                .output()
-                .ok()?;
-            if !output.status.success() {
+            use std::ffi::OsStr;
+            use std::mem::{MaybeUninit, size_of, size_of_val};
+            use std::os::unix::ffi::OsStrExt;
+
+            let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+            let buf_size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+            // SAFETY: `info` is valid zeroed storage sized for `PROC_PIDVNODEPATHINFO`.
+            let ret = unsafe {
+                libc::proc_pidinfo(
+                    pid as libc::c_int,
+                    libc::PROC_PIDVNODEPATHINFO,
+                    0,
+                    info.as_mut_ptr().cast::<libc::c_void>(),
+                    buf_size,
+                )
+            };
+            if ret <= 0 || (ret as usize) < size_of::<libc::proc_vnodepathinfo>() {
                 return None;
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if let Some(path) = line.strip_prefix('n') {
-                    let trimmed = path.trim();
-                    if !trimmed.is_empty() {
-                        return Some(PathBuf::from(trimmed));
-                    }
-                }
+            // SAFETY: `proc_pidinfo` populated the full `proc_vnodepathinfo` struct;
+            // reading the bounded `vip_path` byte array up to the first NUL byte never overreads.
+            let info = unsafe { info.assume_init() };
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    info.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                    size_of_val(&info.pvi_cdir.vip_path),
+                )
+            };
+            let path_bytes = raw_bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+            if path_bytes.is_empty() {
+                return None;
             }
-            None
+            Some(PathBuf::from(OsStr::from_bytes(path_bytes)))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {

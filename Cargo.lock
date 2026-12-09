@@ -7608,6 +7608,7 @@ dependencies = [
 name = "terratty-pty"
 version = "0.2.9"
 dependencies = [
+ "libc",
  "portable-pty",
  "ring",
  "serde",
