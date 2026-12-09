@@ -2,6 +2,7 @@ pub mod auth;
 pub mod client;
 pub mod error;
 pub mod known_hosts;
+pub mod progress;
 
 #[cfg(any(test, feature = "test-harness"))]
 pub mod test_harness;
@@ -26,6 +27,7 @@ pub use known_hosts::{
     host_key_verifier_from_channel, parse_known_hosts_str, public_key_fingerprint_sha256,
     reject_all_verifier,
 };
+pub use progress::{SshConnectStage, SshProgressEvent, SshProgressLevel, SshProgressSink};
 
 /// Re-export key `russh` types commonly needed by downstream crates (`terratty-sftp`, `terratty-forward`).
 pub use russh::{Channel, ChannelStream, client::Msg as ClientChannelMsg};

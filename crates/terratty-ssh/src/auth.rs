@@ -10,7 +10,8 @@ use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, load_secret_key};
 use terratty_core::{AuthMethod, SecretStore, SecretString};
 
 use crate::error::{SshError, SshResult};
-use crate::known_hosts::user_home_dir;
+use crate::known_hosts::{public_key_fingerprint_sha256, user_home_dir};
+use crate::progress::{ProgressEmitter, SshConnectStage, SshProgressEvent, SshProgressLevel};
 
 /// Single prompt inside a Keyboard-Interactive (PAM / 2FA / TOTP) authentication round.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +161,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 }
 
 /// Run the ordered authentication pipeline until one method succeeds or all fail.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authenticate_pipeline<H: Handler>(
     handle: &mut Handle<H>,
     host: &str,
@@ -168,6 +170,7 @@ pub(crate) async fn authenticate_pipeline<H: Handler>(
     secret_store: Option<&Arc<dyn SecretStore>>,
     callbacks: &AuthCallbacks,
     agent_socket_override: Option<&Path>,
+    progress: Option<&ProgressEmitter>,
 ) -> SshResult<AuthOutcome> {
     if methods.is_empty() {
         return Err(SshError::InvalidConfig(
@@ -181,18 +184,49 @@ pub(crate) async fn authenticate_pipeline<H: Handler>(
     for method in methods {
         match method {
             SshAuthMethod::Agent => {
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Trying SSH Agent authentication for user '{username}'..."),
+                    );
+                }
                 match authenticate_via_agent(
                     handle,
                     username,
                     agent_socket_override,
                     &mut cached_rsa_hash,
+                    progress,
                 )
                 .await
                 {
-                    Ok(true) => return Ok(AuthOutcome { method: "agent" }),
-                    Ok(false) => errors.push("agent: no identity accepted".to_string()),
+                    Ok(true) => {
+                        if let Some(p) = progress {
+                            p.emit(
+                                SshProgressEvent::new(
+                                    SshConnectStage::Authenticate,
+                                    SshProgressLevel::Success,
+                                    "Authenticated via SSH Agent",
+                                    p.elapsed_ms(),
+                                )
+                                .with_auth_method("agent"),
+                            );
+                        }
+                        return Ok(AuthOutcome { method: "agent" });
+                    }
+                    Ok(false) => {
+                        if let Some(p) = progress {
+                            p.warn(
+                                SshConnectStage::Authenticate,
+                                "SSH Agent: no offered identity was accepted by the server",
+                            );
+                        }
+                        errors.push("agent: no identity accepted".to_string());
+                    }
                     Err(err) => {
                         tracing::debug!(error = %err, "ssh agent authentication unavailable or failed");
+                        if let Some(p) = progress {
+                            p.warn(SshConnectStage::Authenticate, format!("SSH Agent: {err}"));
+                        }
                         errors.push(format!("agent: {err}"));
                     }
                 }
@@ -203,16 +237,35 @@ pub(crate) async fn authenticate_pipeline<H: Handler>(
                 passphrase_secret_key,
             } => {
                 let expanded = expand_tilde(&key_path.to_string_lossy());
+                let key_name = expanded
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("private key");
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Loading private key '{key_name}'..."),
+                    );
+                }
                 match load_private_key_with_passphrase(
                     &expanded,
                     passphrase.as_ref(),
                     passphrase_secret_key.as_deref(),
                     secret_store,
                     callbacks,
+                    progress,
                 )
                 .await
                 {
                     Ok(key) => {
+                        let alg = key.algorithm().as_str().to_string();
+                        let fp = public_key_fingerprint_sha256(key.public_key());
+                        if let Some(p) = progress {
+                            p.info(
+                                SshConnectStage::Authenticate,
+                                format!("Offering publickey {alg} ({fp}) for '{username}'..."),
+                            );
+                        }
                         let accepted = authenticate_with_private_key(
                             handle,
                             username,
@@ -221,18 +274,48 @@ pub(crate) async fn authenticate_pipeline<H: Handler>(
                         )
                         .await?;
                         if accepted {
+                            if let Some(p) = progress {
+                                p.emit(
+                                    SshProgressEvent::new(
+                                        SshConnectStage::Authenticate,
+                                        SshProgressLevel::Success,
+                                        format!("Authenticated via private key ({alg})"),
+                                        p.elapsed_ms(),
+                                    )
+                                    .with_auth_method("private_key"),
+                                );
+                            }
                             return Ok(AuthOutcome {
                                 method: "private_key",
                             });
                         }
+                        if let Some(p) = progress {
+                            p.warn(
+                                SshConnectStage::Authenticate,
+                                format!("Server rejected private key '{key_name}'"),
+                            );
+                        }
                         errors.push(format!("private_key({}): rejected", expanded.display()));
                     }
                     Err(err) => {
+                        if let Some(p) = progress {
+                            p.warn(
+                                SshConnectStage::Authenticate,
+                                format!("Could not load private key '{key_name}': {err}"),
+                            );
+                        }
                         errors.push(format!("private_key({}): {err}", expanded.display()));
                     }
                 }
             }
             SshAuthMethod::PrivateKeyInMemory { key } => {
+                let alg = key.algorithm().as_str().to_string();
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Offering in-memory publickey ({alg}) for '{username}'..."),
+                    );
+                }
                 let accepted = authenticate_with_private_key(
                     handle,
                     username,
@@ -241,53 +324,176 @@ pub(crate) async fn authenticate_pipeline<H: Handler>(
                 )
                 .await?;
                 if accepted {
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::Authenticate,
+                                SshProgressLevel::Success,
+                                format!("Authenticated via private key ({alg})"),
+                                p.elapsed_ms(),
+                            )
+                            .with_auth_method("private_key"),
+                        );
+                    }
                     return Ok(AuthOutcome {
                         method: "private_key",
                     });
                 }
+                if let Some(p) = progress {
+                    p.warn(
+                        SshConnectStage::Authenticate,
+                        "Server rejected in-memory private key",
+                    );
+                }
                 errors.push("private_key(in_memory): rejected".to_string());
             }
             SshAuthMethod::Password(secret) => {
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Authenticating with password for user '{username}'..."),
+                    );
+                }
                 let result = handle
                     .authenticate_password(username, secret.expose_secret())
                     .await?;
                 if matches!(result, AuthResult::Success) {
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::Authenticate,
+                                SshProgressLevel::Success,
+                                "Authenticated via password",
+                                p.elapsed_ms(),
+                            )
+                            .with_auth_method("password"),
+                        );
+                    }
                     return Ok(AuthOutcome { method: "password" });
+                }
+                if let Some(p) = progress {
+                    p.warn(
+                        SshConnectStage::Authenticate,
+                        "Server rejected password authentication",
+                    );
                 }
                 errors.push("password: rejected".to_string());
             }
             SshAuthMethod::PasswordSecretKey { secret_key } => {
-                let resolved =
-                    resolve_password(host, username, secret_key, secret_store, callbacks).await?;
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Resolving password credential for '{username}'..."),
+                    );
+                }
+                let resolved = resolve_password(
+                    host,
+                    username,
+                    secret_key,
+                    secret_store,
+                    callbacks,
+                    progress,
+                )
+                .await?;
                 let Some(secret) = resolved else {
+                    if let Some(p) = progress {
+                        p.warn(
+                            SshConnectStage::Authenticate,
+                            "Password prompt cancelled or no credential provided",
+                        );
+                    }
                     errors.push(format!("password({secret_key}): not provided"));
                     continue;
                 };
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Sending password authentication for '{username}'..."),
+                    );
+                }
                 let result = handle
                     .authenticate_password(username, secret.expose_secret())
                     .await?;
                 if matches!(result, AuthResult::Success) {
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::Authenticate,
+                                SshProgressLevel::Success,
+                                "Authenticated via password",
+                                p.elapsed_ms(),
+                            )
+                            .with_auth_method("password"),
+                        );
+                    }
                     return Ok(AuthOutcome { method: "password" });
+                }
+                if let Some(p) = progress {
+                    p.warn(
+                        SshConnectStage::Authenticate,
+                        "Server rejected password authentication",
+                    );
                 }
                 errors.push("password: rejected".to_string());
             }
             SshAuthMethod::KeyboardInteractive => {
-                match authenticate_keyboard_interactive(handle, username, callbacks).await {
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Starting keyboard-interactive auth for '{username}'..."),
+                    );
+                }
+                match authenticate_keyboard_interactive(handle, username, callbacks, progress).await
+                {
                     Ok(true) => {
+                        if let Some(p) = progress {
+                            p.emit(
+                                SshProgressEvent::new(
+                                    SshConnectStage::Authenticate,
+                                    SshProgressLevel::Success,
+                                    "Authenticated via keyboard-interactive",
+                                    p.elapsed_ms(),
+                                )
+                                .with_auth_method("keyboard_interactive"),
+                            );
+                        }
                         return Ok(AuthOutcome {
                             method: "keyboard_interactive",
                         });
                     }
-                    Ok(false) => errors.push("keyboard_interactive: rejected".to_string()),
-                    Err(err) => errors.push(format!("keyboard_interactive: {err}")),
+                    Ok(false) => {
+                        if let Some(p) = progress {
+                            p.warn(
+                                SshConnectStage::Authenticate,
+                                "Server rejected keyboard-interactive authentication",
+                            );
+                        }
+                        errors.push("keyboard_interactive: rejected".to_string());
+                    }
+                    Err(err) => {
+                        if let Some(p) = progress {
+                            p.warn(
+                                SshConnectStage::Authenticate,
+                                format!("Keyboard-interactive failed: {err}"),
+                            );
+                        }
+                        errors.push(format!("keyboard_interactive: {err}"));
+                    }
                 }
             }
         }
     }
 
+    let reason = errors.join("; ");
+    if let Some(p) = progress {
+        p.error(
+            SshConnectStage::Authenticate,
+            format!("Authentication failed for '{username}': {reason}"),
+        );
+    }
     Err(SshError::AuthFailed {
         user: username.to_string(),
-        reason: errors.join("; "),
+        reason,
     })
 }
 
@@ -330,6 +536,7 @@ async fn load_private_key_with_passphrase(
     passphrase_secret_key: Option<&str>,
     secret_store: Option<&Arc<dyn SecretStore>>,
     callbacks: &AuthCallbacks,
+    progress: Option<&ProgressEmitter>,
 ) -> SshResult<PrivateKey> {
     if let Some(pass) = direct_passphrase {
         return Ok(load_secret_key(path, Some(pass.expose_secret()))?);
@@ -341,13 +548,30 @@ async fn load_private_key_with_passphrase(
             if let (Some(store), Some(secret_key)) = (secret_store, passphrase_secret_key)
                 && let Some(stored) = store.get_secret(secret_key)?
             {
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        "Unlocking encrypted private key using OS Keychain passphrase",
+                    );
+                }
                 return Ok(load_secret_key(path, Some(stored.expose_secret()))?);
             }
 
-            if let Some(cb) = &callbacks.passphrase
-                && let Some(prompted) = cb(path.to_path_buf()).await
-            {
-                return Ok(load_secret_key(path, Some(prompted.expose_secret()))?);
+            if let Some(cb) = &callbacks.passphrase {
+                if let Some(p) = progress {
+                    p.emit(
+                        SshProgressEvent::new(
+                            SshConnectStage::Authenticate,
+                            SshProgressLevel::Warn,
+                            "Private key is encrypted; waiting for passphrase prompt",
+                            p.elapsed_ms(),
+                        )
+                        .with_waiting_for_user(true),
+                    );
+                }
+                if let Some(prompted) = cb(path.to_path_buf()).await {
+                    return Ok(load_secret_key(path, Some(prompted.expose_secret()))?);
+                }
             }
 
             Err(SshError::Key(russh::keys::Error::KeyIsEncrypted))
@@ -362,13 +586,31 @@ async fn resolve_password(
     secret_key: &str,
     secret_store: Option<&Arc<dyn SecretStore>>,
     callbacks: &AuthCallbacks,
+    progress: Option<&ProgressEmitter>,
 ) -> SshResult<Option<SecretString>> {
     if let Some(store) = secret_store
         && let Some(secret) = store.get_secret(secret_key)?
     {
+        if let Some(p) = progress {
+            p.info(
+                SshConnectStage::Authenticate,
+                "Loaded saved password from OS Keychain",
+            );
+        }
         return Ok(Some(secret));
     }
     if let Some(cb) = &callbacks.password {
+        if let Some(p) = progress {
+            p.emit(
+                SshProgressEvent::new(
+                    SshConnectStage::Authenticate,
+                    SshProgressLevel::Warn,
+                    format!("Waiting for password input for '{username}@{host}'"),
+                    p.elapsed_ms(),
+                )
+                .with_waiting_for_user(true),
+            );
+        }
         return Ok(cb(host.to_string(), username.to_string()).await);
     }
     Ok(None)
@@ -378,6 +620,7 @@ async fn authenticate_keyboard_interactive<H: Handler>(
     handle: &mut Handle<H>,
     username: &str,
     callbacks: &AuthCallbacks,
+    progress: Option<&ProgressEmitter>,
 ) -> SshResult<bool> {
     let mut response = handle
         .authenticate_keyboard_interactive_start(username, None)
@@ -405,6 +648,21 @@ async fn authenticate_keyboard_interactive<H: Handler>(
                         reason: "keyboard-interactive callback not configured".to_string(),
                     });
                 };
+
+                if let Some(p) = progress {
+                    p.emit(
+                        SshProgressEvent::new(
+                            SshConnectStage::Authenticate,
+                            SshProgressLevel::Warn,
+                            format!(
+                                "Server requested {} interactive auth prompt(s); waiting for input",
+                                prompts.len()
+                            ),
+                            p.elapsed_ms(),
+                        )
+                        .with_waiting_for_user(true),
+                    );
+                }
 
                 let challenge = KeyboardInteractiveChallenge {
                     name,
@@ -443,6 +701,7 @@ async fn authenticate_via_agent<H: Handler>(
     username: &str,
     agent_socket_override: Option<&Path>,
     rsa_hash_cache: &mut Option<Option<HashAlg>>,
+    progress: Option<&ProgressEmitter>,
 ) -> SshResult<bool> {
     let mut agent = connect_local_agent(agent_socket_override).await?;
 
@@ -456,9 +715,25 @@ async fn authenticate_via_agent<H: Handler>(
         .await
         .map_err(|err| SshError::AgentUnavailable(err.to_string()))?;
 
-    for identity in identities {
+    let total = identities.len();
+    if let Some(p) = progress {
+        p.info(
+            SshConnectStage::Authenticate,
+            format!("SSH Agent connected; {total} identity(ies) available"),
+        );
+    }
+
+    for (idx, identity) in identities.into_iter().enumerate() {
         match identity {
             AgentIdentity::PublicKey { key, .. } => {
+                let alg = key.algorithm().as_str().to_string();
+                let fp = public_key_fingerprint_sha256(&key);
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Offering agent key {}/{total}: {alg} ({fp})", idx + 1),
+                    );
+                }
                 let hash_alg = if key.algorithm().is_rsa() {
                     resolve_rsa_hash(handle, rsa_hash_cache).await?
                 } else {
@@ -476,6 +751,13 @@ async fn authenticate_via_agent<H: Handler>(
                 }
             }
             AgentIdentity::Certificate { certificate, .. } => {
+                let alg = certificate.public_key().algorithm().as_str().to_string();
+                if let Some(p) = progress {
+                    p.info(
+                        SshConnectStage::Authenticate,
+                        format!("Offering agent certificate {}/{total}: {alg}", idx + 1),
+                    );
+                }
                 let hash_alg = if certificate.public_key().algorithm().is_rsa() {
                     resolve_rsa_hash(handle, rsa_hash_cache).await?
                 } else {

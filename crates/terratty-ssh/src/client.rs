@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use russh::client::{self, Config, DisconnectReason, Handle, Handler, Msg};
 use russh::keys::PublicKeyOrCertificate;
@@ -17,6 +18,9 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use crate::auth::{AuthCallbacks, SshAuthMethod, authenticate_pipeline};
 use crate::error::{SshError, SshResult};
 use crate::known_hosts::{HostKeyVerifierFn, KnownHostsStore, verify_server_key_strict};
+use crate::progress::{
+    ProgressEmitter, SshConnectStage, SshProgressEvent, SshProgressLevel, SshProgressSink,
+};
 
 /// Default bounded capacity for interactive shell output events.
 pub const DEFAULT_SHELL_EVENT_CAPACITY: usize = 256;
@@ -117,6 +121,7 @@ pub struct SshConnectConfig {
     pub auth_callbacks: AuthCallbacks,
     pub agent_socket_override: Option<PathBuf>,
     pub forward_agent: bool,
+    pub progress_sink: Option<SshProgressSink>,
 }
 
 impl std::fmt::Debug for SshConnectConfig {
@@ -135,6 +140,7 @@ impl std::fmt::Debug for SshConnectConfig {
             .field("has_verifier", &self.host_key_verifier.is_some())
             .field("has_secret_store", &self.secret_store.is_some())
             .field("forward_agent", &self.forward_agent)
+            .field("has_progress_sink", &self.progress_sink.is_some())
             .finish()
     }
 }
@@ -159,6 +165,7 @@ impl SshConnectConfig {
             auth_callbacks: AuthCallbacks::default(),
             agent_socket_override: None,
             forward_agent: false,
+            progress_sink: None,
         }
     }
 
@@ -210,6 +217,11 @@ impl SshConnectConfig {
     pub fn with_keepalive(mut self, interval: Option<Duration>, max: usize) -> Self {
         self.keepalive_interval = interval;
         self.keepalive_max = max;
+        self
+    }
+
+    pub fn with_progress_sink(mut self, sink: SshProgressSink) -> Self {
+        self.progress_sink = Some(sink);
         self
     }
 
@@ -294,6 +306,7 @@ pub struct SshClientHandler {
     connected: Arc<AtomicBool>,
     events_tx: broadcast::Sender<SessionEvent>,
     forwarded_router: Arc<Mutex<ForwardedTcpipRouter>>,
+    progress: Option<ProgressEmitter>,
 }
 
 impl Handler for SshClientHandler {
@@ -304,6 +317,17 @@ impl Handler for SshClientHandler {
         banner: &str,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(ref progress) = self.progress {
+            let trimmed = banner.trim();
+            if !trimmed.is_empty() {
+                let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                let preview: String = first_line.chars().take(96).collect();
+                progress.info(
+                    SshConnectStage::Handshake,
+                    format!("Server banner: {preview}"),
+                );
+            }
+        }
         let _ = self
             .events_tx
             .send(SessionEvent::Banner(banner.to_string()));
@@ -321,6 +345,7 @@ impl Handler for SshClientHandler {
             &pubkey,
             &self.known_hosts,
             self.host_key_verifier.as_ref(),
+            self.progress.as_ref(),
         )
         .await?;
         Ok(true)
@@ -438,70 +463,267 @@ impl SshSession {
         config: SshConnectConfig,
     ) -> Pin<Box<dyn Future<Output = SshResult<Self>> + Send>> {
         Box::pin(async move {
+            let started_at = Instant::now();
+            let progress = ProgressEmitter::new(config.progress_sink.clone(), started_at);
+
             if config.jump_chain.is_empty() {
-                return Self::connect_direct(config, Vec::new()).await;
+                return Self::connect_direct(config, Vec::new(), progress).await;
             }
 
-            let mut jump_sessions: Vec<SshSession> = Vec::with_capacity(config.jump_chain.len());
-            for (idx, hop_cfg) in config.jump_chain.iter().cloned().enumerate() {
+            let hop_total = config.jump_chain.len();
+            progress.info(
+                SshConnectStage::ProxyJump,
+                format!(
+                    "Preparing ProxyJump route ({hop_total} jump hop(s)) -> {}:{}",
+                    config.host, config.port
+                ),
+            );
+
+            let mut jump_sessions: Vec<SshSession> = Vec::with_capacity(hop_total);
+            for (idx, mut hop_cfg) in config.jump_chain.iter().cloned().enumerate() {
                 let target_label = format!("{}:{}", hop_cfg.host, hop_cfg.port);
+                let hop_emitter = progress.for_hop(idx, hop_total);
+                hop_emitter.info(
+                    SshConnectStage::ProxyJump,
+                    format!(
+                        "Connecting jump hop {}/{hop_total}: {}@{target_label}...",
+                        idx + 1,
+                        hop_cfg.username
+                    ),
+                );
+                if let Some(child_sink) = progress.hop_sink(idx, hop_total) {
+                    hop_cfg.progress_sink = Some(child_sink);
+                }
+
                 let hop_session = if let Some(prev) = jump_sessions.last() {
+                    hop_emitter.info(
+                        SshConnectStage::ProxyJump,
+                        format!(
+                            "Opening direct-tcpip tunnel through {}:{} to {target_label}...",
+                            prev.remote_host(),
+                            prev.remote_port()
+                        ),
+                    );
                     let stream = prev
                         .open_direct_tcpip(&hop_cfg.host, u32::from(hop_cfg.port), "127.0.0.1", 0)
                         .await
-                        .map_err(|source| SshError::ProxyJumpFailed {
-                            hop: idx,
-                            target: target_label.clone(),
-                            source: Box::new(source),
+                        .map_err(|source| {
+                            hop_emitter.error(
+                                SshConnectStage::ProxyJump,
+                                format!("Jump tunnel to {target_label} failed: {source}"),
+                            );
+                            SshError::ProxyJumpFailed {
+                                hop: idx,
+                                target: target_label.clone(),
+                                source: Box::new(source),
+                            }
                         })?;
-                    Self::connect_over_stream(hop_cfg, stream, Vec::new())
-                        .await
-                        .map_err(|source| SshError::ProxyJumpFailed {
-                            hop: idx,
-                            target: target_label,
-                            source: Box::new(source),
-                        })?
+                    Self::connect_over_stream_with_progress(
+                        hop_cfg,
+                        stream,
+                        Vec::new(),
+                        hop_emitter.clone(),
+                    )
+                    .await
+                    .map_err(|source| SshError::ProxyJumpFailed {
+                        hop: idx,
+                        target: target_label.clone(),
+                        source: Box::new(source),
+                    })?
                 } else {
                     Self::connect(hop_cfg)
                         .await
                         .map_err(|source| SshError::ProxyJumpFailed {
                             hop: idx,
-                            target: target_label,
+                            target: target_label.clone(),
                             source: Box::new(source),
                         })?
                 };
+                hop_emitter.success(
+                    SshConnectStage::ProxyJump,
+                    format!("Jump hop {}/{hop_total} ({target_label}) ready", idx + 1),
+                );
                 jump_sessions.push(hop_session);
             }
 
             let last_jump = jump_sessions
                 .last()
                 .expect("jump_chain was checked non-empty");
+            progress.info(
+                SshConnectStage::ProxyJump,
+                format!(
+                    "Opening direct-tcpip tunnel via {}:{} -> {}:{}...",
+                    last_jump.remote_host(),
+                    last_jump.remote_port(),
+                    config.host,
+                    config.port
+                ),
+            );
             let tunnel_stream = last_jump
                 .open_direct_tcpip(&config.host, u32::from(config.port), "127.0.0.1", 0)
                 .await
-                .map_err(|source| SshError::ProxyJumpFailed {
-                    hop: jump_sessions.len(),
-                    target: format!("{}:{}", config.host, config.port),
-                    source: Box::new(source),
+                .map_err(|source| {
+                    progress.error(
+                        SshConnectStage::ProxyJump,
+                        format!(
+                            "Failed to open jump tunnel to {}:{}: {source}",
+                            config.host, config.port
+                        ),
+                    );
+                    SshError::ProxyJumpFailed {
+                        hop: jump_sessions.len(),
+                        target: format!("{}:{}", config.host, config.port),
+                        source: Box::new(source),
+                    }
                 })?;
+            progress.success(
+                SshConnectStage::ProxyJump,
+                format!(
+                    "ProxyJump tunnel established to {}:{}",
+                    config.host, config.port
+                ),
+            );
 
-            Self::connect_over_stream(config, tunnel_stream, jump_sessions).await
+            Self::connect_over_stream_with_progress(config, tunnel_stream, jump_sessions, progress)
+                .await
         })
     }
 
     async fn connect_direct(
         config: SshConnectConfig,
         jump_sessions: Vec<SshSession>,
+        progress: ProgressEmitter,
     ) -> SshResult<Self> {
         let connect_timeout = config.connect_timeout;
-        let addr = (config.host.as_str(), config.port);
-        let tcp = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr))
+        let dial_started = Instant::now();
+
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = config.host.trim().parse::<IpAddr>() {
+            let sock = SocketAddr::new(ip, config.port);
+            progress.emit(
+                SshProgressEvent::new(
+                    SshConnectStage::DnsResolve,
+                    SshProgressLevel::Success,
+                    format!("Direct IP target {sock}"),
+                    progress.elapsed_ms(),
+                )
+                .with_remote_addr(sock.to_string()),
+            );
+            vec![sock]
+        } else {
+            progress.info(
+                SshConnectStage::DnsResolve,
+                format!("Resolving hostname {}:{}...", config.host, config.port),
+            );
+            let dns_started = Instant::now();
+            let resolved: Vec<SocketAddr> = tokio::time::timeout(
+                connect_timeout,
+                tokio::net::lookup_host((config.host.as_str(), config.port)),
+            )
             .await
-            .map_err(|_| SshError::Timeout(connect_timeout))??;
+            .map_err(|_| {
+                progress.error(
+                    SshConnectStage::DnsResolve,
+                    format!(
+                        "DNS resolution timed out after {}s",
+                        connect_timeout.as_secs()
+                    ),
+                );
+                SshError::Timeout(connect_timeout)
+            })?
+            .map_err(|err| {
+                progress.error(
+                    SshConnectStage::DnsResolve,
+                    format!("DNS resolution failed for {}: {err}", config.host),
+                );
+                SshError::Io(err)
+            })?
+            .collect();
+            if resolved.is_empty() {
+                let err = std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("no IP addresses resolved for {}", config.host),
+                );
+                progress.error(SshConnectStage::DnsResolve, err.to_string());
+                return Err(SshError::Io(err));
+            }
+            let dns_ms = dns_started.elapsed().as_millis();
+            let first = resolved[0];
+            progress.emit(
+                SshProgressEvent::new(
+                    SshConnectStage::DnsResolve,
+                    SshProgressLevel::Success,
+                    format!(
+                        "Resolved {} -> {first} ({} addr(s), {dns_ms} ms)",
+                        config.host,
+                        resolved.len()
+                    ),
+                    progress.elapsed_ms(),
+                )
+                .with_remote_addr(first.to_string()),
+            );
+            resolved
+        };
+
+        let remaining = connect_timeout.saturating_sub(dial_started.elapsed());
+        if remaining.is_zero() {
+            progress.error(
+                SshConnectStage::TcpConnect,
+                format!("Connection timed out after {}s", connect_timeout.as_secs()),
+            );
+            return Err(SshError::Timeout(connect_timeout));
+        }
+
+        let target_label = addrs
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{}:{}", config.host, config.port));
+        progress.info(
+            SshConnectStage::TcpConnect,
+            format!(
+                "Dialing TCP {target_label} (timeout {}s)...",
+                connect_timeout.as_secs()
+            ),
+        );
+
+        let tcp_started = Instant::now();
+        let tcp = tokio::time::timeout(remaining, tokio::net::TcpStream::connect(&addrs[..]))
+            .await
+            .map_err(|_| {
+                progress.error(
+                    SshConnectStage::TcpConnect,
+                    format!(
+                        "TCP connect to {target_label} timed out after {}s",
+                        connect_timeout.as_secs()
+                    ),
+                );
+                SshError::Timeout(connect_timeout)
+            })?
+            .map_err(|err| {
+                progress.error(
+                    SshConnectStage::TcpConnect,
+                    format!("TCP connect to {target_label} failed: {err}"),
+                );
+                SshError::Io(err)
+            })?;
+        let tcp_ms = tcp_started.elapsed().as_millis();
+        let peer_str = tcp
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or(target_label);
         if config.nodelay {
             let _ = tcp.set_nodelay(true);
         }
-        Self::connect_over_stream(config, tcp, jump_sessions).await
+        progress.emit(
+            SshProgressEvent::new(
+                SshConnectStage::TcpConnect,
+                SshProgressLevel::Success,
+                format!("TCP connected to {peer_str} ({tcp_ms} ms)"),
+                progress.elapsed_ms(),
+            )
+            .with_remote_addr(peer_str),
+        );
+
+        Self::connect_over_stream_with_progress(config, tcp, jump_sessions, progress).await
     }
 
     /// Connect and authenticate over any async byte stream (TCP socket or ProxyJump `ChannelStream`).
@@ -509,6 +731,19 @@ impl SshSession {
         config: SshConnectConfig,
         stream: S,
         jump_sessions: Vec<SshSession>,
+    ) -> SshResult<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let progress = ProgressEmitter::new(config.progress_sink.clone(), Instant::now());
+        Self::connect_over_stream_with_progress(config, stream, jump_sessions, progress).await
+    }
+
+    async fn connect_over_stream_with_progress<S>(
+        config: SshConnectConfig,
+        stream: S,
+        jump_sessions: Vec<SshSession>,
+        progress: ProgressEmitter,
     ) -> SshResult<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -525,17 +760,50 @@ impl SshSession {
             connected: Arc::clone(&connected),
             events_tx: events_tx.clone(),
             forwarded_router: Arc::clone(&forwarded_router),
+            progress: Some(progress.clone()),
         };
 
         let russh_cfg = config.to_russh_config();
         let connect_timeout = config.connect_timeout;
 
+        progress.info(
+            SshConnectStage::Handshake,
+            "Negotiating SSH-2.0 transport protocol and key exchange...",
+        );
+        let kex_started = Instant::now();
         let mut handle = tokio::time::timeout(
             connect_timeout,
             client::connect_stream(russh_cfg, stream, handler),
         )
         .await
-        .map_err(|_| SshError::Timeout(connect_timeout))??;
+        .map_err(|_| {
+            progress.error(
+                SshConnectStage::Handshake,
+                format!(
+                    "SSH transport handshake timed out after {}s",
+                    connect_timeout.as_secs()
+                ),
+            );
+            SshError::Timeout(connect_timeout)
+        })?
+        .map_err(|err| {
+            // Host-key errors already emitted a HostKeyVerify error line.
+            if !matches!(
+                err,
+                SshError::HostKeyRejected { .. } | SshError::HostKeyMismatch { .. }
+            ) {
+                progress.error(
+                    SshConnectStage::Handshake,
+                    format!("SSH handshake failed: {err}"),
+                );
+            }
+            err
+        })?;
+        let kex_ms = kex_started.elapsed().as_millis();
+        progress.success(
+            SshConnectStage::Handshake,
+            format!("SSH-2.0 transport encrypted ({kex_ms} ms)"),
+        );
 
         let outcome = tokio::time::timeout(
             connect_timeout,
@@ -547,10 +815,20 @@ impl SshSession {
                 config.secret_store.as_ref(),
                 &config.auth_callbacks,
                 config.agent_socket_override.as_deref(),
+                Some(&progress),
             ),
         )
         .await
-        .map_err(|_| SshError::Timeout(connect_timeout))??;
+        .map_err(|_| {
+            progress.error(
+                SshConnectStage::Authenticate,
+                format!(
+                    "SSH authentication timed out after {}s",
+                    connect_timeout.as_secs()
+                ),
+            );
+            SshError::Timeout(connect_timeout)
+        })??;
 
         connected.store(true, Ordering::Release);
 

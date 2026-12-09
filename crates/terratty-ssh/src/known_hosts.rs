@@ -12,6 +12,7 @@ use terratty_core::{KnownHostEntry, Vault};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{SshError, SshResult};
+use crate::progress::{ProgressEmitter, SshConnectStage, SshProgressEvent, SshProgressLevel};
 
 /// Interactive host key verification challenge emitted before completing an SSH handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,34 +590,133 @@ pub(crate) async fn verify_server_key_strict(
     pubkey: &PublicKey,
     store: &KnownHostsStore,
     verifier: Option<&HostKeyVerifierFn>,
+    progress: Option<&ProgressEmitter>,
 ) -> SshResult<()> {
+    let key_type = pubkey.algorithm().as_str().to_string();
+    let fingerprint = public_key_fingerprint_sha256(pubkey);
+    if let Some(p) = progress {
+        p.emit(
+            SshProgressEvent::new(
+                SshConnectStage::HostKeyVerify,
+                SshProgressLevel::Info,
+                format!("Server presented {key_type} key ({fingerprint})"),
+                p.elapsed_ms(),
+            )
+            .with_host_key(key_type.clone(), fingerprint.clone()),
+        );
+    }
+
     match store.verify_key(host, port, pubkey)? {
-        HostKeyStatus::Trusted => Ok(()),
+        HostKeyStatus::Trusted => {
+            if let Some(p) = progress {
+                p.emit(
+                    SshProgressEvent::new(
+                        SshConnectStage::HostKeyVerify,
+                        SshProgressLevel::Success,
+                        format!("Host key verified against trusted known_hosts ({key_type})"),
+                        p.elapsed_ms(),
+                    )
+                    .with_host_key(key_type, fingerprint),
+                );
+            }
+            Ok(())
+        }
         HostKeyStatus::Revoked {
             host_pattern,
             fingerprint_sha256,
-        } => Err(SshError::HostKeyRejected {
-            host: host_pattern,
-            port,
-            reason: format!("host key {fingerprint_sha256} is marked @revoked"),
-        }),
+        } => {
+            if let Some(p) = progress {
+                p.emit(
+                    SshProgressEvent::new(
+                        SshConnectStage::HostKeyVerify,
+                        SshProgressLevel::Error,
+                        format!("Host key {fingerprint_sha256} is marked @revoked"),
+                        p.elapsed_ms(),
+                    )
+                    .with_host_key(key_type, fingerprint_sha256.clone()),
+                );
+            }
+            Err(SshError::HostKeyRejected {
+                host: host_pattern,
+                port,
+                reason: format!("host key {fingerprint_sha256} is marked @revoked"),
+            })
+        }
         HostKeyStatus::Unknown { challenge } => {
+            if let Some(p) = progress {
+                p.emit(
+                    SshProgressEvent::new(
+                        SshConnectStage::HostKeyVerify,
+                        SshProgressLevel::Warn,
+                        format!(
+                            "Unknown host key for {} ({}); waiting for user confirmation",
+                            challenge.host_pattern, challenge.key_type
+                        ),
+                        p.elapsed_ms(),
+                    )
+                    .with_waiting_for_user(true)
+                    .with_host_key(
+                        challenge.key_type.clone(),
+                        challenge.fingerprint_sha256.clone(),
+                    ),
+                );
+            }
             let decision = match verifier {
                 Some(cb) => cb(challenge.clone()).await,
                 None => HostKeyDecision::Reject,
             };
             match decision {
-                HostKeyDecision::Reject => Err(SshError::HostKeyRejected {
-                    host: host.to_string(),
-                    port,
-                    reason: format!(
-                        "unknown host key {} ({}) rejected",
-                        challenge.key_type, challenge.fingerprint_sha256
-                    ),
-                }),
-                HostKeyDecision::AcceptOnce => Ok(()),
+                HostKeyDecision::Reject => {
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::HostKeyVerify,
+                                SshProgressLevel::Error,
+                                format!("Unknown host key rejected ({})", challenge.key_type),
+                                p.elapsed_ms(),
+                            )
+                            .with_host_key(
+                                challenge.key_type.clone(),
+                                challenge.fingerprint_sha256.clone(),
+                            ),
+                        );
+                    }
+                    Err(SshError::HostKeyRejected {
+                        host: host.to_string(),
+                        port,
+                        reason: format!(
+                            "unknown host key {} ({}) rejected",
+                            challenge.key_type, challenge.fingerprint_sha256
+                        ),
+                    })
+                }
+                HostKeyDecision::AcceptOnce => {
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::HostKeyVerify,
+                                SshProgressLevel::Success,
+                                "Host key accepted for this session only",
+                                p.elapsed_ms(),
+                            )
+                            .with_host_key(challenge.key_type, challenge.fingerprint_sha256),
+                        );
+                    }
+                    Ok(())
+                }
                 HostKeyDecision::TrustAndSave => {
                     store.save_key(host, port, pubkey)?;
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::HostKeyVerify,
+                                SshProgressLevel::Success,
+                                "Host key trusted and saved to known_hosts",
+                                p.elapsed_ms(),
+                            )
+                            .with_host_key(challenge.key_type, challenge.fingerprint_sha256),
+                        );
+                    }
                     Ok(())
                 }
             }
@@ -627,20 +727,72 @@ pub(crate) async fn verify_server_key_strict(
                 .clone()
                 .unwrap_or_else(|| "unknown".to_string());
             let actual = challenge.fingerprint_sha256.clone();
+            if let Some(p) = progress {
+                p.emit(
+                    SshProgressEvent::new(
+                        SshConnectStage::HostKeyVerify,
+                        SshProgressLevel::Warn,
+                        format!(
+                            "Host key mismatch for {} (previous {expected}); waiting for user decision",
+                            challenge.host_pattern
+                        ),
+                        p.elapsed_ms(),
+                    )
+                    .with_waiting_for_user(true)
+                    .with_host_key(challenge.key_type.clone(), actual.clone()),
+                );
+            }
             let decision = match verifier {
                 Some(cb) => cb(challenge.clone()).await,
                 None => HostKeyDecision::Reject,
             };
             match decision {
-                HostKeyDecision::Reject => Err(SshError::HostKeyMismatch {
-                    host: host.to_string(),
-                    port,
-                    expected,
-                    actual,
-                }),
-                HostKeyDecision::AcceptOnce => Ok(()),
+                HostKeyDecision::Reject => {
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::HostKeyVerify,
+                                SshProgressLevel::Error,
+                                "Mismatched host key rejected",
+                                p.elapsed_ms(),
+                            )
+                            .with_host_key(challenge.key_type, actual.clone()),
+                        );
+                    }
+                    Err(SshError::HostKeyMismatch {
+                        host: host.to_string(),
+                        port,
+                        expected,
+                        actual,
+                    })
+                }
+                HostKeyDecision::AcceptOnce => {
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::HostKeyVerify,
+                                SshProgressLevel::Warn,
+                                "Mismatched host key accepted for this session only",
+                                p.elapsed_ms(),
+                            )
+                            .with_host_key(challenge.key_type, actual),
+                        );
+                    }
+                    Ok(())
+                }
                 HostKeyDecision::TrustAndSave => {
                     store.save_key(host, port, pubkey)?;
+                    if let Some(p) = progress {
+                        p.emit(
+                            SshProgressEvent::new(
+                                SshConnectStage::HostKeyVerify,
+                                SshProgressLevel::Success,
+                                "Updated host key trusted and saved to known_hosts",
+                                p.elapsed_ms(),
+                            )
+                            .with_host_key(challenge.key_type, actual),
+                        );
+                    }
                     Ok(())
                 }
             }

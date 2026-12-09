@@ -114,6 +114,8 @@ pub type LiveSshSessionLookup = Arc<dyn Fn() -> Option<SshSession> + Send + Sync
 pub type SshConnectConfigFactory = Arc<dyn Fn() -> ForwardResult<SshConnectConfig> + Send + Sync>;
 /// Callback invoked whenever [`SshTransportProvider`] establishes a fresh [`SshSession`].
 pub type SshSessionConnectedCallback = Arc<dyn Fn(SshSession) + Send + Sync>;
+/// Callback invoked whenever [`SshTransportProvider`] fails to establish a fresh [`SshSession`].
+pub type SshSessionFailedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Reconnecting [`TransportProvider`] backed by [`terratty_ssh::SshSession`].
 ///
@@ -123,6 +125,7 @@ pub struct SshTransportProvider {
     live_session: Option<LiveSshSessionLookup>,
     config_factory: SshConnectConfigFactory,
     on_connected: Option<SshSessionConnectedCallback>,
+    on_failed: Option<SshSessionFailedCallback>,
     connect_lock: Arc<AsyncMutex<()>>,
 }
 
@@ -133,6 +136,7 @@ impl SshTransportProvider {
             live_session: None,
             config_factory,
             on_connected: None,
+            on_failed: None,
             connect_lock: Arc::new(AsyncMutex::new(())),
         }
     }
@@ -146,6 +150,12 @@ impl SshTransportProvider {
     /// Attach a callback invoked whenever a fresh [`SshSession`] is established.
     pub fn with_on_connected(mut self, callback: SshSessionConnectedCallback) -> Self {
         self.on_connected = Some(callback);
+        self
+    }
+
+    /// Attach a callback invoked whenever dialing a fresh [`SshSession`] fails.
+    pub fn with_on_failed(mut self, callback: SshSessionFailedCallback) -> Self {
+        self.on_failed = Some(callback);
         self
     }
 
@@ -177,7 +187,15 @@ impl TransportProvider for SshTransportProvider {
             }
 
             let cfg = (self.config_factory)()?;
-            let session = SshSession::connect(cfg).await?;
+            let session = match SshSession::connect(cfg).await {
+                Ok(session) => session,
+                Err(err) => {
+                    if let Some(ref cb) = self.on_failed {
+                        cb(&err.to_string());
+                    }
+                    return Err(err.into());
+                }
+            };
             if let Some(ref cb) = self.on_connected {
                 cb(session.clone());
             }

@@ -479,3 +479,105 @@ async fn remote_tcpip_forward_roundtrip_and_cancel() {
         .expect("cancel forward");
     session.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn progress_sink_emits_ordered_handshake_stages_without_leaking_secrets() {
+    use std::sync::Mutex;
+
+    use crate::progress::{SshConnectStage, SshProgressEvent, SshProgressLevel};
+
+    let secret_pw = "ultra-secret-pass-987123";
+    let server = TestSshServer::start(
+        TestServerConfig::new()
+            .with_password("alice", secret_pw)
+            .with_banner("Welcome banner"),
+    )
+    .await
+    .expect("start server");
+
+    let captured: Arc<Mutex<Vec<SshProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_cb = Arc::clone(&captured);
+
+    let cfg = SshConnectConfig::new(server.host(), server.port(), "alice")
+        .with_auth(vec![SshAuthMethod::Password(SecretString::new(secret_pw))])
+        .with_known_hosts(KnownHostsStore::empty())
+        .with_host_key_verifier(accept_once_verifier())
+        .with_progress_sink(Arc::new(move |ev| {
+            captured_cb.lock().expect("lock").push(ev);
+        }));
+
+    let session = SshSession::connect(cfg)
+        .await
+        .expect("connect with progress");
+    session.disconnect().await.unwrap();
+
+    let events = captured.lock().expect("lock").clone();
+    let stages: Vec<SshConnectStage> = events.iter().map(|e| e.stage).collect();
+    assert!(
+        stages.contains(&SshConnectStage::DnsResolve),
+        "stages={stages:?}"
+    );
+    assert!(
+        stages.contains(&SshConnectStage::TcpConnect),
+        "stages={stages:?}"
+    );
+    assert!(
+        stages.contains(&SshConnectStage::Handshake),
+        "stages={stages:?}"
+    );
+    assert!(
+        stages.contains(&SshConnectStage::HostKeyVerify),
+        "stages={stages:?}"
+    );
+    assert!(
+        stages.contains(&SshConnectStage::Authenticate),
+        "stages={stages:?}"
+    );
+
+    assert!(
+        events
+            .iter()
+            .any(|e| e.fingerprint.as_deref() == Some(server.host_fingerprint_sha256())),
+        "expected server fingerprint in progress events"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.stage == SshConnectStage::Authenticate
+                && e.level == SshProgressLevel::Success
+                && e.auth_method.as_deref() == Some("password")
+        }),
+        "expected password auth success event"
+    );
+    for ev in &events {
+        assert!(
+            !ev.message.contains(secret_pw),
+            "progress log leaked secret password: {}",
+            ev.message
+        );
+    }
+
+    // Verify failure emits an error event on Authenticate without leaking the wrong password.
+    let bad_captured: Arc<Mutex<Vec<SshProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let bad_cb = Arc::clone(&bad_captured);
+    let bad_pw = "wrong-secret-456";
+    let bad_cfg = SshConnectConfig::new(server.host(), server.port(), "alice")
+        .with_auth(vec![SshAuthMethod::Password(SecretString::new(bad_pw))])
+        .with_known_hosts(KnownHostsStore::empty())
+        .with_host_key_verifier(accept_once_verifier())
+        .with_progress_sink(Arc::new(move |ev| {
+            bad_cb.lock().expect("lock").push(ev);
+        }));
+    let _ = SshSession::connect(bad_cfg)
+        .await
+        .expect_err("wrong password must fail");
+    let bad_events = bad_captured.lock().expect("lock").clone();
+    assert!(
+        bad_events
+            .iter()
+            .any(|e| e.stage == SshConnectStage::Authenticate && e.level == SshProgressLevel::Error),
+        "expected auth error progress event"
+    );
+    for ev in &bad_events {
+        assert!(!ev.message.contains(bad_pw));
+    }
+}

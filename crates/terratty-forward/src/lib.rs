@@ -18,8 +18,9 @@ pub use stats::{
 };
 pub use transport::{
     AsyncStream, BoxFuture, BoxedStream, ForwardedConnection, LiveSshSessionLookup,
-    SshConnectConfigFactory, SshSessionConnectedCallback, SshTransportProvider, SshTunnelTransport,
-    StaticTransportProvider, TransportProvider, TunnelTransport, box_stream,
+    SshConnectConfigFactory, SshSessionConnectedCallback, SshSessionFailedCallback,
+    SshTransportProvider, SshTunnelTransport, StaticTransportProvider, TransportProvider,
+    TunnelTransport, box_stream,
 };
 
 /// Smoke check confirming `terratty-forward` links cleanly against `terratty-core` and `terratty-ssh`.
