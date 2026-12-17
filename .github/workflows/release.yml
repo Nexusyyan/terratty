@@ -278,6 +278,11 @@ jobs:
     if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -301,12 +306,94 @@ jobs:
           import hashlib
           import json
           import os
+          import re
+          import subprocess
           from pathlib import Path
 
           tag = os.environ["RELEASE_TAG"].strip()
           version = tag.lstrip("v")
           repo = os.environ["GH_REPOSITORY"].strip()
           base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def git_cmd(*args: str) -> str:
+              return subprocess.check_output(
+                  ["git", "-C", "..", *args],
+                  text=True,
+                  encoding="utf-8",
+              ).strip()
+
+          head_sha = git_cmd("rev-parse", "HEAD")
+          raw_tags = git_cmd("tag", "--merged", "HEAD", "--sort=-v:refname").splitlines()
+          semver_re = re.compile(r"^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$")
+          prev_tag = ""
+          for candidate in raw_tags:
+              candidate = candidate.strip()
+              if not candidate or candidate == tag or not semver_re.match(candidate):
+                  continue
+              if git_cmd("rev-parse", f"{candidate}^{{commit}}") != head_sha:
+                  prev_tag = candidate
+                  break
+
+          log_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          raw_log = git_cmd("log", log_range, "--no-merges", "--max-count=50", "--pretty=format:%h%x09%s")
+          all_commits = []
+          for line in raw_log.splitlines():
+              parts = line.split("\t", 1)
+              sha = parts[0].strip() if len(parts) == 2 else ""
+              subj = parts[1].strip() if len(parts) == 2 else line.strip()
+              subj = re.sub(r"\s*\[(skip ci|ci skip)\]\s*", " ", subj, flags=re.IGNORECASE).strip()
+              if subj:
+                  all_commits.append((sha, subj))
+
+          noise_re = re.compile(
+              r"^(chore\(release\)\s*:|release\s*:\s*v?\d+\.\d+\.\d+|bump version to v?\d+\.\d+\.\d+)",
+              re.IGNORECASE,
+          )
+          filtered = [c for c in all_commits if not noise_re.match(c[1])]
+          commits = filtered if filtered else all_commits
+
+          buckets = [
+              ("Features", {"feat"}, []),
+              ("Fixes", {"fix"}, []),
+              ("Improvements", {"perf", "refactor"}, []),
+              ("Other Changes", None, []),
+          ]
+          conv_re = re.compile(r"^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$", re.IGNORECASE)
+          for sha, subj in commits:
+              m = conv_re.match(subj)
+              ctype = m.group(1).lower() if m else ""
+              scope = m.group(2).strip() if (m and m.group(2)) else ""
+              breaking = "**[BREAKING]** " if (m and m.group(3)) else ""
+              desc = m.group(4).strip() if m else subj
+              bullet = f"- {breaking}**{scope}**: {desc} (`{sha}`)" if scope else f"- {breaking}{desc} (`{sha}`)"
+              placed = False
+              for _, types, items in buckets:
+                  if types is not None and ctype in types:
+                      items.append(bullet)
+                      placed = True
+                      break
+              if not placed:
+                  buckets[-1][2].append(bullet)
+
+          in_app_lines = ["### What's Changed", ""]
+          has_bullets = False
+          for title, _, items in buckets:
+              if not items:
+                  continue
+              has_bullets = True
+              in_app_lines.append(f"#### {title}")
+              in_app_lines.extend(items)
+              in_app_lines.append("")
+          if not has_bullets:
+              in_app_lines.extend([f"- Maintenance release ({tag}).", ""])
+
+          in_app_notes = "\n".join(in_app_lines).strip()
+          release_changelog_lines = list(in_app_lines)
+          if prev_tag and repo:
+              release_changelog_lines.extend([
+                  f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}",
+                  "",
+              ])
 
           def asset_entry(filename: str, kind: str) -> dict:
               path = Path(filename)
@@ -322,7 +409,7 @@ jobs:
               "version": version,
               "tag": tag,
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": f"TerraTTY {tag} release for macOS (Apple Silicon) and Windows (x64).",
+              "notes": in_app_notes,
               "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
               "platforms": {
                   "macos-aarch64": asset_entry("TerraTTY-macos-arm64.zip", "mac_os_app_zip"),
@@ -338,10 +425,9 @@ jobs:
                   rows.append(f"| `{parts[1]}` | `{parts[0]}` |")
 
           notes_md = "\n".join([
-              f"## TerraTTY {tag}",
-              "",
+              *release_changelog_lines,
               "### Downloads",
-              "- **macOS (Apple Silicon)**: `TerraTTY-macos-arm64.zip` (ad-hoc signed `TerraTTY.app` bundle)",
+              "- **macOS (Apple Silicon)**: `TerraTTY-macos-arm64.zip` (signed `TerraTTY.app` bundle)",
               "- **Windows (x64 Portable)**: `TerraTTY-windows-x64-portable.zip` or standalone `terratty.exe`",
               "- **In-App Auto-Update**: Signed `latest.json` + `latest.json.sig` (Ed25519 + SHA-256 verified)",
               "",
@@ -399,7 +485,6 @@ jobs:
             gh release create "${RELEASE_TAG}" release-files/* \
               --title "TerraTTY ${RELEASE_TAG}" \
               --notes-file release-notes.md \
-              --generate-notes \
               --target "${GITHUB_SHA}" \
               "${PRERELEASE_ARGS[@]}"
           fi

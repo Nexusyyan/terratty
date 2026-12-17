@@ -158,6 +158,162 @@ impl DownloadProgress {
     }
 }
 
+/// Structured, Markdown-cleaned release note line for native in-app rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseNoteLine {
+    Heading(String),
+    Bullet(String),
+    Paragraph(String),
+}
+
+fn strip_inline_markdown(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Convert Markdown link [label](https://...) to label.
+        if bytes[i] == b'['
+            && let Some(close_bracket) = input[i + 1..].find(']')
+        {
+            let after_bracket = i + 1 + close_bracket + 1;
+            if input[after_bracket..].starts_with("(http")
+                && let Some(close_paren) = input[after_bracket + 1..].find(')')
+            {
+                out.push_str(&input[i + 1..i + 1 + close_bracket]);
+                i = after_bracket + 1 + close_paren + 1;
+                continue;
+            }
+        }
+        // Strip ** bold markers.
+        if input[i..].starts_with("**") {
+            i += 2;
+            continue;
+        }
+        // Strip backticks.
+        if bytes[i] == b'`' {
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.trim().to_string()
+}
+
+fn is_skip_section_heading(lower: &str) -> bool {
+    lower.starts_with("downloads")
+        || lower.starts_with("quick start")
+        || lower.starts_with("sha-256 checksums")
+        || lower.starts_with("sha256 checksums")
+        || lower.starts_with("checksums")
+        || lower.starts_with("installation")
+        || lower.starts_with("verification")
+}
+
+/// Parse GitHub release notes or signed `latest.json` notes into clean display lines,
+/// stripping web-only download/SHA-256 tables and raw Markdown markers.
+pub fn parse_release_notes_lines(raw: &str) -> Vec<ReleaseNoteLine> {
+    let mut lines_out = Vec::new();
+    let mut skip_until_level: Option<usize> = None;
+    let mut in_code_fence = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() {
+            continue;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("**full changelog**:")
+            || lower.starts_with("full changelog:")
+            || lower.starts_with("> built transparently from source")
+            || lower.starts_with("> on macos, builds are self-signed")
+        {
+            continue;
+        }
+
+        let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if hash_count > 0 && hash_count <= 6 && trimmed.as_bytes().get(hash_count) == Some(&b' ') {
+            let title_raw = trimmed[hash_count + 1..]
+                .trim()
+                .trim_end_matches('#')
+                .trim();
+            let title = title_raw.split(" / ").next().unwrap_or(title_raw).trim();
+            let title_lower = title.to_ascii_lowercase();
+
+            if let Some(level) = skip_until_level
+                && hash_count <= level
+            {
+                skip_until_level = None;
+            }
+            if is_skip_section_heading(&title_lower) {
+                skip_until_level = Some(hash_count);
+                continue;
+            }
+            if skip_until_level.is_some() {
+                continue;
+            }
+            if title_lower == "what's changed"
+                || title_lower == "whats changed"
+                || (hash_count <= 2 && title_lower.contains(" v") && title_lower.contains('.'))
+            {
+                continue;
+            }
+            if !title.is_empty() {
+                lines_out.push(ReleaseNoteLine::Heading(strip_inline_markdown(title)));
+            }
+            continue;
+        }
+
+        if skip_until_level.is_some() {
+            continue;
+        }
+
+        if (trimmed.starts_with('|') && trimmed.ends_with('|'))
+            || trimmed.chars().all(|c| matches!(c, '-' | '*' | '_'))
+        {
+            continue;
+        }
+
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            let clean = strip_inline_markdown(rest);
+            if !clean.is_empty() {
+                lines_out.push(ReleaseNoteLine::Bullet(clean));
+            }
+            continue;
+        }
+
+        let cleaned = strip_inline_markdown(trimmed.trim_start_matches('>').trim());
+        if !cleaned.is_empty() {
+            lines_out.push(ReleaseNoteLine::Paragraph(cleaned));
+        }
+    }
+
+    // Prune dangling section headings without following content.
+    let mut pruned = Vec::with_capacity(lines_out.len());
+    for i in 0..lines_out.len() {
+        if matches!(lines_out[i], ReleaseNoteLine::Heading(_))
+            && !matches!(
+                lines_out.get(i + 1),
+                Some(ReleaseNoteLine::Bullet(_) | ReleaseNoteLine::Paragraph(_))
+            )
+        {
+            continue;
+        }
+        pruned.push(lines_out[i].clone());
+    }
+    pruned
+}
+
 /// Verified downloaded update staged on disk, ready for atomic install and relaunch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedUpdate {
@@ -1297,6 +1453,44 @@ mod tests {
 
         verify_ed25519_signature(msg, &sig_b64, &pub_b64).unwrap();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_release_notes_strips_downloads_and_markdown_markers() {
+        let raw = "\
+### What's Changed
+
+#### Features
+- **terminal**: add smooth wheel scrolling (`abc1234`)
+
+#### Fixes
+- **updater**: preserve [release guide](https://example.com/guide) wording
+
+**Full Changelog**: https://github.com/Nexusyyan/terratty/compare/v0.2.9...v0.2.10
+
+### Downloads
+| File | SHA-256 |
+| :--- | :--- |
+| `terratty.exe` | `deadbeef` |
+";
+        let lines = parse_release_notes_lines(raw);
+        assert_eq!(
+            lines,
+            vec![
+                ReleaseNoteLine::Heading("Features".to_string()),
+                ReleaseNoteLine::Bullet(
+                    "terminal: add smooth wheel scrolling (abc1234)".to_string()
+                ),
+                ReleaseNoteLine::Heading("Fixes".to_string()),
+                ReleaseNoteLine::Bullet("updater: preserve release guide wording".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_release_notes_handles_legacy_downloads_only_body() {
+        let raw = "### Downloads\n| File | SHA-256 |\n| --- | --- |\n| `terratty.exe` | `1234` |";
+        assert!(parse_release_notes_lines(raw).is_empty());
     }
 
     #[cfg(target_os = "windows")]

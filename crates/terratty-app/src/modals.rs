@@ -3063,14 +3063,65 @@ fn render_updater_card(
                             .text_color(rgb_hsla(palette.accent_text))
                             .child(SharedString::from(headline)),
                     )
-                    .children((!avail.notes.trim().is_empty()).then(|| {
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(rgb_hsla(palette.text_secondary))
-                            .max_h(px(48.0))
-                            .overflow_hidden()
-                            .child(SharedString::from(avail.notes.clone()))
-                    }))
+                    .children({
+                        let parsed_notes =
+                            terratty_core::updater::parse_release_notes_lines(&avail.notes);
+                        (!parsed_notes.is_empty()).then(|| {
+                            let mut notes_box = div()
+                                .id("updater-release-notes")
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .rounded(px(8.0))
+                                .bg(rgb_hsla(palette.bg_subtle))
+                                .border_1()
+                                .border_color(rgba_hsla(palette.border_subtle))
+                                .px(px(10.0))
+                                .py(px(8.0));
+                            for line in parsed_notes {
+                                match line {
+                                    terratty_core::updater::ReleaseNoteLine::Heading(text) => {
+                                        notes_box = notes_box.child(
+                                            div()
+                                                .pt(px(2.0))
+                                                .text_size(px(11.0))
+                                                .font_semibold()
+                                                .text_color(rgb_hsla(palette.text_primary))
+                                                .child(SharedString::from(text)),
+                                        );
+                                    }
+                                    terratty_core::updater::ReleaseNoteLine::Bullet(text) => {
+                                        notes_box = notes_box.child(
+                                            div()
+                                                .flex()
+                                                .gap(px(6.0))
+                                                .text_size(px(12.0))
+                                                .text_color(rgb_hsla(palette.text_secondary))
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb_hsla(palette.text_muted))
+                                                        .child(SharedString::from("-")),
+                                                )
+                                                .child(
+                                                    div().flex_1().child(SharedString::from(text)),
+                                                ),
+                                        );
+                                    }
+                                    terratty_core::updater::ReleaseNoteLine::Paragraph(text) => {
+                                        notes_box = notes_box.child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb_hsla(palette.text_secondary))
+                                                .child(SharedString::from(text)),
+                                        );
+                                    }
+                                }
+                            }
+                            notes_box
+                        })
+                    })
                     .child(
                         div()
                             .flex()
