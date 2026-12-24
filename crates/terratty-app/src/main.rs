@@ -24,12 +24,22 @@ mod vaults_view;
 mod workspace;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use clap::{Parser, Subcommand};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     App, AppContext, KeyBinding, Menu, MenuItem, SystemMenuType, WeakEntity, WindowAppearance,
     WindowOptions, px, size,
+};
+use serde_json::json;
+use terratty_core::{
+    ActionSource, AiCore, AppResult, CliStructuredOutput, DebugBundleArgs, DeleteForwardArgs,
+    DeleteHostArgs, DeleteScriptArgs, ListForwardsArgs, ListHostsArgs, ListScriptsArgs,
+    TailLogsArgs, UpsertForwardArgs, UpsertGroupArgs, UpsertHostArgs, UpsertScriptArgs,
+    init_logging, mcp_config_snippet, profile_log_dir, resolve_profile_dir, run_cli_structured,
+    run_mcp_stdio,
 };
 
 use crate::assets::AppAssets;
@@ -40,6 +50,169 @@ use crate::theme::apply_warm_theme;
 use crate::workspace::WorkspaceView;
 
 gpui_kit::actions!(terratty, [Quit]);
+
+#[derive(Parser)]
+#[command(
+    name = "terratty",
+    version,
+    about = "TerraTTY -- Pure-Rust GPU SSH, SFTP & Local Terminal Workspace"
+)]
+struct AppCli {
+    /// Emit a single machine-readable JSON envelope on stdout.
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Isolated profile directory (vault, settings, logs, IPC). Never touch real user data in tests.
+    #[arg(
+        long,
+        global = true,
+        env = "TERRATTY_PROFILE",
+        aliases = ["data-dir", "audit-data-dir"]
+    )]
+    profile: Option<PathBuf>,
+
+    /// Open a new local terminal tab in DIR.
+    #[arg(long, alias = "working-directory")]
+    cwd: Option<PathBuf>,
+
+    /// Open the new local terminal tab with Administrator privileges (UAC).
+    #[arg(long, alias = "elevated")]
+    admin: bool,
+
+    /// Open a new WSL terminal tab (default or named distro via --wsl=<DISTRO>, Windows only).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    wsl: Option<String>,
+
+    /// Open a new WSL terminal tab for the named distribution.
+    #[arg(long = "wsl-distro")]
+    wsl_distro: Option<String>,
+
+    /// Open a new local terminal tab in the current directory.
+    #[arg(long = "new-tab", alias = "new-terminal")]
+    new_tab: bool,
+
+    /// Always open a new window instead of reusing a running instance.
+    #[arg(long = "new-window")]
+    new_window: bool,
+
+    /// Open a panel or modal on launch.
+    #[arg(long = "open-panel")]
+    open_panel: Option<String>,
+
+    /// Override UI theme (light, dark, system).
+    #[arg(long)]
+    theme: Option<String>,
+
+    /// Override UI locale (en, zh-CN).
+    #[arg(long)]
+    locale: Option<String>,
+
+    /// Launch with sample data in the active profile directory.
+    #[arg(long = "demo-workspace")]
+    demo_workspace: bool,
+
+    #[command(subcommand)]
+    command: Option<TopCommand>,
+}
+
+#[derive(Subcommand)]
+enum TopCommand {
+    /// Run read-only self-diagnostics with remediation hints.
+    Doctor,
+    /// Return a read-only runtime state snapshot (redacted).
+    Status,
+    /// Tail structured JSONL logs from the active profile.
+    Logs(TailLogsArgs),
+    /// Export a redacted offline diagnostic bundle ZIP.
+    #[command(name = "debug-bundle")]
+    DebugBundle(DebugBundleArgs),
+    /// Serve official MCP over stdio (stdout is reserved for protocol frames).
+    Mcp {
+        /// Print a ready-to-paste MCP client config JSON and exit.
+        #[arg(long = "print-config")]
+        print_config: bool,
+    },
+    /// Manage saved SSH hosts.
+    #[command(alias = "hosts")]
+    Host {
+        #[command(subcommand)]
+        action: HostAction,
+    },
+    /// Manage saved host groups.
+    #[command(alias = "groups")]
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
+    /// Manage saved Quick Scripts.
+    #[command(alias = "scripts")]
+    Script {
+        #[command(subcommand)]
+        action: ScriptAction,
+    },
+    /// Manage saved SSH port-forwarding rules (-L/-R/-D).
+    #[command(aliases = ["forwards", "tunnel", "tunnels"])]
+    Forward {
+        #[command(subcommand)]
+        action: ForwardAction,
+    },
+    /// Inspect trusted SSH server host keys stored in the vault.
+    #[command(name = "known-hosts", alias = "known_hosts")]
+    KnownHosts {
+        #[command(subcommand)]
+        action: Option<KnownHostsAction>,
+    },
+    /// Backward-compatible legacy headless CLI namespace (`terratty cli ...`).
+    Cli {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Internal elevated PTY helper process.
+    #[command(name = "elevated-pty", hide = true)]
+    ElevatedPty {
+        #[arg(long)]
+        spec: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostAction {
+    List(ListHostsArgs),
+    #[command(aliases = ["add", "set"])]
+    Upsert(Box<UpsertHostArgs>),
+    #[command(alias = "rm")]
+    Delete(DeleteHostArgs),
+}
+
+#[derive(Subcommand)]
+enum GroupAction {
+    List,
+    #[command(alias = "add")]
+    Upsert(UpsertGroupArgs),
+}
+
+#[derive(Subcommand)]
+enum ScriptAction {
+    List(ListScriptsArgs),
+    #[command(aliases = ["add", "set"])]
+    Upsert(UpsertScriptArgs),
+    #[command(alias = "rm")]
+    Delete(DeleteScriptArgs),
+}
+
+#[derive(Subcommand)]
+enum ForwardAction {
+    List(ListForwardsArgs),
+    #[command(aliases = ["add", "set"])]
+    Upsert(UpsertForwardArgs),
+    #[command(alias = "rm")]
+    Delete(DeleteForwardArgs),
+}
+
+#[derive(Subcommand)]
+enum KnownHostsAction {
+    List,
+}
 
 fn verify_engine_crates_linked() {
     assert!(terratty_ssh::crate_ready());
@@ -78,125 +251,232 @@ fn attach_parent_console_if_needed() {}
 fn should_attach_parent_console(first_arg: Option<&str>) -> bool {
     matches!(
         first_arg,
-        Some("--version" | "-V" | "--help" | "-h" | "cli")
+        Some(
+            "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+                | "cli"
+                | "doctor"
+                | "status"
+                | "logs"
+                | "debug-bundle"
+                | "host"
+                | "hosts"
+                | "group"
+                | "groups"
+                | "script"
+                | "scripts"
+                | "forward"
+                | "forwards"
+                | "tunnel"
+                | "tunnels"
+                | "known-hosts"
+                | "known_hosts"
+        )
     )
 }
 
-fn cli_help_text() -> String {
-    format!(
-        "TerraTTY {}\n\n\
-Usage:\n  \
-terratty [OPTIONS]\n  \
-terratty cli <SUBCOMMAND>\n  \
-terratty mcp [--data-dir <DIR>]\n\n\
-Options:\n  \
---cwd <DIR>                 Open a new local terminal tab in DIR\n  \
---working-directory <DIR>   Alias for --cwd <DIR>\n  \
---admin, --elevated         Open the new local terminal tab with Administrator privileges (UAC)\n  \
---wsl[=<DISTRO>]            Open a new WSL terminal tab (default or named distro, Windows only)\n  \
---wsl-distro <DISTRO>       Open a new WSL terminal tab for the named distribution\n  \
---new-tab                   Open a new local terminal tab in the current directory\n  \
---new-window                Always open a new window instead of reusing a running instance\n  \
---open-panel <PANEL>        Open a panel or modal on launch (terminal, admin-terminal, wsl,\n                              \
-terminal-scripts, sftp, forwards, scripts, monitor, known-hosts,\n                              \
-settings, palette)\n  \
---theme <MODE>              Override theme (light, dark, system)\n  \
---locale <TAG>              Override UI locale (en, zh-CN)\n  \
---audit-data-dir <DIR>      Use an isolated vault and session directory\n  \
---demo-workspace            Launch with sample data in the active data directory\n  \
--V, --version               Print version information\n  \
--h, --help                  Print this help message",
-        env!("CARGO_PKG_VERSION")
-    )
-}
-
-fn maybe_run_headless_subcommand() -> Option<i32> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first()?.as_str();
-    if should_attach_parent_console(Some(first)) {
-        attach_parent_console_if_needed();
+fn should_attach_parent_console_args(args: &[String]) -> bool {
+    let has_mcp = args.iter().any(|a| a == "mcp");
+    let has_print_config = args.iter().any(|a| a == "--print-config");
+    if has_mcp {
+        return has_print_config;
     }
-    match first {
-        "--version" | "-V" => {
-            println!("TerraTTY {}", env!("CARGO_PKG_VERSION"));
-            Some(0)
+    if args.iter().any(|a| a == "elevated-pty") {
+        return false;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "--profile" | "--data-dir" | "--audit-data-dir") {
+            i += 2;
+            continue;
         }
-        "--help" | "-h" => {
-            println!("{}", cli_help_text());
-            Some(0)
+        if a == "--json"
+            || a.starts_with("--profile=")
+            || a.starts_with("--data-dir=")
+            || a.starts_with("--audit-data-dir=")
+        {
+            i += 1;
+            continue;
         }
-        "mcp" => {
-            let mut data_dir = terratty_core::default_vault_data_dir();
-            let mut i = 1;
-            while i < args.len() {
-                if args[i] == "--data-dir" {
-                    if let Some(val) = args.get(i + 1) {
-                        data_dir = std::path::PathBuf::from(val);
-                        i += 2;
-                        continue;
-                    }
-                    eprintln!("error: --data-dir requires a path argument");
-                    return Some(2);
-                }
-                i += 1;
-            }
-            match terratty_core::run_mcp_stdio(data_dir) {
-                Ok(()) => Some(0),
-                Err(err) => {
-                    eprintln!("terratty mcp error: {err}");
-                    Some(1)
-                }
-            }
-        }
-        "cli" => {
-            let data_dir = terratty_core::default_vault_data_dir();
-            match terratty_core::run_cli(&args[1..], data_dir) {
-                Ok(out) => {
-                    println!("{out}");
-                    Some(0)
-                }
-                Err(err) => {
-                    eprintln!("terratty cli error: {err}");
-                    Some(1)
-                }
-            }
-        }
-        "elevated-pty" => {
-            let mut spec_path: Option<std::path::PathBuf> = None;
-            let mut i = 1;
-            while i < args.len() {
-                if args[i] == "--spec" {
-                    if let Some(val) = args.get(i + 1) {
-                        spec_path = Some(std::path::PathBuf::from(val));
-                        i += 2;
-                        continue;
-                    }
-                    return Some(2);
-                }
-                i += 1;
-            }
-            let Some(path) = spec_path else {
-                return Some(2);
+        return should_attach_parent_console(Some(a));
+    }
+    false
+}
+
+fn emit_result(json_mode: bool, result: AppResult) -> i32 {
+    match result {
+        Ok(data) => {
+            let out = if json_mode {
+                json!({ "ok": true, "data": data })
+            } else {
+                data
             };
-            match terratty_pty::run_elevated_pty_helper(&path) {
-                Ok(()) => Some(0),
-                Err(_) => Some(1),
-            }
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            0
         }
-        _ => None,
+        Err(err) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json()).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error [{}]: {}\nhint: {}", err.code, err.message, err.hint);
+            }
+            1
+        }
     }
+}
+
+fn run_headless_command(command: TopCommand, profile_opt: Option<PathBuf>, json_mode: bool) -> i32 {
+    if let TopCommand::ElevatedPty { spec } = command {
+        return match terratty_pty::run_elevated_pty_helper(&spec) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+    }
+
+    if let TopCommand::Mcp { print_config: true } = command {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("terratty"));
+        println!("{}", mcp_config_snippet(&exe));
+        return 0;
+    }
+
+    let profile = resolve_profile_dir(profile_opt);
+
+    if let TopCommand::Cli { args } = command {
+        let mut cli_json = json_mode;
+        // Initialize logging into the resolved profile directory (if overridden inside `args`,
+        // extract it so legacy `terratty cli --data-dir <dir>` also logs to that profile).
+        let effective_profile = extract_legacy_profile_override(&args).unwrap_or(profile);
+        let _log_guard = init_logging(&profile_log_dir(&effective_profile)).ok();
+        let code = match run_cli_structured(&args, effective_profile, &mut cli_json) {
+            Ok(CliStructuredOutput::Text(text)) => {
+                println!("{text}");
+                0
+            }
+            Ok(CliStructuredOutput::Data(data)) => emit_result(cli_json, Ok(data)),
+            Err(err) => emit_result(cli_json, Err(err)),
+        };
+        drop(_log_guard);
+        return code;
+    }
+
+    let core = match AiCore::open(&profile) {
+        Ok(c) => c,
+        Err(err) => return emit_result(json_mode, Err(err)),
+    };
+    let _log_guard = init_logging(&core.log_dir()).ok();
+
+    let code = match command {
+        TopCommand::Doctor => emit_result(json_mode, core.doctor()),
+        TopCommand::Status => emit_result(json_mode, core.status()),
+        TopCommand::Logs(req) => emit_result(json_mode, core.tail_logs(&req)),
+        TopCommand::DebugBundle(req) => {
+            emit_result(json_mode, core.debug_bundle(&req, ActionSource::Cli))
+        }
+        TopCommand::Mcp {
+            print_config: false,
+        } => match run_mcp_stdio(core.profile().to_path_buf()) {
+            Ok(()) => 0,
+            Err(err) => {
+                tracing::error!(error = %err, "mcp server failed");
+                eprintln!("terratty mcp error: {err}");
+                1
+            }
+        },
+        TopCommand::Host { action } => match action {
+            HostAction::List(req) => emit_result(json_mode, core.list_hosts(&req)),
+            HostAction::Upsert(req) => {
+                emit_result(json_mode, core.upsert_host(&req, ActionSource::Cli))
+            }
+            HostAction::Delete(req) => {
+                emit_result(json_mode, core.delete_host(&req, ActionSource::Cli))
+            }
+        },
+        TopCommand::Group { action } => match action {
+            GroupAction::List => emit_result(json_mode, core.list_groups()),
+            GroupAction::Upsert(req) => {
+                emit_result(json_mode, core.upsert_group(&req, ActionSource::Cli))
+            }
+        },
+        TopCommand::Script { action } => match action {
+            ScriptAction::List(req) => emit_result(json_mode, core.list_scripts(&req)),
+            ScriptAction::Upsert(req) => {
+                emit_result(json_mode, core.upsert_script(&req, ActionSource::Cli))
+            }
+            ScriptAction::Delete(req) => {
+                emit_result(json_mode, core.delete_script(&req, ActionSource::Cli))
+            }
+        },
+        TopCommand::Forward { action } => match action {
+            ForwardAction::List(req) => emit_result(json_mode, core.list_forwards(&req)),
+            ForwardAction::Upsert(req) => {
+                emit_result(json_mode, core.upsert_forward(&req, ActionSource::Cli))
+            }
+            ForwardAction::Delete(req) => {
+                emit_result(json_mode, core.delete_forward(&req, ActionSource::Cli))
+            }
+        },
+        TopCommand::KnownHosts { action } => match action {
+            None | Some(KnownHostsAction::List) => emit_result(json_mode, core.list_known_hosts()),
+        },
+        TopCommand::Mcp { print_config: true }
+        | TopCommand::Cli { .. }
+        | TopCommand::ElevatedPty { .. } => unreachable!(),
+    };
+
+    // Explicitly flush the non-blocking JSONL log worker before returning to std::process::exit.
+    drop(_log_guard);
+    code
+}
+
+fn extract_legacy_profile_override(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "--data-dir" | "--profile" | "--audit-data-dir") {
+            return args.get(i + 1).map(PathBuf::from);
+        }
+        if let Some(val) = a
+            .strip_prefix("--profile=")
+            .or_else(|| a.strip_prefix("--data-dir="))
+            .or_else(|| a.strip_prefix("--audit-data-dir="))
+        {
+            return Some(PathBuf::from(val));
+        }
+        i += 1;
+    }
+    None
 }
 
 fn main() {
-    if let Some(code) = maybe_run_headless_subcommand() {
+    // Strip macOS LaunchServices process serial number (`-psn_*`) before CLI parsing.
+    let raw_args: Vec<String> = std::env::args()
+        .enumerate()
+        .filter(|(idx, arg)| *idx == 0 || !arg.starts_with("-psn_"))
+        .map(|(_, arg)| arg)
+        .collect();
+    if should_attach_parent_console_args(&raw_args[1..]) {
+        attach_parent_console_if_needed();
+    }
+
+    let parsed = AppCli::parse_from(&raw_args);
+    if let Some(command) = parsed.command {
+        let code = run_headless_command(command, parsed.profile, parsed.json);
         std::process::exit(code);
     }
+
     verify_engine_crates_linked();
     terratty_core::cleanup_stale_updater_files();
-    let cli = CliOptions::parse_from_env();
+    let cli = CliOptions::parse_iter(raw_args.iter().skip(1).cloned());
     let caller_cwd = std::env::current_dir().ok();
     let launch_intent = resolve_launch_intent(&cli, caller_cwd.as_deref());
     let data_dir = cli.resolved_data_dir();
+    let _gui_log_guard = init_logging(&profile_log_dir(&data_dir)).ok();
 
     // Hand off launch requests (`--cwd`, `--open-panel`, `--new-tab`, or bare focus) to an
     // already-running TerraTTY instance sharing the same data directory unless `--new-window`
@@ -205,6 +485,7 @@ fn main() {
         && !cli.demo_workspace
         && try_send_to_running_instance(&data_dir, &launch_intent)
     {
+        drop(_gui_log_guard);
         return;
     }
 
@@ -216,6 +497,7 @@ fn main() {
             None => {
                 // Retry once in case another instance finished binding concurrently.
                 if !cli.new_window && try_send_to_running_instance(&data_dir, &launch_intent) {
+                    drop(_gui_log_guard);
                     return;
                 }
                 (None, None)
@@ -330,11 +612,12 @@ fn main() {
             });
             cx.activate(true);
         });
+    drop(_gui_log_guard);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_attach_parent_console;
+    use super::{should_attach_parent_console, should_attach_parent_console_args};
 
     #[test]
     fn console_attachment_is_limited_to_interactive_cli_subcommands() {
@@ -343,6 +626,10 @@ mod tests {
         assert!(should_attach_parent_console(Some("--help")));
         assert!(should_attach_parent_console(Some("-h")));
         assert!(should_attach_parent_console(Some("cli")));
+        assert!(should_attach_parent_console(Some("doctor")));
+        assert!(should_attach_parent_console(Some("status")));
+        assert!(should_attach_parent_console(Some("logs")));
+        assert!(should_attach_parent_console(Some("debug-bundle")));
 
         // GUI launches and piped/headless helpers must never attach or open a console.
         assert!(!should_attach_parent_console(None));
@@ -359,5 +646,22 @@ mod tests {
         assert!(!should_attach_parent_console(Some("--new-tab")));
         assert!(!should_attach_parent_console(Some("--new-window")));
         assert!(!should_attach_parent_console(Some("--open-panel")));
+
+        // Global flags before subcommands must still resolve console attachment accurately.
+        assert!(should_attach_parent_console_args(&[
+            "--profile".into(),
+            "/tmp/p".into(),
+            "--json".into(),
+            "doctor".into(),
+        ]));
+        assert!(!should_attach_parent_console_args(&[
+            "--profile".into(),
+            "/tmp/p".into(),
+            "mcp".into(),
+        ]));
+        assert!(should_attach_parent_console_args(&[
+            "mcp".into(),
+            "--print-config".into(),
+        ]));
     }
 }

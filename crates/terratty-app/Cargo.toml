@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 chrono.workspace = true
+clap.workspace = true
 gpui-kit.workspace = true
 mimalloc.workspace = true
 serde.workspace = true
@@ -45,3 +46,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 terratty-ssh = { workspace = true, features = ["test-harness"] }
+zip.workspace = true

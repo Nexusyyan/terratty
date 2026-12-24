@@ -1,6 +1,9 @@
 pub mod agent_api;
 pub mod error;
 pub mod i18n;
+pub mod logging;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod memory;
 pub mod model;
 pub mod runtime;
@@ -9,9 +12,20 @@ pub mod ssh_config;
 pub mod updater;
 pub mod vault;
 
-pub use agent_api::{handle_mcp_stream, mcp_config_snippet, run_cli, run_mcp_stdio};
+#[cfg(feature = "mcp")]
+pub use agent_api::run_mcp_stdio;
+pub use agent_api::{
+    ActionSource, AiCore, AppError, AppResult, CliStructuredOutput, DebugBundleArgs,
+    DeleteForwardArgs, DeleteHostArgs, DeleteScriptArgs, ListForwardsArgs, ListHostsArgs,
+    ListScriptsArgs, ScriptParamInput, TailLogsArgs, UpsertForwardArgs, UpsertGroupArgs,
+    UpsertHostArgs, UpsertScriptArgs, mcp_config_snippet, run_cli, run_cli_structured,
+};
 pub use error::{CoreError, CoreResult};
 pub use i18n::I18n;
+pub use logging::{
+    LOG_ENV_VAR, LOG_FILE_PREFIX, PROFILE_ENV_VAR, init_logging, profile_log_dir,
+    redact_sensitive_text, resolve_profile_dir,
+};
 pub use memory::{MemorySnapshot, current_memory_snapshot, current_process_rss_kib};
 pub use model::{
     AppSettings, AuthMethod, ForwardKind, ForwardRule, HostGroup, HostOs, HostProfile,

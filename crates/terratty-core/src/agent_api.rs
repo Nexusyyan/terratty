@@ -1,448 +1,1607 @@
-use std::io::{BufRead, Write};
+//! Shared AI-First core: every operational and diagnostic capability is defined once
+//! with `clap::Args` + `serde::Deserialize` + `schemars::JsonSchema` types and exposed
+//! identically through the CLI (`--json`) and the official `rmcp` MCP server.
+
+use std::fmt;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
-use serde_json::{Map, Value, json};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
+use crate::logging::{LOG_FILE_PREFIX, profile_log_dir, redact_sensitive_text};
 use crate::model::{
     AuthMethod, ForwardKind, ForwardRule, HostGroup, HostOs, HostProfile, QuickScript, ScriptParam,
     TagColor,
 };
-use crate::vault::{VAULT_SCHEMA_VERSION, Vault};
+use crate::updater::{
+    DEFAULT_MANIFEST_URL, UPDATER_PUBLIC_KEY_B64, current_exe_translocated, current_platform_key,
+    validate_download_url,
+};
+use crate::vault::{SQLITE_CACHE_SIZE_KIB, VAULT_SCHEMA_VERSION, Vault};
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Machine-readable error envelope shared by CLI (`--json`) and MCP (`structured_error`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppError {
+    pub code: &'static str,
+    pub message: String,
+    /// Concrete next step an agent (or human) should take to recover.
+    pub hint: String,
+}
 
-/// Generate a ready-to-paste MCP client JSON snippet pointing at this TerraTTY executable.
-pub fn mcp_config_snippet(executable: &Path) -> String {
-    let snippet = json!({
-        "mcpServers": {
-            "terratty": {
-                "command": executable.to_string_lossy(),
-                "args": ["mcp"]
+impl AppError {
+    pub fn new(code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: hint.into(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "ok": false, "error": self })
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {} (hint: {})", self.code, self.message, self.hint)
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<CoreError> for AppError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::InvalidInput(msg) => AppError::new(
+                "INVALID_ARGUMENT",
+                msg,
+                "Check required fields and value ranges, or call `doctor`.",
+            ),
+            CoreError::Database(db_err) => AppError::new(
+                "STORAGE_ERROR",
+                db_err.to_string(),
+                "Run `doctor` to inspect SQLite vault integrity and profile permissions.",
+            ),
+            CoreError::Migration(msg) => AppError::new(
+                "STORAGE_CORRUPT",
+                msg,
+                "Upgrade TerraTTY to a version supporting this vault schema or use another --profile.",
+            ),
+            CoreError::Io(io_err) => AppError::new(
+                "IO_ERROR",
+                io_err.to_string(),
+                "Verify directory permissions or pass a writable --profile <DIR>.",
+            ),
+            other => AppError::new(
+                "INTERNAL",
+                other.to_string(),
+                "Run `doctor` and attach `debug-bundle --out <zip>` when reporting this issue.",
+            ),
+        }
+    }
+}
+
+/// Convenience result alias returning a JSON payload or structured [`AppError`].
+pub type AppResult = Result<Value, AppError>;
+
+/// Which surface triggered a mutation (written to the `audit` JSONL target).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionSource {
+    Cli,
+    Mcp,
+    Gui,
+}
+
+impl ActionSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ActionSource::Cli => "cli",
+            ActionSource::Mcp => "mcp",
+            ActionSource::Gui => "gui",
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Shared Parameter Structs (Single Source of Truth for CLI + MCP Schemas)
+// -----------------------------------------------------------------------------
+
+fn default_tail_lines() -> usize {
+    50
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct TailLogsArgs {
+    /// Number of most recent structured log lines to return (1-500).
+    #[arg(long, default_value_t = 50)]
+    #[serde(default = "default_tail_lines")]
+    pub lines: usize,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct DebugBundleArgs {
+    /// Destination ZIP file path for the redacted diagnostic bundle.
+    #[arg(long)]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, clap::Args, Deserialize, JsonSchema)]
+pub struct ListHostsArgs {
+    /// Optional case-insensitive filter matching name, hostname, username, group, or OS.
+    #[arg(long)]
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct UpsertHostArgs {
+    /// Optional existing host UUID.
+    #[arg(long)]
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Display alias name (e.g. prod-api-01).
+    #[arg(long)]
+    pub name: String,
+    /// DNS hostname or IP address.
+    #[arg(long, alias = "host")]
+    pub hostname: String,
+    /// SSH TCP port (1-65535, default 22).
+    #[arg(long)]
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// SSH login username (default root).
+    #[arg(long, alias = "user")]
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Optional group label.
+    #[arg(long = "group", alias = "group-name")]
+    #[serde(default)]
+    pub group_name: Option<String>,
+    /// Operating system identifier (auto, ubuntu, debian, windows, macos, openwrt, alpine, arch, fedora, rhel, freebsd, linux).
+    #[arg(long)]
+    #[serde(default)]
+    pub os: Option<String>,
+    /// Pastel tag color (rose, peach, butter, sage, teal, sky, lilac, sand, gray).
+    #[arg(long = "tag-color")]
+    #[serde(default)]
+    pub tag_color: Option<String>,
+    /// Optional server tags (comma-separated in CLI).
+    #[arg(long, value_delimiter = ',')]
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Authentication method (agent, private_key, keyboard_interactive). Plaintext passwords are never accepted.
+    #[arg(long = "auth-kind")]
+    #[serde(default)]
+    pub auth_kind: Option<String>,
+    /// Private key file path when auth_kind is private_key.
+    #[arg(long = "key-path")]
+    #[serde(default)]
+    pub key_path: Option<String>,
+    /// Ordered ProxyJump bastion hops (comma-separated in CLI).
+    #[arg(long = "proxy-jump", value_delimiter = ',')]
+    #[serde(default)]
+    pub proxy_jump: Option<Vec<String>>,
+    /// Enable SSH agent forwarding.
+    #[arg(long = "forward-agent", num_args = 0..=1, default_missing_value = "true")]
+    #[serde(default)]
+    pub forward_agent: Option<bool>,
+    /// SSH keepalive interval in seconds (0-3600).
+    #[arg(long = "keepalive")]
+    #[serde(default)]
+    pub keepalive_secs: Option<u32>,
+    /// Optional operator notes.
+    #[arg(long)]
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Preview the change without writing to the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct DeleteHostArgs {
+    /// Host UUID or exact host alias name to delete.
+    pub host: String,
+    /// Preview the deletion without modifying the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Explicit safety confirmation required for destructive deletion.
+    #[arg(long)]
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct UpsertGroupArgs {
+    /// Optional existing group UUID.
+    #[arg(long)]
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Host group name.
+    #[arg(long)]
+    pub name: String,
+    /// Pastel tag color (rose, peach, butter, sage, teal, sky, lilac, sand, gray).
+    #[arg(long)]
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Sort order integer.
+    #[arg(long = "sort-order")]
+    #[serde(default)]
+    pub sort_order: Option<i32>,
+    /// Preview the change without writing to the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, clap::Args, Deserialize, JsonSchema)]
+pub struct ListScriptsArgs {
+    /// Optional exact category filter.
+    #[arg(long)]
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Optional substring filter matching name, category, or command body.
+    #[arg(long)]
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptParamInput {
+    pub name: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub required: Option<bool>,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct UpsertScriptArgs {
+    /// Optional existing script UUID.
+    #[arg(long)]
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Unique display name for the quick script.
+    #[arg(long)]
+    pub name: String,
+    /// Category tab (e.g. Docker, Systemd, Network, Diagnostics; default General).
+    #[arg(long)]
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Shell command template; supports {{var}} placeholders.
+    #[arg(long, alias = "cmd")]
+    pub body: String,
+    /// Whether clicking Run immediately sends Enter.
+    #[arg(long = "auto-run", num_args = 0..=1, default_missing_value = "true")]
+    #[serde(default)]
+    pub auto_run: Option<bool>,
+    /// Optional explicit parameter metadata; auto-derived from {{var}} in body if omitted.
+    #[arg(skip)]
+    #[serde(default)]
+    pub params: Option<Vec<ScriptParamInput>>,
+    /// Preview the change without writing to the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct DeleteScriptArgs {
+    /// Script UUID or exact script name to delete.
+    pub script: String,
+    /// Preview the deletion without modifying the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Explicit safety confirmation required for destructive deletion.
+    #[arg(long)]
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Default, clap::Args, Deserialize, JsonSchema)]
+pub struct ListForwardsArgs {
+    /// Optional host UUID or host alias name filter.
+    #[arg(long)]
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct UpsertForwardArgs {
+    /// Optional existing forward rule UUID.
+    #[arg(long)]
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Saved host UUID or exact host alias name.
+    #[arg(long)]
+    pub host: String,
+    /// Display name for the tunnel rule.
+    #[arg(long)]
+    pub name: String,
+    /// Forward kind: local, remote, socks5, or dynamic_socks5.
+    #[arg(long)]
+    pub kind: String,
+    /// Local or remote bind host (default 127.0.0.1).
+    #[arg(long = "bind-host")]
+    #[serde(default)]
+    pub bind_host: Option<String>,
+    /// Bind port (1-65535).
+    #[arg(long = "bind-port")]
+    pub bind_port: u16,
+    /// Target host for local and remote forwards (default 127.0.0.1).
+    #[arg(long = "target-host")]
+    #[serde(default)]
+    pub target_host: Option<String>,
+    /// Target port for local and remote forwards (1-65535).
+    #[arg(long = "target-port")]
+    #[serde(default)]
+    pub target_port: Option<u16>,
+    /// Automatically start the tunnel when connecting.
+    #[arg(long = "auto-start", num_args = 0..=1, default_missing_value = "true")]
+    #[serde(default)]
+    pub auto_start: Option<bool>,
+    /// Automatically reconnect tunnel on drop (default true).
+    #[arg(long = "auto-reconnect", num_args = 0..=1, default_missing_value = "true")]
+    #[serde(default)]
+    pub auto_reconnect: Option<bool>,
+    /// Preview the change without writing to the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct DeleteForwardArgs {
+    /// Forward rule UUID or exact rule name to delete.
+    pub forward: String,
+    /// Optional host UUID or name when deleting by rule name.
+    #[arg(long)]
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Preview the deletion without modifying the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Explicit safety confirmation required for destructive deletion.
+    #[arg(long)]
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+// -----------------------------------------------------------------------------
+// Core Domain Engine (`AiCore`)
+// -----------------------------------------------------------------------------
+
+/// Profile-scoped core engine backing CLI subcommands and the `rmcp` MCP server.
+#[derive(Debug, Clone)]
+pub struct AiCore {
+    profile: PathBuf,
+}
+
+impl AiCore {
+    /// Open or initialize a profile directory (never touches outside `profile`).
+    pub fn open(profile: impl AsRef<Path>) -> Result<Self, AppError> {
+        let profile = profile.as_ref().to_path_buf();
+        fs::create_dir_all(&profile).map_err(|err| {
+            AppError::new(
+                "PROFILE_UNAVAILABLE",
+                format!("cannot create profile dir {}: {err}", profile.display()),
+                "Pass a writable directory via --profile <DIR> or TERRATTY_PROFILE.",
+            )
+        })?;
+        Ok(Self { profile })
+    }
+
+    pub fn profile(&self) -> &Path {
+        &self.profile
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        profile_log_dir(&self.profile)
+    }
+
+    pub fn vault_path(&self) -> PathBuf {
+        self.profile.join("vault.db")
+    }
+
+    fn open_vault(&self) -> Result<Vault, AppError> {
+        Vault::open(self.vault_path()).map_err(AppError::from)
+    }
+
+    /// Read-only self-diagnostics; every check carries a remediation hint.
+    pub fn doctor(&self) -> AppResult {
+        let mut checks = Vec::new();
+
+        // 1. Profile directory writability
+        let probe = self
+            .profile
+            .join(format!(".doctor-probe-{}", Uuid::new_v4()));
+        let profile_writable = fs::write(&probe, b"ok").and_then(|_| fs::remove_file(&probe));
+        checks.push(json!({
+            "id": "profile_writable",
+            "ok": profile_writable.is_ok(),
+            "detail": match &profile_writable {
+                Ok(()) => self.profile.display().to_string(),
+                Err(e) => e.to_string(),
+            },
+            "hint": "Fix directory permissions or choose another --profile <DIR>.",
+        }));
+
+        // 2. Log directory writability
+        let log_dir = self.log_dir();
+        let log_writable = fs::create_dir_all(&log_dir).and_then(|_| {
+            let lp = log_dir.join(format!(".doctor-log-probe-{}", Uuid::new_v4()));
+            fs::write(&lp, b"ok").and_then(|_| fs::remove_file(&lp))
+        });
+        checks.push(json!({
+            "id": "log_dir_writable",
+            "ok": log_writable.is_ok(),
+            "detail": match &log_writable {
+                Ok(()) => log_dir.display().to_string(),
+                Err(e) => e.to_string(),
+            },
+            "hint": "Ensure <profile>/logs is writable for daily JSONL logs.",
+        }));
+
+        // 3. SQLite WAL vault readability, cache cap, and settings validity
+        let vault_res = self.open_vault();
+        let (vault_ok, vault_detail, settings_ok, settings_detail) = match vault_res {
+            Ok(vault) => {
+                let journal = vault.pragma_journal_mode().unwrap_or_default();
+                let cache = vault.pragma_cache_size().unwrap_or_default();
+                let v_detail = format!(
+                    "schema=v{VAULT_SCHEMA_VERSION}, journal={journal}, cache_size={cache} (target {SQLITE_CACHE_SIZE_KIB})"
+                );
+                match vault.load_settings() {
+                    Ok(_) => (true, v_detail, true, "ok".to_string()),
+                    Err(e) => (true, v_detail, false, e.to_string()),
+                }
+            }
+            Err(e) => (
+                false,
+                e.message,
+                false,
+                "skipped because vault failed to open".to_string(),
+            ),
+        };
+        checks.push(json!({
+            "id": "vault_sqlite",
+            "ok": vault_ok,
+            "detail": vault_detail,
+            "hint": "Restore vault.db from an encrypted backup or use a fresh --profile <DIR>.",
+        }));
+        checks.push(json!({
+            "id": "settings_valid",
+            "ok": settings_ok,
+            "detail": settings_detail,
+            "hint": "Reset corrupted settings in vault.db or re-import an encrypted backup.",
+        }));
+
+        // 4. Updater signing key & channel sanity + macOS App Translocation check
+        let key_ok = BASE64
+            .decode(UPDATER_PUBLIC_KEY_B64)
+            .map(|b| b.len() == 32)
+            .unwrap_or(false);
+        let url_ok = validate_download_url(DEFAULT_MANIFEST_URL, false).is_ok();
+        let translocated = current_exe_translocated();
+        let updater_ok = key_ok && url_ok && !translocated;
+        let updater_detail = if translocated {
+            "running inside macOS AppTranslocation".to_string()
+        } else {
+            format!(
+                "platform={}, signed_ed25519={}, manifest_https={}",
+                current_platform_key(),
+                key_ok,
+                url_ok
+            )
+        };
+        checks.push(json!({
+            "id": "updater_channel",
+            "ok": updater_ok,
+            "detail": updater_detail,
+            "hint": if translocated {
+                "Move TerraTTY.app to /Applications to enable in-app updates."
+            } else {
+                "Verify updater manifest URL and embedded Ed25519 public key."
+            },
+        }));
+
+        let healthy = checks.iter().all(|c| c["ok"] == true);
+        let ssh_agent_configured = std::env::var_os("SSH_AUTH_SOCK")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+
+        Ok(json!({
+            "healthy": healthy,
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": current_platform_key(),
+            "profile": self.profile.display().to_string(),
+            "checks": checks,
+            "environment": {
+                "ssh_agent_configured": ssh_agent_configured,
+                "translocated": translocated,
+                "mcp_enabled": cfg!(feature = "mcp"),
+            }
+        }))
+    }
+
+    /// Read-only runtime snapshot (redacted; never contains secrets).
+    pub fn status(&self) -> AppResult {
+        let vault = self.open_vault()?;
+        let hosts = vault.list_hosts()?;
+        let groups = vault.list_groups()?;
+        let scripts = vault.list_scripts()?;
+        let forwards = vault.list_forwards()?;
+        let known_hosts = vault.list_known_hosts()?;
+        let settings = vault.load_settings()?;
+
+        let session_path = self.profile.join("session_state.json");
+        let session_summary = fs::read_to_string(&session_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|val| {
+                let tab_count = val
+                    .get("terminal_tabs")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let window_mode = val
+                    .get("window")
+                    .and_then(|w| w.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                json!({
+                    "present": true,
+                    "active_surface": val.get("active_surface").cloned().unwrap_or(Value::Null),
+                    "vault_section": val.get("vault_section").cloned().unwrap_or(Value::Null),
+                    "terminal_tab_count": tab_count,
+                    "window_mode": window_mode,
+                })
+            })
+            .unwrap_or_else(|| json!({ "present": false }));
+
+        let last_error = self.find_last_error_log();
+
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": current_platform_key(),
+            "schema_version": VAULT_SCHEMA_VERSION,
+            "profile": self.profile.display().to_string(),
+            "vault_path": self.vault_path().display().to_string(),
+            "log_dir": self.log_dir().display().to_string(),
+            "data_version": vault.data_version().unwrap_or(0),
+            "counts": {
+                "hosts": hosts.len(),
+                "groups": groups.len(),
+                "scripts": scripts.len(),
+                "forwards": forwards.len(),
+                "known_hosts": known_hosts.len(),
+            },
+            "settings": {
+                "theme": settings.theme,
+                "locale": settings.locale,
+                "always_dark_terminal": settings.always_dark_terminal,
+                "terminal_font_family": settings.terminal_font_family,
+                "terminal_font_size": settings.terminal_font_size,
+                "scrollback_lines": settings.scrollback_lines,
+                "default_keepalive_secs": settings.default_keepalive_secs,
+                "auto_check_updates": settings.auto_check_updates,
+                "restore_session": settings.restore_session,
+            },
+            "session": session_summary,
+            "last_error": last_error,
+        }))
+    }
+
+    fn sorted_log_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = fs::read_dir(self.log_dir())
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with(LOG_FILE_PREFIX))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+
+    fn find_last_error_log(&self) -> Value {
+        let files = self.sorted_log_files();
+        for file in files.iter().rev() {
+            let Ok(text) = fs::read_to_string(file) else {
+                continue;
+            };
+            for line in text.lines().rev() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(line) {
+                    let lvl = parsed
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if lvl.eq_ignore_ascii_case("ERROR") || lvl.eq_ignore_ascii_case("WARN") {
+                        return parsed;
+                    }
+                }
             }
         }
-    });
-    serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_string())
-}
+        Value::Null
+    }
 
-/// Run the headless MCP JSON-RPC 2.0 server over stdin/stdout bound to `data_dir/vault.db`.
-pub fn run_mcp_stdio(data_dir: PathBuf) -> CoreResult<()> {
-    let db_path = data_dir.join("vault.db");
-    let vault = Vault::open(&db_path)?;
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    handle_mcp_stream(&vault, &data_dir, stdin.lock(), stdout.lock())
-}
-
-/// Process newline-delimited JSON-RPC 2.0 MCP messages against `vault`.
-pub fn handle_mcp_stream<R: BufRead, W: Write>(
-    vault: &Vault,
-    data_dir: &Path,
-    mut reader: R,
-    mut writer: W,
-) -> CoreResult<()> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read_bytes = reader.read_line(&mut line)?;
-        if read_bytes == 0 {
-            break;
+    /// Return the most recent structured JSONL log lines from `<profile>/logs`.
+    pub fn tail_logs(&self, req: &TailLogsArgs) -> AppResult {
+        let n = req.lines.clamp(1, 500);
+        let files = self.sorted_log_files();
+        let mut lines: Vec<Value> = Vec::new();
+        for file in files.iter().rev() {
+            let text = fs::read_to_string(file).unwrap_or_default();
+            for line in text.lines().rev() {
+                if lines.len() >= n {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                lines.push(
+                    serde_json::from_str(trimmed).unwrap_or_else(|_| json!({ "raw": trimmed })),
+                );
+            }
+            if lines.len() >= n {
+                break;
+            }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        lines.reverse();
+        Ok(json!({
+            "log_dir": self.log_dir().display().to_string(),
+            "count": lines.len(),
+            "lines": lines,
+        }))
+    }
+
+    /// Create a redacted offline diagnostic ZIP containing version, doctor, status,
+    /// redacted config/vault summary, and recent JSONL logs.
+    pub fn debug_bundle(&self, req: &DebugBundleArgs, source: ActionSource) -> AppResult {
+        if req.out.as_os_str().is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "output path --out must not be empty",
+                "Pass a writable .zip file path via --out <PATH>.",
+            ));
+        }
+        if let Some(parent) = req.out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                AppError::new(
+                    "IO_ERROR",
+                    format!("failed to create parent dir {}: {e}", parent.display()),
+                    "Choose a writable destination path for --out.",
+                )
+            })?;
         }
 
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => dispatch_jsonrpc_message(vault, data_dir, &msg),
-            Err(err) => Some(jsonrpc_error(
-                Value::Null,
-                -32700,
-                format!("Parse error: {err}"),
-            )),
+        let doctor = self.doctor()?;
+        let status = self.status()?;
+        let vault = self.open_vault()?;
+        let settings = vault.load_settings()?;
+        let redacted_hosts: Vec<Value> = vault
+            .list_hosts()?
+            .into_iter()
+            .map(|h| {
+                let auth_kind = match &h.auth {
+                    AuthMethod::Agent => "agent",
+                    AuthMethod::PrivateKey { .. } => "private_key",
+                    AuthMethod::Password { .. } => "password",
+                    AuthMethod::KeyboardInteractive => "keyboard_interactive",
+                };
+                json!({
+                    "id": h.id,
+                    "name": h.name,
+                    "port": h.port,
+                    "os": h.os.as_str(),
+                    "tag_color": h.tag_color.as_str(),
+                    "auth_kind": auth_kind,
+                    "forward_agent": h.forward_agent,
+                    "keepalive_secs": h.keepalive_secs,
+                    "proxy_jump_count": h.proxy_jump.len(),
+                })
+            })
+            .collect();
+
+        let version_json = json!({
+            "app": "terratty",
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": current_platform_key(),
+            "schema_version": VAULT_SCHEMA_VERSION,
+            "generated_at": Utc::now().to_rfc3339(),
+        });
+        let config_redacted = json!({
+            "settings": settings,
+            "hosts_summary": redacted_hosts,
+            "redacted": true,
+        });
+
+        let file = fs::File::create(&req.out).map_err(|e| {
+            AppError::new(
+                "IO_ERROR",
+                format!("failed to create debug bundle {}: {e}", req.out.display()),
+                "Verify write permissions for the --out destination.",
+            )
+        })?;
+        let mut zip_writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        let mut entries = Vec::new();
+        let mut write_json_entry = |name: &str, value: &Value| -> Result<(), AppError> {
+            let pretty = serde_json::to_string_pretty(value)
+                .map_err(|e| AppError::new("INTERNAL", e.to_string(), "Retry debug-bundle."))?;
+            let redacted = redact_sensitive_text(&pretty);
+            zip_writer.start_file(name, opts).map_err(|e| {
+                AppError::new(
+                    "IO_ERROR",
+                    e.to_string(),
+                    "Verify disk space and permissions.",
+                )
+            })?;
+            zip_writer.write_all(redacted.as_bytes()).map_err(|e| {
+                AppError::new(
+                    "IO_ERROR",
+                    e.to_string(),
+                    "Verify disk space and permissions.",
+                )
+            })?;
+            entries.push(name.to_string());
+            Ok(())
         };
 
-        if let Some(resp) = response {
-            let encoded = serde_json::to_string(&resp)?;
-            writeln!(writer, "{encoded}")?;
-            writer.flush()?;
-        }
-    }
-    Ok(())
-}
+        write_json_entry("version.json", &version_json)?;
+        write_json_entry("doctor.json", &doctor)?;
+        write_json_entry("status.json", &status)?;
+        write_json_entry("config_redacted.json", &config_redacted)?;
 
-fn dispatch_jsonrpc_message(vault: &Vault, data_dir: &Path, msg: &Value) -> Option<Value> {
-    let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(Value::as_str);
-
-    // JSON-RPC notifications omit `id` and must not receive a response.
-    let Some(method_name) = method else {
-        return id.map(|req_id| jsonrpc_error(req_id, -32600, "Missing JSON-RPC method"));
-    };
-
-    if id.is_none() || method_name.starts_with("notifications/") {
-        return None;
-    }
-    let req_id = id.unwrap_or(Value::Null);
-
-    match method_name {
-        "initialize" => {
-            let result = json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {
-                        "listChanged": false
-                    }
-                },
-                "serverInfo": {
-                    "name": "terratty",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": "Manage TerraTTY SSH hosts, host groups, Quick Scripts (with {{var}} placeholders), and Port Forwarding rules (-L/-R/-D). Changes persist to SQLite WAL and sync live into open TerraTTY windows. Plaintext passwords and private-key passphrases are never exposed."
-            });
-            Some(jsonrpc_ok(req_id, result))
-        }
-        "ping" => Some(jsonrpc_ok(req_id, json!({}))),
-        "tools/list" => Some(jsonrpc_ok(
-            req_id,
-            json!({ "tools": mcp_tool_definitions() }),
-        )),
-        "tools/call" => {
-            let params = msg.get("params").and_then(Value::as_object);
-            let Some(params) = params else {
-                return Some(jsonrpc_error(req_id, -32602, "Expected params object"));
+        for log_file in self.sorted_log_files().into_iter().rev().take(7) {
+            let Some(fname) = log_file.file_name().and_then(|n| n.to_str()) else {
+                continue;
             };
-            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
-                return Some(jsonrpc_error(req_id, -32602, "Missing tool name"));
-            };
-            let arguments = params
-                .get("arguments")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let raw = fs::read_to_string(&log_file).unwrap_or_default();
+            let redacted = redact_sensitive_text(&raw);
+            let entry_name = format!("logs/{fname}");
+            zip_writer.start_file(&entry_name, opts).map_err(|e| {
+                AppError::new(
+                    "IO_ERROR",
+                    e.to_string(),
+                    "Verify disk space and permissions.",
+                )
+            })?;
+            zip_writer.write_all(redacted.as_bytes()).map_err(|e| {
+                AppError::new(
+                    "IO_ERROR",
+                    e.to_string(),
+                    "Verify disk space and permissions.",
+                )
+            })?;
+            entries.push(entry_name);
+        }
 
-            let call_result = match execute_tool(vault, data_dir, tool_name, &arguments) {
-                Ok(payload) => {
-                    let text =
-                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
-                    json!({
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": text
-                            }
-                        ],
-                        "isError": false
-                    })
+        zip_writer.finish().map_err(|e| {
+            AppError::new(
+                "IO_ERROR",
+                e.to_string(),
+                "Verify disk space and permissions.",
+            )
+        })?;
+        let bytes = fs::metadata(&req.out).map(|m| m.len()).unwrap_or(0);
+
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "debug_bundle",
+            object_id = %req.out.display(),
+            entries = entries.len(),
+            bytes
+        );
+
+        Ok(json!({
+            "out": req.out.display().to_string(),
+            "bytes": bytes,
+            "entries": entries,
+        }))
+    }
+
+    pub fn vault_info(&self) -> AppResult {
+        let vault = self.open_vault()?;
+        let hosts = vault.list_hosts()?;
+        let groups = vault.list_groups()?;
+        let scripts = vault.list_scripts()?;
+        let forwards = vault.list_forwards()?;
+        let known_hosts = vault.list_known_hosts()?;
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "schema_version": VAULT_SCHEMA_VERSION,
+            "data_dir": self.profile.to_string_lossy(),
+            "vault_path": self.vault_path().to_string_lossy(),
+            "data_version": vault.data_version().unwrap_or(0),
+            "counts": {
+                "hosts": hosts.len(),
+                "groups": groups.len(),
+                "scripts": scripts.len(),
+                "forwards": forwards.len(),
+                "known_hosts": known_hosts.len()
+            }
+        }))
+    }
+
+    pub fn list_hosts(&self, req: &ListHostsArgs) -> AppResult {
+        let vault = self.open_vault()?;
+        let query = non_empty(req.query.as_deref()).map(|q| q.to_ascii_lowercase());
+        let hosts: Vec<Value> = vault
+            .list_hosts()?
+            .into_iter()
+            .filter(|h| {
+                let Some(ref q) = query else {
+                    return true;
+                };
+                h.name.to_ascii_lowercase().contains(q)
+                    || h.hostname.to_ascii_lowercase().contains(q)
+                    || h.username.to_ascii_lowercase().contains(q)
+                    || h.effective_os().as_str().contains(q)
+                    || h.group_name
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains(q)
+            })
+            .map(|h| host_to_safe_json(&h))
+            .collect();
+        Ok(json!({ "count": hosts.len(), "hosts": hosts }))
+    }
+
+    pub fn upsert_host(&self, req: &UpsertHostArgs, source: ActionSource) -> AppResult {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "host name must not be empty",
+                "Provide a non-empty --name / name value (e.g. prod-api-01).",
+            ));
+        }
+        let hostname = req.hostname.trim();
+        if hostname.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "hostname must not be empty",
+                "Provide a valid DNS hostname or IP address via --hostname / hostname.",
+            ));
+        }
+        if let Some(port) = req.port
+            && port == 0
+        {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "port must be between 1 and 65535",
+                "Pass a valid TCP port (default 22).",
+            ));
+        }
+        if let Some(ka) = req.keepalive_secs
+            && ka > 3600
+        {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "keepalive_secs must be between 0 and 3600",
+                "Pass a keepalive interval in 0..=3600 seconds.",
+            ));
+        }
+
+        let vault = self.open_vault()?;
+        let existing = find_host_opt(&vault, non_empty(req.id.as_deref()), Some(name))?;
+
+        let now = Utc::now();
+        let mut profile = existing.clone().unwrap_or_else(|| {
+            HostProfile::new(
+                name.to_string(),
+                hostname.to_string(),
+                non_empty(req.username.as_deref())
+                    .unwrap_or("root")
+                    .to_string(),
+            )
+        });
+
+        profile.name = name.to_string();
+        profile.hostname = hostname.to_string();
+        if let Some(port) = req.port {
+            profile.port = port;
+        }
+        if let Some(username) = non_empty(req.username.as_deref()) {
+            profile.username = username.to_string();
+        }
+        if req.group_name.is_some() {
+            profile.group_name = non_empty(req.group_name.as_deref()).map(str::to_string);
+        }
+        if let Some(os_raw) = non_empty(req.os.as_deref()) {
+            profile.os = HostOs::from_str_lossy(os_raw);
+        }
+        if let Some(color_raw) = non_empty(req.tag_color.as_deref()) {
+            profile.tag_color = TagColor::from_str_lossy(color_raw);
+        }
+        if let Some(ref tags) = req.tags {
+            profile.tags = tags
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(auth_kind) = non_empty(req.auth_kind.as_deref()) {
+            match auth_kind.to_ascii_lowercase().as_str() {
+                "agent" => profile.auth = AuthMethod::Agent,
+                "private_key" | "key" => {
+                    let key_path = non_empty(req.key_path.as_deref())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| match &profile.auth {
+                            AuthMethod::PrivateKey { key_path, .. } => key_path.clone(),
+                            _ => "~/.ssh/id_ed25519".to_string(),
+                        });
+                    let existing_pass = match &profile.auth {
+                        AuthMethod::PrivateKey {
+                            passphrase_secret_key,
+                            ..
+                        } => passphrase_secret_key.clone(),
+                        _ => None,
+                    };
+                    profile.auth = AuthMethod::PrivateKey {
+                        key_path,
+                        passphrase_secret_key: existing_pass,
+                    };
                 }
-                Err(err) => {
-                    json!({
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": err.to_string()
-                            }
-                        ],
-                        "isError": true
-                    })
+                "keyboard_interactive" | "kbd" => profile.auth = AuthMethod::KeyboardInteractive,
+                other => {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("unsupported auth_kind '{other}'"),
+                        "Use auth_kind: agent, private_key, or keyboard_interactive (plaintext passwords are not accepted via CLI/MCP).",
+                    ));
                 }
+            }
+        } else if let Some(key_path) = non_empty(req.key_path.as_deref()) {
+            profile.auth = AuthMethod::PrivateKey {
+                key_path: key_path.to_string(),
+                passphrase_secret_key: None,
             };
-            Some(jsonrpc_ok(req_id, call_result))
         }
-        other => Some(jsonrpc_error(
-            req_id,
-            -32601,
-            format!("Method not found: {other}"),
-        )),
+        if let Some(ref hops) = req.proxy_jump {
+            profile.proxy_jump = hops
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(fwd) = req.forward_agent {
+            profile.forward_agent = fwd;
+        }
+        if let Some(ka) = req.keepalive_secs {
+            profile.keepalive_secs = Some(ka);
+        }
+        if let Some(ref notes) = req.notes {
+            profile.notes = notes.clone();
+        }
+        profile.updated_at = now;
+
+        let action = if existing.is_some() {
+            "updated"
+        } else {
+            "created"
+        };
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "action": if existing.is_some() { "would_update" } else { "would_create" },
+                "host": host_to_safe_json(&profile),
+            }));
+        }
+
+        vault.upsert_host(&profile)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "upsert_host",
+            outcome = action,
+            object_id = %profile.id,
+            name = %profile.name
+        );
+
+        Ok(json!({
+            "action": action,
+            "host": host_to_safe_json(&profile),
+        }))
+    }
+
+    pub fn delete_host(&self, req: &DeleteHostArgs, source: ActionSource) -> AppResult {
+        let selector = req.host.trim();
+        if selector.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "host selector must not be empty",
+                "Call list_hosts to find a valid host UUID or exact name.",
+            ));
+        }
+        let vault = self.open_vault()?;
+        let host = resolve_host(&vault, selector)?;
+        let cascade_forwards = vault.list_forwards_for_host(host.id)?.len();
+
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "would_delete": true,
+                "id": host.id,
+                "name": host.name,
+                "cascading_forwards": cascade_forwards,
+            }));
+        }
+        if !req.confirm {
+            return Err(AppError::new(
+                "CONFIRMATION_REQUIRED",
+                format!(
+                    "deleting host '{}' (and {} cascading forward rule(s)) is destructive and requires explicit confirmation",
+                    host.name, cascade_forwards
+                ),
+                "Re-run with confirm=true (MCP) or --confirm (CLI), or pass dry_run=true to preview.",
+            ));
+        }
+
+        let deleted = vault.delete_host(host.id)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "delete_host",
+            object_id = %host.id,
+            name = %host.name,
+            deleted
+        );
+
+        Ok(json!({
+            "deleted": deleted,
+            "id": host.id,
+            "name": host.name,
+        }))
+    }
+
+    pub fn list_groups(&self) -> AppResult {
+        let vault = self.open_vault()?;
+        let groups = vault.list_groups()?;
+        Ok(json!({ "count": groups.len(), "groups": groups }))
+    }
+
+    pub fn upsert_group(&self, req: &UpsertGroupArgs, source: ActionSource) -> AppResult {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "group name must not be empty",
+                "Provide a non-empty --name / name value.",
+            ));
+        }
+        let vault = self.open_vault()?;
+        let existing_groups = vault.list_groups()?;
+        let existing = if let Some(id_raw) = non_empty(req.id.as_deref()) {
+            let id = Uuid::parse_str(id_raw).map_err(|e| {
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    format!("invalid group id: {e}"),
+                    "Call list_groups to find valid group UUIDs.",
+                )
+            })?;
+            existing_groups.into_iter().find(|g| g.id == id)
+        } else {
+            existing_groups
+                .into_iter()
+                .find(|g| g.name.eq_ignore_ascii_case(name))
+        };
+
+        let mut group = existing
+            .clone()
+            .unwrap_or_else(|| HostGroup::new(name.to_string(), TagColor::Sand));
+        group.name = name.to_string();
+        if let Some(color) = non_empty(req.color.as_deref()) {
+            group.color = TagColor::from_str_lossy(color);
+        }
+        if let Some(order) = req.sort_order {
+            group.sort_order = order;
+        }
+
+        let action = if existing.is_some() {
+            "updated"
+        } else {
+            "created"
+        };
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "action": if existing.is_some() { "would_update" } else { "would_create" },
+                "group": group,
+            }));
+        }
+
+        vault.upsert_group(&group)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "upsert_group",
+            outcome = action,
+            object_id = %group.id,
+            name = %group.name
+        );
+
+        Ok(json!({
+            "action": action,
+            "group": group,
+        }))
+    }
+
+    pub fn list_scripts(&self, req: &ListScriptsArgs) -> AppResult {
+        let vault = self.open_vault()?;
+        let category = non_empty(req.category.as_deref()).map(|c| c.to_ascii_lowercase());
+        let query = non_empty(req.query.as_deref()).map(|q| q.to_ascii_lowercase());
+        let scripts: Vec<QuickScript> = vault
+            .list_scripts()?
+            .into_iter()
+            .filter(|s| {
+                if let Some(ref cat) = category
+                    && !s.category.eq_ignore_ascii_case(cat)
+                {
+                    return false;
+                }
+                if let Some(ref q) = query {
+                    return s.name.to_ascii_lowercase().contains(q)
+                        || s.category.to_ascii_lowercase().contains(q)
+                        || s.body.to_ascii_lowercase().contains(q);
+                }
+                true
+            })
+            .collect();
+        Ok(json!({ "count": scripts.len(), "scripts": scripts }))
+    }
+
+    pub fn upsert_script(&self, req: &UpsertScriptArgs, source: ActionSource) -> AppResult {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "script name must not be empty",
+                "Provide a non-empty --name / name value.",
+            ));
+        }
+        let body = req.body.trim();
+        if body.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "script body must not be empty",
+                "Provide a non-empty shell command template via --body / body.",
+            ));
+        }
+
+        let vault = self.open_vault()?;
+        let all_scripts = vault.list_scripts()?;
+        let existing = if let Some(id_raw) = non_empty(req.id.as_deref()) {
+            let id = Uuid::parse_str(id_raw).map_err(|e| {
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    format!("invalid script id: {e}"),
+                    "Call list_scripts to find valid script UUIDs.",
+                )
+            })?;
+            all_scripts.into_iter().find(|s| s.id == id)
+        } else {
+            all_scripts
+                .into_iter()
+                .find(|s| s.name.eq_ignore_ascii_case(name))
+        };
+
+        let now = Utc::now();
+        let mut script = existing
+            .clone()
+            .unwrap_or_else(|| QuickScript::new(name.to_string(), "General", body.to_string()));
+        script.name = name.to_string();
+        script.body = body.to_string();
+        if let Some(cat) = non_empty(req.category.as_deref()) {
+            script.category = cat.to_string();
+        }
+        if let Some(auto_run) = req.auto_run {
+            script.auto_run = auto_run;
+        }
+
+        if let Some(ref raw_params) = req.params {
+            let mut parsed = Vec::with_capacity(raw_params.len());
+            for item in raw_params {
+                let p_name = item.name.trim();
+                if p_name.is_empty() {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        "script param name must not be empty",
+                        "Provide a valid parameter name matching {{var}}.",
+                    ));
+                }
+                let p_label = non_empty(item.label.as_deref())
+                    .unwrap_or(p_name)
+                    .to_string();
+                parsed.push(ScriptParam {
+                    name: p_name.to_string(),
+                    label: p_label,
+                    default_value: item.default_value.clone(),
+                    required: item.required.unwrap_or(true),
+                });
+            }
+            script.params = parsed;
+        } else {
+            script.params = QuickScript::extract_param_names(&script.body)
+                .into_iter()
+                .map(|p_name| ScriptParam {
+                    label: p_name.clone(),
+                    name: p_name,
+                    default_value: None,
+                    required: true,
+                })
+                .collect();
+        }
+        script.updated_at = now;
+
+        let action = if existing.is_some() {
+            "updated"
+        } else {
+            "created"
+        };
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "action": if existing.is_some() { "would_update" } else { "would_create" },
+                "script": script,
+            }));
+        }
+
+        vault.upsert_script(&script)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "upsert_script",
+            outcome = action,
+            object_id = %script.id,
+            name = %script.name
+        );
+
+        Ok(json!({
+            "action": action,
+            "script": script,
+        }))
+    }
+
+    pub fn delete_script(&self, req: &DeleteScriptArgs, source: ActionSource) -> AppResult {
+        let selector = req.script.trim();
+        if selector.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "script selector must not be empty",
+                "Call list_scripts to find a valid script UUID or exact name.",
+            ));
+        }
+        let vault = self.open_vault()?;
+        let scripts = vault.list_scripts()?;
+        let target = if let Ok(id) = Uuid::parse_str(selector) {
+            scripts.into_iter().find(|s| s.id == id)
+        } else {
+            scripts
+                .into_iter()
+                .find(|s| s.name.eq_ignore_ascii_case(selector))
+        }
+        .ok_or_else(|| {
+            AppError::new(
+                "NOT_FOUND",
+                format!("script not found: {selector}"),
+                "Call list_scripts to inspect existing quick scripts.",
+            )
+        })?;
+
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "would_delete": true,
+                "id": target.id,
+                "name": target.name,
+            }));
+        }
+        if !req.confirm {
+            return Err(AppError::new(
+                "CONFIRMATION_REQUIRED",
+                format!(
+                    "deleting script '{}' is destructive and requires explicit confirmation",
+                    target.name
+                ),
+                "Re-run with confirm=true (MCP) or --confirm (CLI), or pass dry_run=true to preview.",
+            ));
+        }
+
+        let deleted = vault.delete_script(target.id)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "delete_script",
+            object_id = %target.id,
+            name = %target.name,
+            deleted
+        );
+
+        Ok(json!({
+            "deleted": deleted,
+            "id": target.id,
+            "name": target.name,
+        }))
+    }
+
+    pub fn list_forwards(&self, req: &ListForwardsArgs) -> AppResult {
+        let vault = self.open_vault()?;
+        let hosts = vault.list_hosts()?;
+        let host_filter_id = if let Some(selector) = non_empty(req.host.as_deref()) {
+            Some(resolve_host(&vault, selector)?.id)
+        } else {
+            None
+        };
+
+        let forwards = match host_filter_id {
+            Some(hid) => vault.list_forwards_for_host(hid)?,
+            None => vault.list_forwards()?,
+        };
+
+        let enriched: Vec<Value> = forwards
+            .into_iter()
+            .map(|f| {
+                let host_name = hosts
+                    .iter()
+                    .find(|h| h.id == f.host_id)
+                    .map(|h| h.name.clone())
+                    .unwrap_or_default();
+                json!({
+                    "id": f.id,
+                    "host_id": f.host_id,
+                    "host_name": host_name,
+                    "name": f.name,
+                    "kind": f.kind.as_str(),
+                    "bind_host": f.bind_host,
+                    "bind_port": f.bind_port,
+                    "target_host": f.target_host,
+                    "target_port": f.target_port,
+                    "auto_start": f.auto_start,
+                    "auto_reconnect": f.auto_reconnect,
+                    "created_at": f.created_at.to_rfc3339()
+                })
+            })
+            .collect();
+        Ok(json!({ "count": enriched.len(), "forwards": enriched }))
+    }
+
+    pub fn upsert_forward(&self, req: &UpsertForwardArgs, source: ActionSource) -> AppResult {
+        let host_selector = req.host.trim();
+        if host_selector.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "host selector must not be empty",
+                "Call list_hosts to choose a valid saved host UUID or alias name.",
+            ));
+        }
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "forward name must not be empty",
+                "Provide a non-empty tunnel rule name via --name / name.",
+            ));
+        }
+        if req.bind_port == 0 {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "bind_port must be between 1 and 65535",
+                "Provide a valid bind_port in 1..=65535.",
+            ));
+        }
+        let kind = ForwardKind::parse(&req.kind).ok_or_else(|| {
+            AppError::new(
+                "INVALID_ARGUMENT",
+                format!("invalid forward kind '{}'", req.kind),
+                "Use kind: local, remote, socks5, or dynamic_socks5.",
+            )
+        })?;
+
+        let (target_host, target_port) = match kind {
+            ForwardKind::DynamicSocks5 => (None, None),
+            ForwardKind::Local | ForwardKind::Remote => {
+                let th = non_empty(req.target_host.as_deref())
+                    .unwrap_or("127.0.0.1")
+                    .to_string();
+                let tp = req.target_port.filter(|&p| p > 0).ok_or_else(|| {
+                    AppError::new(
+                        "INVALID_ARGUMENT",
+                        "target_port (1-65535) is required for local and remote forwards",
+                        "Pass --target-port / target_port with a port between 1 and 65535.",
+                    )
+                })?;
+                (Some(th), Some(tp))
+            }
+        };
+
+        let vault = self.open_vault()?;
+        let host = resolve_host(&vault, host_selector)?;
+        let bind_host = non_empty(req.bind_host.as_deref())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+
+        let all_forwards = vault.list_forwards()?;
+        let existing = if let Some(id_raw) = non_empty(req.id.as_deref()) {
+            let id = Uuid::parse_str(id_raw).map_err(|e| {
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    format!("invalid forward id: {e}"),
+                    "Call list_forwards to find valid forward UUIDs.",
+                )
+            })?;
+            all_forwards.into_iter().find(|f| f.id == id)
+        } else {
+            all_forwards
+                .into_iter()
+                .find(|f| f.host_id == host.id && f.name.eq_ignore_ascii_case(name))
+        };
+
+        let auto_start = req
+            .auto_start
+            .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.auto_start));
+        let auto_reconnect = req
+            .auto_reconnect
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.auto_reconnect));
+
+        let rule = ForwardRule {
+            id: existing.as_ref().map(|e| e.id).unwrap_or_else(Uuid::new_v4),
+            host_id: host.id,
+            name: name.to_string(),
+            kind,
+            bind_host,
+            bind_port: req.bind_port,
+            target_host,
+            target_port,
+            auto_start,
+            auto_reconnect,
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at)
+                .unwrap_or_else(Utc::now),
+        };
+
+        let action = if existing.is_some() {
+            "updated"
+        } else {
+            "created"
+        };
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "action": if existing.is_some() { "would_update" } else { "would_create" },
+                "host_name": host.name,
+                "forward": rule,
+            }));
+        }
+
+        vault.upsert_forward(&rule)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "upsert_forward",
+            outcome = action,
+            object_id = %rule.id,
+            name = %rule.name,
+            host_id = %host.id
+        );
+
+        Ok(json!({
+            "action": action,
+            "host_name": host.name,
+            "forward": rule,
+        }))
+    }
+
+    pub fn delete_forward(&self, req: &DeleteForwardArgs, source: ActionSource) -> AppResult {
+        let selector = req.forward.trim();
+        if selector.is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "forward selector must not be empty",
+                "Call list_forwards to find a valid forward UUID or rule name.",
+            ));
+        }
+        let vault = self.open_vault()?;
+        let host_filter_id = if let Some(host_sel) = non_empty(req.host.as_deref()) {
+            Some(resolve_host(&vault, host_sel)?.id)
+        } else {
+            None
+        };
+
+        let forwards = vault.list_forwards()?;
+        let target = if let Ok(id) = Uuid::parse_str(selector) {
+            forwards.into_iter().find(|f| f.id == id)
+        } else {
+            forwards.into_iter().find(|f| {
+                f.name.eq_ignore_ascii_case(selector)
+                    && host_filter_id.is_none_or(|hid| f.host_id == hid)
+            })
+        }
+        .ok_or_else(|| {
+            AppError::new(
+                "NOT_FOUND",
+                format!("forward rule not found: {selector}"),
+                "Call list_forwards to inspect existing port forwarding rules.",
+            )
+        })?;
+
+        if req.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "would_delete": true,
+                "id": target.id,
+                "name": target.name,
+            }));
+        }
+        if !req.confirm {
+            return Err(AppError::new(
+                "CONFIRMATION_REQUIRED",
+                format!(
+                    "deleting forward rule '{}' is destructive and requires explicit confirmation",
+                    target.name
+                ),
+                "Re-run with confirm=true (MCP) or --confirm (CLI), or pass dry_run=true to preview.",
+            ));
+        }
+
+        let deleted = vault.delete_forward(target.id)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "delete_forward",
+            object_id = %target.id,
+            name = %target.name,
+            deleted
+        );
+
+        Ok(json!({
+            "deleted": deleted,
+            "id": target.id,
+            "name": target.name,
+        }))
+    }
+
+    pub fn list_known_hosts(&self) -> AppResult {
+        let vault = self.open_vault()?;
+        let entries = vault.list_known_hosts()?;
+        Ok(json!({ "count": entries.len(), "known_hosts": entries }))
     }
 }
 
-fn jsonrpc_ok(id: Value, result: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result
-    })
-}
-
-fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message.into()
-        }
-    })
-}
-
-fn mcp_tool_definitions() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "vault_info",
-            "description": "Inspect TerraTTY vault location, schema version, and record counts.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "list_hosts",
-            "description": "List saved SSH host profiles (metadata only; passwords and passphrases are never returned).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Optional case-insensitive filter matching name, hostname, username, group, or OS."
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "upsert_host",
-            "description": "Create or update an SSH host profile by id or exact host name. Never accepts plaintext passwords.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["name", "hostname"],
-                "properties": {
-                    "id": { "type": "string", "description": "Optional existing host UUID." },
-                    "name": { "type": "string", "description": "Display alias name (e.g. prod-api-01)." },
-                    "hostname": { "type": "string", "description": "DNS hostname or IP address." },
-                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 22 },
-                    "username": { "type": "string", "default": "root" },
-                    "group_name": { "type": "string", "description": "Optional group label." },
-                    "os": {
-                        "type": "string",
-                        "enum": ["auto", "ubuntu", "debian", "windows", "macos", "openwrt", "alpine", "arch", "fedora", "rhel", "freebsd", "linux"]
-                    },
-                    "tag_color": {
-                        "type": "string",
-                        "enum": ["rose", "peach", "butter", "sage", "teal", "sky", "lilac", "sand", "gray"]
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "auth_kind": {
-                        "type": "string",
-                        "enum": ["agent", "private_key", "keyboard_interactive"],
-                        "default": "agent"
-                    },
-                    "key_path": { "type": "string", "description": "Private key file path when auth_kind is private_key." },
-                    "proxy_jump": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Ordered bastion hops."
-                    },
-                    "forward_agent": { "type": "boolean" },
-                    "keepalive_secs": { "type": "integer", "minimum": 0, "maximum": 3600 },
-                    "notes": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "delete_host",
-            "description": "Delete a saved SSH host profile and its cascading port forwards by UUID or exact name.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["host"],
-                "properties": {
-                    "host": { "type": "string", "description": "Host UUID or exact host alias name." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "list_groups",
-            "description": "List saved host groups.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "upsert_group",
-            "description": "Create or update a host group by id or exact name.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "color": {
-                        "type": "string",
-                        "enum": ["rose", "peach", "butter", "sage", "teal", "sky", "lilac", "sand", "gray"]
-                    },
-                    "sort_order": { "type": "integer" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "list_scripts",
-            "description": "List saved TerraTTY Quick Scripts (reusable commands with {{var}} parameter placeholders).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "category": { "type": "string", "description": "Optional exact category filter." },
-                    "query": { "type": "string", "description": "Optional substring filter on name, category, or body." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "upsert_script",
-            "description": "Create or update a TerraTTY Quick Script by id or exact name. Automatically extracts {{var}} placeholders into script params when params is omitted.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["name", "body"],
-                "properties": {
-                    "id": { "type": "string", "description": "Optional existing script UUID." },
-                    "name": { "type": "string", "description": "Unique display name for the quick script." },
-                    "category": { "type": "string", "default": "General", "description": "Category tab (e.g. Docker, Systemd, Network, Diagnostics)." },
-                    "body": { "type": "string", "description": "Shell command template; supports {{var}} placeholders." },
-                    "auto_run": { "type": "boolean", "default": false, "description": "Whether clicking Run immediately sends Enter." },
-                    "params": {
-                        "type": "array",
-                        "description": "Optional explicit parameter metadata; auto-derived from {{var}} in body if omitted.",
-                        "items": {
-                            "type": "object",
-                            "required": ["name"],
-                            "properties": {
-                                "name": { "type": "string" },
-                                "label": { "type": "string" },
-                                "default_value": { "type": "string" },
-                                "required": { "type": "boolean" }
-                            }
-                        }
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "delete_script",
-            "description": "Delete a Quick Script by UUID or exact name.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["script"],
-                "properties": {
-                    "script": { "type": "string", "description": "Script UUID or exact script name." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "list_forwards",
-            "description": "List saved SSH port-forwarding rules (-L local, -R remote, -D socks5).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "host": { "type": "string", "description": "Optional host UUID or host alias name filter." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "upsert_forward",
-            "description": "Create or update an SSH port-forwarding rule bound to a saved host (by host UUID or host alias name).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["host", "name", "kind", "bind_port"],
-                "properties": {
-                    "id": { "type": "string", "description": "Optional existing forward UUID." },
-                    "host": { "type": "string", "description": "Saved host UUID or exact host alias name." },
-                    "name": { "type": "string", "description": "Display name for the tunnel rule." },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["local", "remote", "socks5", "dynamic_socks5"]
-                    },
-                    "bind_host": { "type": "string", "default": "127.0.0.1" },
-                    "bind_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                    "target_host": { "type": "string", "description": "Required for local and remote forwards (e.g. 127.0.0.1)." },
-                    "target_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Required for local and remote forwards." },
-                    "auto_start": { "type": "boolean", "default": false },
-                    "auto_reconnect": { "type": "boolean", "default": true }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "delete_forward",
-            "description": "Delete a port-forwarding rule by UUID or by rule name (optionally scoped by host).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["forward"],
-                "properties": {
-                    "forward": { "type": "string", "description": "Forward rule UUID or exact rule name." },
-                    "host": { "type": "string", "description": "Optional host UUID or name when deleting by rule name." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "list_known_hosts",
-            "description": "List trusted SSH server host-key fingerprints stored in the TerraTTY vault (read-only).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
-    ]
-}
-
-fn execute_tool(
-    vault: &Vault,
-    data_dir: &Path,
-    tool_name: &str,
-    args: &Map<String, Value>,
-) -> CoreResult<Value> {
-    match tool_name {
-        "vault_info" => tool_vault_info(vault, data_dir),
-        "list_hosts" => tool_list_hosts(vault, args),
-        "upsert_host" => tool_upsert_host(vault, args),
-        "delete_host" => tool_delete_host(vault, args),
-        "list_groups" => tool_list_groups(vault),
-        "upsert_group" => tool_upsert_group(vault, args),
-        "list_scripts" => tool_list_scripts(vault, args),
-        "upsert_script" => tool_upsert_script(vault, args),
-        "delete_script" => tool_delete_script(vault, args),
-        "list_forwards" => tool_list_forwards(vault, args),
-        "upsert_forward" => tool_upsert_forward(vault, args),
-        "delete_forward" => tool_delete_forward(vault, args),
-        "list_known_hosts" => tool_list_known_hosts(vault),
-        other => Err(CoreError::InvalidInput(format!("unknown tool: {other}"))),
-    }
-}
-
-fn tool_vault_info(vault: &Vault, data_dir: &Path) -> CoreResult<Value> {
-    let hosts = vault.list_hosts()?;
-    let groups = vault.list_groups()?;
-    let scripts = vault.list_scripts()?;
-    let forwards = vault.list_forwards()?;
-    let known_hosts = vault.list_known_hosts()?;
-    Ok(json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "schema_version": VAULT_SCHEMA_VERSION,
-        "data_dir": data_dir.to_string_lossy(),
-        "vault_path": data_dir.join("vault.db").to_string_lossy(),
-        "data_version": vault.data_version().unwrap_or(0),
-        "counts": {
-            "hosts": hosts.len(),
-            "groups": groups.len(),
-            "scripts": scripts.len(),
-            "forwards": forwards.len(),
-            "known_hosts": known_hosts.len()
-        }
-    }))
+fn non_empty(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn host_to_safe_json(host: &HostProfile) -> Value {
@@ -473,425 +1632,20 @@ fn host_to_safe_json(host: &HostProfile) -> Value {
     })
 }
 
-fn tool_list_hosts(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let query = opt_str(args, "query").map(|q| q.to_ascii_lowercase());
-    let hosts: Vec<Value> = vault
-        .list_hosts()?
-        .into_iter()
-        .filter(|h| {
-            let Some(ref q) = query else {
-                return true;
-            };
-            h.name.to_ascii_lowercase().contains(q)
-                || h.hostname.to_ascii_lowercase().contains(q)
-                || h.username.to_ascii_lowercase().contains(q)
-                || h.effective_os().as_str().contains(q)
-                || h.group_name
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .contains(q)
-        })
-        .map(|h| host_to_safe_json(&h))
-        .collect();
-    Ok(json!({ "count": hosts.len(), "hosts": hosts }))
-}
-
-fn tool_upsert_host(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let name = req_str(args, "name")?;
-    let hostname = req_str(args, "hostname")?;
-    let existing = find_host_opt(vault, opt_str(args, "id"), Some(&name))?;
-
-    let now = Utc::now();
-    let mut profile = existing.clone().unwrap_or_else(|| {
-        HostProfile::new(
-            name.clone(),
-            hostname.clone(),
-            opt_str(args, "username").unwrap_or_else(|| "root".to_string()),
-        )
-    });
-
-    profile.name = name;
-    profile.hostname = hostname;
-    if let Some(port) = opt_port(args, "port")? {
-        profile.port = port;
-    }
-    if let Some(username) = opt_str(args, "username") {
-        profile.username = username;
-    }
-    if args.contains_key("group_name") {
-        profile.group_name = opt_str(args, "group_name");
-    }
-    if let Some(os_raw) = opt_str(args, "os") {
-        profile.os = HostOs::from_str_lossy(&os_raw);
-    }
-    if let Some(color_raw) = opt_str(args, "tag_color") {
-        profile.tag_color = TagColor::from_str_lossy(&color_raw);
-    }
-    if let Some(tags) = opt_string_vec(args, "tags")? {
-        profile.tags = tags;
-    }
-    if let Some(auth_kind) = opt_str(args, "auth_kind") {
-        match auth_kind.to_ascii_lowercase().as_str() {
-            "agent" => profile.auth = AuthMethod::Agent,
-            "private_key" | "key" => {
-                let key_path = opt_str(args, "key_path").unwrap_or_else(|| match &profile.auth {
-                    AuthMethod::PrivateKey { key_path, .. } => key_path.clone(),
-                    _ => "~/.ssh/id_ed25519".to_string(),
-                });
-                let existing_pass = match &profile.auth {
-                    AuthMethod::PrivateKey {
-                        passphrase_secret_key,
-                        ..
-                    } => passphrase_secret_key.clone(),
-                    _ => None,
-                };
-                profile.auth = AuthMethod::PrivateKey {
-                    key_path,
-                    passphrase_secret_key: existing_pass,
-                };
-            }
-            "keyboard_interactive" | "kbd" => profile.auth = AuthMethod::KeyboardInteractive,
-            other => {
-                return Err(CoreError::InvalidInput(format!(
-                    "unsupported auth_kind '{other}' (expected agent, private_key, or keyboard_interactive)"
-                )));
-            }
-        }
-    } else if let Some(key_path) = opt_str(args, "key_path") {
-        profile.auth = AuthMethod::PrivateKey {
-            key_path,
-            passphrase_secret_key: None,
-        };
-    }
-    if let Some(hops) = opt_string_vec(args, "proxy_jump")? {
-        profile.proxy_jump = hops;
-    }
-    if let Some(fwd) = opt_bool(args, "forward_agent")? {
-        profile.forward_agent = fwd;
-    }
-    if let Some(ka) = opt_u32(args, "keepalive_secs")? {
-        profile.keepalive_secs = Some(ka);
-    }
-    if let Some(notes) = opt_str_allow_empty(args, "notes") {
-        profile.notes = notes;
-    }
-    profile.updated_at = now;
-
-    vault.upsert_host(&profile)?;
-    Ok(json!({
-        "action": if existing.is_some() { "updated" } else { "created" },
-        "host": host_to_safe_json(&profile)
-    }))
-}
-
-fn tool_delete_host(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let selector = req_str(args, "host")?;
-    let host = resolve_host(vault, &selector)?;
-    let deleted = vault.delete_host(host.id)?;
-    Ok(json!({
-        "deleted": deleted,
-        "id": host.id,
-        "name": host.name
-    }))
-}
-
-fn tool_list_groups(vault: &Vault) -> CoreResult<Value> {
-    let groups = vault.list_groups()?;
-    Ok(json!({ "count": groups.len(), "groups": groups }))
-}
-
-fn tool_upsert_group(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let name = req_str(args, "name")?;
-    let existing_groups = vault.list_groups()?;
-    let existing = if let Some(id_raw) = opt_str(args, "id") {
-        let id = Uuid::parse_str(&id_raw)
-            .map_err(|e| CoreError::InvalidInput(format!("invalid group id: {e}")))?;
-        existing_groups.into_iter().find(|g| g.id == id)
-    } else {
-        existing_groups
-            .into_iter()
-            .find(|g| g.name.eq_ignore_ascii_case(&name))
-    };
-
-    let mut group = existing
-        .clone()
-        .unwrap_or_else(|| HostGroup::new(name.clone(), TagColor::Sand));
-    group.name = name;
-    if let Some(color) = opt_str(args, "color") {
-        group.color = TagColor::from_str_lossy(&color);
-    }
-    if let Some(order) = opt_i32(args, "sort_order")? {
-        group.sort_order = order;
-    }
-
-    vault.upsert_group(&group)?;
-    Ok(json!({
-        "action": if existing.is_some() { "updated" } else { "created" },
-        "group": group
-    }))
-}
-
-fn tool_list_scripts(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let category = opt_str(args, "category").map(|c| c.to_ascii_lowercase());
-    let query = opt_str(args, "query").map(|q| q.to_ascii_lowercase());
-    let scripts: Vec<QuickScript> = vault
-        .list_scripts()?
-        .into_iter()
-        .filter(|s| {
-            if let Some(ref cat) = category
-                && !s.category.eq_ignore_ascii_case(cat)
-            {
-                return false;
-            }
-            if let Some(ref q) = query {
-                return s.name.to_ascii_lowercase().contains(q)
-                    || s.category.to_ascii_lowercase().contains(q)
-                    || s.body.to_ascii_lowercase().contains(q);
-            }
-            true
-        })
-        .collect();
-    Ok(json!({ "count": scripts.len(), "scripts": scripts }))
-}
-
-fn tool_upsert_script(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let name = req_str(args, "name")?;
-    let body = req_str(args, "body")?;
-    let all_scripts = vault.list_scripts()?;
-    let existing = if let Some(id_raw) = opt_str(args, "id") {
-        let id = Uuid::parse_str(&id_raw)
-            .map_err(|e| CoreError::InvalidInput(format!("invalid script id: {e}")))?;
-        all_scripts.into_iter().find(|s| s.id == id)
-    } else {
-        all_scripts
-            .into_iter()
-            .find(|s| s.name.eq_ignore_ascii_case(&name))
-    };
-
-    let now = Utc::now();
-    let mut script = existing
-        .clone()
-        .unwrap_or_else(|| QuickScript::new(name.clone(), "General", body.clone()));
-    script.name = name;
-    script.body = body;
-    if let Some(cat) = opt_str(args, "category") {
-        script.category = cat;
-    }
-    if let Some(auto_run) = opt_bool(args, "auto_run")? {
-        script.auto_run = auto_run;
-    }
-
-    if let Some(raw_params) = args.get("params") {
-        let arr = raw_params
-            .as_array()
-            .ok_or_else(|| CoreError::InvalidInput("params must be an array".to_string()))?;
-        let mut parsed_params = Vec::with_capacity(arr.len());
-        for item in arr {
-            let obj = item.as_object().ok_or_else(|| {
-                CoreError::InvalidInput("each param entry must be an object".to_string())
-            })?;
-            let p_name = req_str(obj, "name")?;
-            let p_label = opt_str(obj, "label").unwrap_or_else(|| p_name.clone());
-            let p_default = opt_str_allow_empty(obj, "default_value");
-            let p_required = opt_bool(obj, "required")?.unwrap_or(true);
-            parsed_params.push(ScriptParam {
-                name: p_name,
-                label: p_label,
-                default_value: p_default,
-                required: p_required,
-            });
-        }
-        script.params = parsed_params;
-    } else {
-        script.params = QuickScript::extract_param_names(&script.body)
-            .into_iter()
-            .map(|p_name| ScriptParam {
-                label: p_name.clone(),
-                name: p_name,
-                default_value: None,
-                required: true,
-            })
-            .collect();
-    }
-    script.updated_at = now;
-
-    vault.upsert_script(&script)?;
-    Ok(json!({
-        "action": if existing.is_some() { "updated" } else { "created" },
-        "script": script
-    }))
-}
-
-fn tool_delete_script(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let selector = req_str(args, "script")?;
-    let scripts = vault.list_scripts()?;
-    let target = if let Ok(id) = Uuid::parse_str(&selector) {
-        scripts.into_iter().find(|s| s.id == id)
-    } else {
-        scripts
-            .into_iter()
-            .find(|s| s.name.eq_ignore_ascii_case(&selector))
-    }
-    .ok_or_else(|| CoreError::InvalidInput(format!("script not found: {selector}")))?;
-
-    let deleted = vault.delete_script(target.id)?;
-    Ok(json!({
-        "deleted": deleted,
-        "id": target.id,
-        "name": target.name
-    }))
-}
-
-fn tool_list_forwards(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let hosts = vault.list_hosts()?;
-    let host_filter_id = if let Some(selector) = opt_str(args, "host") {
-        Some(resolve_host(vault, &selector)?.id)
-    } else {
-        None
-    };
-
-    let forwards = match host_filter_id {
-        Some(hid) => vault.list_forwards_for_host(hid)?,
-        None => vault.list_forwards()?,
-    };
-
-    let enriched: Vec<Value> = forwards
-        .into_iter()
-        .map(|f| {
-            let host_name = hosts
-                .iter()
-                .find(|h| h.id == f.host_id)
-                .map(|h| h.name.clone())
-                .unwrap_or_default();
-            json!({
-                "id": f.id,
-                "host_id": f.host_id,
-                "host_name": host_name,
-                "name": f.name,
-                "kind": f.kind.as_str(),
-                "bind_host": f.bind_host,
-                "bind_port": f.bind_port,
-                "target_host": f.target_host,
-                "target_port": f.target_port,
-                "auto_start": f.auto_start,
-                "auto_reconnect": f.auto_reconnect,
-                "created_at": f.created_at.to_rfc3339()
-            })
-        })
-        .collect();
-    Ok(json!({ "count": enriched.len(), "forwards": enriched }))
-}
-
-fn tool_upsert_forward(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let host_selector = req_str(args, "host")?;
-    let host = resolve_host(vault, &host_selector)?;
-    let name = req_str(args, "name")?;
-    let kind_raw = req_str(args, "kind")?;
-    let kind = ForwardKind::parse(&kind_raw).ok_or_else(|| {
-        CoreError::InvalidInput(format!(
-            "invalid forward kind '{kind_raw}' (expected local, remote, or socks5)"
-        ))
-    })?;
-    let bind_host = opt_str(args, "bind_host").unwrap_or_else(|| "127.0.0.1".to_string());
-    let bind_port = opt_port(args, "bind_port")?
-        .ok_or_else(|| CoreError::InvalidInput("missing required bind_port".to_string()))?;
-
-    let (target_host, target_port) = match kind {
-        ForwardKind::DynamicSocks5 => (None, None),
-        ForwardKind::Local | ForwardKind::Remote => {
-            let th = opt_str(args, "target_host").unwrap_or_else(|| "127.0.0.1".to_string());
-            let tp = opt_port(args, "target_port")?.ok_or_else(|| {
-                CoreError::InvalidInput(
-                    "target_port is required for local and remote forwards".to_string(),
-                )
-            })?;
-            (Some(th), Some(tp))
-        }
-    };
-
-    let all_forwards = vault.list_forwards()?;
-    let existing = if let Some(id_raw) = opt_str(args, "id") {
-        let id = Uuid::parse_str(&id_raw)
-            .map_err(|e| CoreError::InvalidInput(format!("invalid forward id: {e}")))?;
-        all_forwards.into_iter().find(|f| f.id == id)
-    } else {
-        all_forwards
-            .into_iter()
-            .find(|f| f.host_id == host.id && f.name.eq_ignore_ascii_case(&name))
-    };
-
-    let auto_start = opt_bool(args, "auto_start")?
-        .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.auto_start));
-    let auto_reconnect = opt_bool(args, "auto_reconnect")?
-        .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.auto_reconnect));
-
-    let rule = ForwardRule {
-        id: existing.as_ref().map(|e| e.id).unwrap_or_else(Uuid::new_v4),
-        host_id: host.id,
-        name,
-        kind,
-        bind_host,
-        bind_port,
-        target_host,
-        target_port,
-        auto_start,
-        auto_reconnect,
-        created_at: existing
-            .as_ref()
-            .map(|e| e.created_at)
-            .unwrap_or_else(Utc::now),
-    };
-
-    vault.upsert_forward(&rule)?;
-    Ok(json!({
-        "action": if existing.is_some() { "updated" } else { "created" },
-        "host_name": host.name,
-        "forward": rule
-    }))
-}
-
-fn tool_delete_forward(vault: &Vault, args: &Map<String, Value>) -> CoreResult<Value> {
-    let selector = req_str(args, "forward")?;
-    let host_filter_id = if let Some(host_sel) = opt_str(args, "host") {
-        Some(resolve_host(vault, &host_sel)?.id)
-    } else {
-        None
-    };
-
-    let forwards = vault.list_forwards()?;
-    let target = if let Ok(id) = Uuid::parse_str(&selector) {
-        forwards.into_iter().find(|f| f.id == id)
-    } else {
-        forwards.into_iter().find(|f| {
-            f.name.eq_ignore_ascii_case(&selector)
-                && host_filter_id.is_none_or(|hid| f.host_id == hid)
-        })
-    }
-    .ok_or_else(|| CoreError::InvalidInput(format!("forward rule not found: {selector}")))?;
-
-    let deleted = vault.delete_forward(target.id)?;
-    Ok(json!({
-        "deleted": deleted,
-        "id": target.id,
-        "name": target.name
-    }))
-}
-
-fn tool_list_known_hosts(vault: &Vault) -> CoreResult<Value> {
-    let entries = vault.list_known_hosts()?;
-    Ok(json!({ "count": entries.len(), "known_hosts": entries }))
-}
-
 fn find_host_opt(
     vault: &Vault,
-    id_opt: Option<String>,
+    id_opt: Option<&str>,
     name_opt: Option<&str>,
-) -> CoreResult<Option<HostProfile>> {
+) -> Result<Option<HostProfile>, AppError> {
     if let Some(id_raw) = id_opt {
-        let id = Uuid::parse_str(&id_raw)
-            .map_err(|e| CoreError::InvalidInput(format!("invalid host id: {e}")))?;
-        return vault.get_host(id);
+        let id = Uuid::parse_str(id_raw).map_err(|e| {
+            AppError::new(
+                "INVALID_ARGUMENT",
+                format!("invalid host id: {e}"),
+                "Call list_hosts to find valid host UUIDs.",
+            )
+        })?;
+        return Ok(vault.get_host(id)?);
     }
     if let Some(name) = name_opt {
         return Ok(vault
@@ -902,7 +1656,7 @@ fn find_host_opt(
     Ok(None)
 }
 
-fn resolve_host(vault: &Vault, selector: &str) -> CoreResult<HostProfile> {
+fn resolve_host(vault: &Vault, selector: &str) -> Result<HostProfile, AppError> {
     if let Ok(id) = Uuid::parse_str(selector)
         && let Some(host) = vault.get_host(id)?
     {
@@ -918,165 +1672,143 @@ fn resolve_host(vault: &Vault, selector: &str) -> CoreResult<HostProfile> {
     {
         return Ok(by_hostname.clone());
     }
-    Err(CoreError::InvalidInput(format!(
-        "host not found: {selector}"
-    )))
-}
-
-fn req_str(args: &Map<String, Value>, key: &str) -> CoreResult<String> {
-    opt_str(args, key)
-        .ok_or_else(|| CoreError::InvalidInput(format!("missing required string field '{key}'")))
-}
-
-fn opt_str(args: &Map<String, Value>, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn opt_str_allow_empty(args: &Map<String, Value>, key: &str) -> Option<String> {
-    args.get(key).and_then(Value::as_str).map(str::to_string)
-}
-
-fn opt_bool(args: &Map<String, Value>, key: &str) -> CoreResult<Option<bool>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(CoreError::InvalidInput(format!(
-            "field '{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn opt_u32(args: &Map<String, Value>, key: &str) -> CoreResult<Option<u32>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            let v = n
-                .as_u64()
-                .ok_or_else(|| CoreError::InvalidInput(format!("invalid integer '{key}'")))?;
-            u32::try_from(v)
-                .map(Some)
-                .map_err(|_| CoreError::InvalidInput(format!("value out of range for '{key}'")))
-        }
-        Some(_) => Err(CoreError::InvalidInput(format!(
-            "field '{key}' must be an integer"
-        ))),
-    }
-}
-
-fn opt_i32(args: &Map<String, Value>, key: &str) -> CoreResult<Option<i32>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            let v = n
-                .as_i64()
-                .ok_or_else(|| CoreError::InvalidInput(format!("invalid integer '{key}'")))?;
-            i32::try_from(v)
-                .map(Some)
-                .map_err(|_| CoreError::InvalidInput(format!("value out of range for '{key}'")))
-        }
-        Some(_) => Err(CoreError::InvalidInput(format!(
-            "field '{key}' must be an integer"
-        ))),
-    }
-}
-
-fn opt_port(args: &Map<String, Value>, key: &str) -> CoreResult<Option<u16>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            let v = n
-                .as_u64()
-                .ok_or_else(|| CoreError::InvalidInput(format!("invalid port '{key}'")))?;
-            if v == 0 || v > u64::from(u16::MAX) {
-                return Err(CoreError::InvalidInput(format!(
-                    "port '{key}' must be between 1 and 65535"
-                )));
-            }
-            Ok(Some(v as u16))
-        }
-        Some(_) => Err(CoreError::InvalidInput(format!(
-            "field '{key}' must be a port number (1-65535)"
-        ))),
-    }
-}
-
-fn opt_string_vec(args: &Map<String, Value>, key: &str) -> CoreResult<Option<Vec<String>>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    CoreError::InvalidInput(format!("'{key}' entries must be strings"))
-                })?;
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
-                }
-            }
-            Ok(Some(out))
-        }
-        Some(_) => Err(CoreError::InvalidInput(format!(
-            "field '{key}' must be a string array"
-        ))),
-    }
+    Err(AppError::new(
+        "NOT_FOUND",
+        format!("host not found: {selector}"),
+        "Call list_hosts to inspect saved hosts or add one with upsert_host.",
+    ))
 }
 
 // -----------------------------------------------------------------------------
-// Headless Non-Interactive CLI (`terratty cli ...`)
+// MCP Config Snippet & Stdio Runner
+// -----------------------------------------------------------------------------
+
+/// Generate a ready-to-paste MCP client JSON snippet pointing at this TerraTTY executable.
+pub fn mcp_config_snippet(executable: &Path) -> String {
+    let snippet = json!({
+        "mcpServers": {
+            "terratty": {
+                "command": executable.to_string_lossy(),
+                "args": ["mcp"]
+            }
+        }
+    });
+    serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Run the official `rmcp` 3.x MCP server over process stdin/stdout bound to `profile_dir`.
+#[cfg(feature = "mcp")]
+pub fn run_mcp_stdio(profile_dir: PathBuf) -> CoreResult<()> {
+    let core = std::sync::Arc::new(
+        AiCore::open(profile_dir).map_err(|e| CoreError::Runtime(e.to_string()))?,
+    );
+    crate::runtime::SharedRuntime::global()
+        .block_on(crate::mcp::serve_stdio(core))
+        .map_err(|e| CoreError::Runtime(e.to_string()))
+}
+
+// -----------------------------------------------------------------------------
+// Backward-Compatible Headless CLI Adapter (`terratty cli ...`)
 // -----------------------------------------------------------------------------
 
 const CLI_HELP: &str = "\
 TerraTTY Headless CLI & MCP Server
 
 USAGE:
-  terratty mcp [--data-dir <dir>]
-  terratty cli [--data-dir <dir>] <resource> <action> [options]
+  terratty [--profile <dir>] [--json] <doctor|status|logs|debug-bundle|mcp|host|group|script|forward|known-hosts> ...
+  terratty mcp [--profile <dir>] [--print-config]
+  terratty cli [--profile <dir>|--data-dir <dir>] [--json] <resource> <action> [options]
 
 RESOURCES & ACTIONS:
+  doctor
+  status
+  logs [--lines <50>]
+  debug-bundle --out <zip>
   info
   mcp-config
   host list [--query <text>]
   host upsert --name <alias> --hostname <host> [--username <user>] [--port <22>]
               [--group <name>] [--os <ubuntu|debian|windows|macos|openwrt|...>]
               [--tag-color <color>] [--tags <a,b>] [--auth-kind <agent|private_key|keyboard_interactive>]
-              [--key-path <path>] [--proxy-jump <a,b>] [--forward-agent] [--keepalive <secs>] [--notes <text>]
-  host delete <id-or-name>
+              [--key-path <path>] [--proxy-jump <a,b>] [--forward-agent] [--keepalive <secs>]
+              [--notes <text>] [--dry-run]
+  host delete <id-or-name> [--confirm] [--dry-run]
   group list
-  group upsert --name <name> [--color <color>] [--sort-order <n>]
+  group upsert --name <name> [--color <color>] [--sort-order <n>] [--dry-run]
   script list [--category <cat>] [--query <text>]
-  script upsert --name <name> --body <cmd> [--category <cat>] [--auto-run]
-  script delete <id-or-name>
+  script upsert --name <name> --body <cmd> [--category <cat>] [--auto-run] [--dry-run]
+  script delete <id-or-name> [--confirm] [--dry-run]
   forward list [--host <id-or-name>]
   forward upsert --host <id-or-name> --name <name> --kind <local|remote|socks5>
                  --bind-port <port> [--bind-host <127.0.0.1>]
                  [--target-host <127.0.0.1>] [--target-port <port>]
-                 [--auto-start] [--no-auto-reconnect]
-  forward delete <id-or-name> [--host <id-or-name>]
+                 [--auto-start] [--no-auto-reconnect] [--dry-run]
+  forward delete <id-or-name> [--host <id-or-name>] [--confirm] [--dry-run]
   known-hosts list
 ";
 
-/// Execute a non-interactive `terratty cli ...` command and return its formatted output.
+/// Execute a legacy `terratty cli ...` invocation, returning formatted JSON or help text.
 pub fn run_cli(args: &[String], default_data_dir: PathBuf) -> CoreResult<String> {
+    let mut json_envelope = false;
+    match run_cli_structured(args, default_data_dir, &mut json_envelope) {
+        Ok(CliStructuredOutput::Text(text)) => Ok(text),
+        Ok(CliStructuredOutput::Data(data)) => {
+            let out = if json_envelope {
+                json!({ "ok": true, "data": data })
+            } else {
+                data
+            };
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
+        Err(err) => Err(CoreError::InvalidInput(err.to_string())),
+    }
+}
+
+/// Output from [`run_cli_structured`], distinguishing raw text (`--help`, `mcp-config`)
+/// from structured JSON values that may be wrapped in `{"ok":true,"data":...}`.
+pub enum CliStructuredOutput {
+    Text(String),
+    Data(Value),
+}
+
+/// Execute a `terratty cli ...` command against [`AiCore`] with structured [`AppError`] reporting.
+pub fn run_cli_structured(
+    args: &[String],
+    default_data_dir: PathBuf,
+    json_flag_seen: &mut bool,
+) -> Result<CliStructuredOutput, AppError> {
     let mut data_dir = default_data_dir;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--data-dir" {
-            let Some(val) = args.get(i + 1) else {
-                return Err(CoreError::InvalidInput(
-                    "--data-dir requires a path argument".to_string(),
-                ));
-            };
-            data_dir = PathBuf::from(val);
-            i += 2;
-        } else {
-            positional.push(args[i].clone());
-            i += 1;
+        match args[i].as_str() {
+            "--data-dir" | "--profile" | "--audit-data-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("{} requires a path argument", args[i]),
+                        "Pass a directory path after --profile / --data-dir.",
+                    ));
+                };
+                data_dir = PathBuf::from(val);
+                i += 2;
+            }
+            "--json" => {
+                *json_flag_seen = true;
+                i += 1;
+            }
+            other => {
+                if let Some(p) = other
+                    .strip_prefix("--profile=")
+                    .or_else(|| other.strip_prefix("--data-dir="))
+                    .or_else(|| other.strip_prefix("--audit-data-dir="))
+                {
+                    data_dir = PathBuf::from(p);
+                } else {
+                    positional.push(other.to_string());
+                }
+                i += 1;
+            }
         }
     }
 
@@ -1084,400 +1816,599 @@ pub fn run_cli(args: &[String], default_data_dir: PathBuf) -> CoreResult<String>
         || matches!(positional[0].as_str(), "help" | "--help" | "-h")
         || positional.iter().any(|a| a == "--help" || a == "-h")
     {
-        return Ok(CLI_HELP.to_string());
+        return Ok(CliStructuredOutput::Text(CLI_HELP.to_string()));
     }
 
     if positional[0] == "mcp-config" {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("terratty"));
-        return Ok(mcp_config_snippet(&exe));
+        return Ok(CliStructuredOutput::Text(mcp_config_snippet(&exe)));
     }
 
-    let db_path = data_dir.join("vault.db");
-    let vault = Vault::open(&db_path)?;
-
+    let core = AiCore::open(&data_dir)?;
     let payload = match positional[0].as_str() {
-        "info" => tool_vault_info(&vault, &data_dir)?,
-        "host" | "hosts" => dispatch_cli_host(&vault, &positional[1..])?,
-        "group" | "groups" => dispatch_cli_group(&vault, &positional[1..])?,
-        "script" | "scripts" => dispatch_cli_script(&vault, &positional[1..])?,
+        "doctor" => core.doctor()?,
+        "status" => core.status()?,
+        "logs" => {
+            let mut lines = 50usize;
+            let mut j = 1;
+            while j < positional.len() {
+                if positional[j] == "--lines" {
+                    lines = parse_usize_flag("--lines", &next_val(&positional, &mut j)?)?;
+                } else {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("unexpected logs flag: {}", positional[j]),
+                        "Use: logs [--lines <N>]",
+                    ));
+                }
+            }
+            core.tail_logs(&TailLogsArgs { lines })?
+        }
+        "debug-bundle" => {
+            let mut out: Option<PathBuf> = None;
+            let mut j = 1;
+            while j < positional.len() {
+                if positional[j] == "--out" {
+                    out = Some(PathBuf::from(next_val(&positional, &mut j)?));
+                } else {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("unexpected debug-bundle flag: {}", positional[j]),
+                        "Use: debug-bundle --out <zip>",
+                    ));
+                }
+            }
+            let out = out.ok_or_else(|| {
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    "debug-bundle requires --out <zip>",
+                    "Pass --out /path/to/bundle.zip.",
+                )
+            })?;
+            core.debug_bundle(&DebugBundleArgs { out }, ActionSource::Cli)?
+        }
+        "info" => core.vault_info()?,
+        "host" | "hosts" => dispatch_legacy_host(&core, &positional[1..])?,
+        "group" | "groups" => dispatch_legacy_group(&core, &positional[1..])?,
+        "script" | "scripts" => dispatch_legacy_script(&core, &positional[1..])?,
         "forward" | "forwards" | "tunnel" | "tunnels" => {
-            dispatch_cli_forward(&vault, &positional[1..])?
+            dispatch_legacy_forward(&core, &positional[1..])?
         }
         "known-hosts" | "known_hosts" => {
             if positional.get(1).is_none_or(|s| s == "list") {
-                tool_list_known_hosts(&vault)?
+                core.list_known_hosts()?
             } else {
-                return Err(CoreError::InvalidInput(
-                    "known-hosts supports only 'list'".to_string(),
+                return Err(AppError::new(
+                    "INVALID_ARGUMENT",
+                    "known-hosts supports only 'list'",
+                    "Run `terratty known-hosts list`.",
                 ));
             }
         }
         other => {
-            return Err(CoreError::InvalidInput(format!(
-                "unknown cli resource '{other}' (run 'terratty cli --help')"
-            )));
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                format!("unknown cli resource '{other}'"),
+                "Run `terratty cli --help` to list supported resources.",
+            ));
         }
     };
 
-    Ok(serde_json::to_string_pretty(&payload)?)
+    Ok(CliStructuredOutput::Data(payload))
 }
 
-fn dispatch_cli_host(vault: &Vault, args: &[String]) -> CoreResult<Value> {
+fn dispatch_legacy_host(core: &AiCore, args: &[String]) -> AppResult {
     let action = args.first().map(String::as_str).unwrap_or("list");
     match action {
         "list" => {
-            let mut map = Map::new();
+            let mut query = None;
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--query" {
-                    map.insert("query".to_string(), Value::String(next_val(args, &mut i)?));
+                    query = Some(next_val(args, &mut i)?);
                 } else {
-                    return Err(CoreError::InvalidInput(format!(
-                        "unexpected argument: {}",
-                        args[i]
-                    )));
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("unexpected argument: {}", args[i]),
+                        "Use: host list [--query <text>]",
+                    ));
                 }
             }
-            tool_list_hosts(vault, &map)
+            core.list_hosts(&ListHostsArgs { query })
         }
         "upsert" | "add" | "set" => {
-            let mut map = Map::new();
+            let mut id = None;
+            let mut name = String::new();
+            let mut hostname = String::new();
+            let mut port = None;
+            let mut username = None;
+            let mut group_name = None;
+            let mut os = None;
+            let mut tag_color = None;
+            let mut tags = None;
+            let mut auth_kind = None;
+            let mut key_path = None;
+            let mut proxy_jump = None;
+            let mut forward_agent = None;
+            let mut keepalive_secs = None;
+            let mut notes = None;
+            let mut dry_run = false;
+
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--id" => {
-                        map.insert("id".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--name" => {
-                        map.insert("name".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--hostname" | "--host" => {
-                        map.insert(
-                            "hostname".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
-                    "--port" => {
-                        let p = parse_u64_flag("--port", &next_val(args, &mut i)?)?;
-                        map.insert("port".to_string(), Value::from(p));
-                    }
-                    "--username" | "--user" => {
-                        map.insert(
-                            "username".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
-                    "--group" | "--group-name" => {
-                        map.insert(
-                            "group_name".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
-                    "--os" => {
-                        map.insert("os".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--tag-color" => {
-                        map.insert(
-                            "tag_color".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
+                    "--id" => id = Some(next_val(args, &mut i)?),
+                    "--name" => name = next_val(args, &mut i)?,
+                    "--hostname" | "--host" => hostname = next_val(args, &mut i)?,
+                    "--port" => port = Some(parse_u16_flag("--port", &next_val(args, &mut i)?)?),
+                    "--username" | "--user" => username = Some(next_val(args, &mut i)?),
+                    "--group" | "--group-name" => group_name = Some(next_val(args, &mut i)?),
+                    "--os" => os = Some(next_val(args, &mut i)?),
+                    "--tag-color" => tag_color = Some(next_val(args, &mut i)?),
                     "--tags" => {
-                        let raw = next_val(args, &mut i)?;
-                        let list: Vec<Value> = raw
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| Value::String(s.to_string()))
-                            .collect();
-                        map.insert("tags".to_string(), Value::Array(list));
-                    }
-                    "--auth-kind" => {
-                        map.insert(
-                            "auth_kind".to_string(),
-                            Value::String(next_val(args, &mut i)?),
+                        tags = Some(
+                            next_val(args, &mut i)?
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect(),
                         );
                     }
-                    "--key-path" => {
-                        map.insert(
-                            "key_path".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
+                    "--auth-kind" => auth_kind = Some(next_val(args, &mut i)?),
+                    "--key-path" => key_path = Some(next_val(args, &mut i)?),
                     "--proxy-jump" => {
-                        let raw = next_val(args, &mut i)?;
-                        let list: Vec<Value> = raw
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| Value::String(s.to_string()))
-                            .collect();
-                        map.insert("proxy_jump".to_string(), Value::Array(list));
+                        proxy_jump = Some(
+                            next_val(args, &mut i)?
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        );
                     }
                     "--forward-agent" => {
-                        map.insert("forward_agent".to_string(), Value::Bool(true));
+                        forward_agent = Some(true);
                         i += 1;
                     }
                     "--keepalive" => {
-                        let ka = parse_u64_flag("--keepalive", &next_val(args, &mut i)?)?;
-                        map.insert("keepalive_secs".to_string(), Value::from(ka));
+                        keepalive_secs =
+                            Some(parse_u32_flag("--keepalive", &next_val(args, &mut i)?)?);
                     }
-                    "--notes" => {
-                        map.insert("notes".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    other => {
-                        return Err(CoreError::InvalidInput(format!(
-                            "unexpected host upsert flag: {other}"
-                        )));
-                    }
-                }
-            }
-            tool_upsert_host(vault, &map)
-        }
-        "delete" | "rm" => {
-            let target = args.get(1).ok_or_else(|| {
-                CoreError::InvalidInput("host delete requires <id-or-name>".to_string())
-            })?;
-            let mut map = Map::new();
-            map.insert("host".to_string(), Value::String(target.clone()));
-            tool_delete_host(vault, &map)
-        }
-        other => Err(CoreError::InvalidInput(format!(
-            "unknown host action '{other}' (expected list, upsert, or delete)"
-        ))),
-    }
-}
-
-fn dispatch_cli_group(vault: &Vault, args: &[String]) -> CoreResult<Value> {
-    let action = args.first().map(String::as_str).unwrap_or("list");
-    match action {
-        "list" => tool_list_groups(vault),
-        "upsert" | "add" => {
-            let mut map = Map::new();
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--id" => {
-                        map.insert("id".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--name" => {
-                        map.insert("name".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--color" => {
-                        map.insert("color".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--sort-order" => {
-                        let v = next_val(args, &mut i)?.parse::<i64>().map_err(|e| {
-                            CoreError::InvalidInput(format!("invalid --sort-order: {e}"))
-                        })?;
-                        map.insert("sort_order".to_string(), Value::from(v));
-                    }
-                    other => {
-                        return Err(CoreError::InvalidInput(format!(
-                            "unexpected group flag: {other}"
-                        )));
-                    }
-                }
-            }
-            tool_upsert_group(vault, &map)
-        }
-        other => Err(CoreError::InvalidInput(format!(
-            "unknown group action '{other}' (expected list or upsert)"
-        ))),
-    }
-}
-
-fn dispatch_cli_script(vault: &Vault, args: &[String]) -> CoreResult<Value> {
-    let action = args.first().map(String::as_str).unwrap_or("list");
-    match action {
-        "list" => {
-            let mut map = Map::new();
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--category" => {
-                        map.insert(
-                            "category".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
-                    "--query" => {
-                        map.insert("query".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    other => {
-                        return Err(CoreError::InvalidInput(format!(
-                            "unexpected script list flag: {other}"
-                        )));
-                    }
-                }
-            }
-            tool_list_scripts(vault, &map)
-        }
-        "upsert" | "add" | "set" => {
-            let mut map = Map::new();
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--id" => {
-                        map.insert("id".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--name" => {
-                        map.insert("name".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--category" => {
-                        map.insert(
-                            "category".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
-                    "--body" | "--cmd" => {
-                        map.insert("body".to_string(), Value::String(next_val(args, &mut i)?));
-                    }
-                    "--auto-run" => {
-                        map.insert("auto_run".to_string(), Value::Bool(true));
+                    "--notes" => notes = Some(next_val(args, &mut i)?),
+                    "--dry-run" => {
+                        dry_run = true;
                         i += 1;
                     }
                     other => {
-                        return Err(CoreError::InvalidInput(format!(
-                            "unexpected script upsert flag: {other}"
-                        )));
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected host upsert flag: {other}"),
+                            "Run `terratty cli --help` to see valid host upsert flags.",
+                        ));
                     }
                 }
             }
-            tool_upsert_script(vault, &map)
+            core.upsert_host(
+                &UpsertHostArgs {
+                    id,
+                    name,
+                    hostname,
+                    port,
+                    username,
+                    group_name,
+                    os,
+                    tag_color,
+                    tags,
+                    auth_kind,
+                    key_path,
+                    proxy_jump,
+                    forward_agent,
+                    keepalive_secs,
+                    notes,
+                    dry_run,
+                },
+                ActionSource::Cli,
+            )
         }
         "delete" | "rm" => {
             let target = args.get(1).ok_or_else(|| {
-                CoreError::InvalidInput("script delete requires <id-or-name>".to_string())
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    "host delete requires <id-or-name>",
+                    "Use: host delete <id-or-name> --confirm",
+                )
             })?;
-            let mut map = Map::new();
-            map.insert("script".to_string(), Value::String(target.clone()));
-            tool_delete_script(vault, &map)
+            let mut confirm = false;
+            let mut dry_run = false;
+            for flag in &args[2..] {
+                match flag.as_str() {
+                    "--confirm" => confirm = true,
+                    "--dry-run" => dry_run = true,
+                    other => {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected host delete flag: {other}"),
+                            "Use: host delete <id-or-name> [--confirm] [--dry-run]",
+                        ));
+                    }
+                }
+            }
+            core.delete_host(
+                &DeleteHostArgs {
+                    host: target.clone(),
+                    dry_run,
+                    confirm,
+                },
+                ActionSource::Cli,
+            )
         }
-        other => Err(CoreError::InvalidInput(format!(
-            "unknown script action '{other}' (expected list, upsert, or delete)"
-        ))),
+        other => Err(AppError::new(
+            "INVALID_ARGUMENT",
+            format!("unknown host action '{other}'"),
+            "Expected list, upsert, or delete.",
+        )),
     }
 }
 
-fn dispatch_cli_forward(vault: &Vault, args: &[String]) -> CoreResult<Value> {
+fn dispatch_legacy_group(core: &AiCore, args: &[String]) -> AppResult {
     let action = args.first().map(String::as_str).unwrap_or("list");
     match action {
-        "list" => {
-            let mut map = Map::new();
-            let mut i = 1;
-            while i < args.len() {
-                if args[i] == "--host" {
-                    map.insert("host".to_string(), Value::String(next_val(args, &mut i)?));
-                } else {
-                    return Err(CoreError::InvalidInput(format!(
-                        "unexpected forward list flag: {}",
-                        args[i]
-                    )));
-                }
-            }
-            tool_list_forwards(vault, &map)
-        }
-        "upsert" | "add" | "set" => {
-            let mut map = Map::new();
+        "list" => core.list_groups(),
+        "upsert" | "add" => {
+            let mut id = None;
+            let mut name = String::new();
+            let mut color = None;
+            let mut sort_order = None;
+            let mut dry_run = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--id" => {
-                        map.insert("id".to_string(), Value::String(next_val(args, &mut i)?));
+                    "--id" => id = Some(next_val(args, &mut i)?),
+                    "--name" => name = next_val(args, &mut i)?,
+                    "--color" => color = Some(next_val(args, &mut i)?),
+                    "--sort-order" => {
+                        sort_order = Some(next_val(args, &mut i)?.parse::<i32>().map_err(|e| {
+                            AppError::new(
+                                "INVALID_ARGUMENT",
+                                format!("invalid --sort-order: {e}"),
+                                "Pass a 32-bit integer for --sort-order.",
+                            )
+                        })?);
                     }
-                    "--host" => {
-                        map.insert("host".to_string(), Value::String(next_val(args, &mut i)?));
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
                     }
-                    "--name" => {
-                        map.insert("name".to_string(), Value::String(next_val(args, &mut i)?));
+                    other => {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected group flag: {other}"),
+                            "Use: group upsert --name <name> [--color <color>] [--sort-order <n>] [--dry-run]",
+                        ));
                     }
-                    "--kind" => {
-                        map.insert("kind".to_string(), Value::String(next_val(args, &mut i)?));
+                }
+            }
+            core.upsert_group(
+                &UpsertGroupArgs {
+                    id,
+                    name,
+                    color,
+                    sort_order,
+                    dry_run,
+                },
+                ActionSource::Cli,
+            )
+        }
+        other => Err(AppError::new(
+            "INVALID_ARGUMENT",
+            format!("unknown group action '{other}'"),
+            "Expected list or upsert.",
+        )),
+    }
+}
+
+fn dispatch_legacy_script(core: &AiCore, args: &[String]) -> AppResult {
+    let action = args.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" => {
+            let mut category = None;
+            let mut query = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--category" => category = Some(next_val(args, &mut i)?),
+                    "--query" => query = Some(next_val(args, &mut i)?),
+                    other => {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected script list flag: {other}"),
+                            "Use: script list [--category <cat>] [--query <text>]",
+                        ));
                     }
-                    "--bind-host" => {
-                        map.insert(
-                            "bind_host".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
+                }
+            }
+            core.list_scripts(&ListScriptsArgs { category, query })
+        }
+        "upsert" | "add" | "set" => {
+            let mut id = None;
+            let mut name = String::new();
+            let mut category = None;
+            let mut body = String::new();
+            let mut auto_run = None;
+            let mut dry_run = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--id" => id = Some(next_val(args, &mut i)?),
+                    "--name" => name = next_val(args, &mut i)?,
+                    "--category" => category = Some(next_val(args, &mut i)?),
+                    "--body" | "--cmd" => body = next_val(args, &mut i)?,
+                    "--auto-run" => {
+                        auto_run = Some(true);
+                        i += 1;
                     }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected script upsert flag: {other}"),
+                            "Run `terratty cli --help` to see valid script upsert flags.",
+                        ));
+                    }
+                }
+            }
+            core.upsert_script(
+                &UpsertScriptArgs {
+                    id,
+                    name,
+                    category,
+                    body,
+                    auto_run,
+                    params: None,
+                    dry_run,
+                },
+                ActionSource::Cli,
+            )
+        }
+        "delete" | "rm" => {
+            let target = args.get(1).ok_or_else(|| {
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    "script delete requires <id-or-name>",
+                    "Use: script delete <id-or-name> --confirm",
+                )
+            })?;
+            let mut confirm = false;
+            let mut dry_run = false;
+            for flag in &args[2..] {
+                match flag.as_str() {
+                    "--confirm" => confirm = true,
+                    "--dry-run" => dry_run = true,
+                    other => {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected script delete flag: {other}"),
+                            "Use: script delete <id-or-name> [--confirm] [--dry-run]",
+                        ));
+                    }
+                }
+            }
+            core.delete_script(
+                &DeleteScriptArgs {
+                    script: target.clone(),
+                    dry_run,
+                    confirm,
+                },
+                ActionSource::Cli,
+            )
+        }
+        other => Err(AppError::new(
+            "INVALID_ARGUMENT",
+            format!("unknown script action '{other}'"),
+            "Expected list, upsert, or delete.",
+        )),
+    }
+}
+
+fn dispatch_legacy_forward(core: &AiCore, args: &[String]) -> AppResult {
+    let action = args.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" => {
+            let mut host = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--host" {
+                    host = Some(next_val(args, &mut i)?);
+                } else {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("unexpected forward list flag: {}", args[i]),
+                        "Use: forward list [--host <id-or-name>]",
+                    ));
+                }
+            }
+            core.list_forwards(&ListForwardsArgs { host })
+        }
+        "upsert" | "add" | "set" => {
+            let mut id = None;
+            let mut host = String::new();
+            let mut name = String::new();
+            let mut kind = String::new();
+            let mut bind_host = None;
+            let mut bind_port: Option<u16> = None;
+            let mut target_host = None;
+            let mut target_port = None;
+            let mut auto_start = None;
+            let mut auto_reconnect = None;
+            let mut dry_run = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--id" => id = Some(next_val(args, &mut i)?),
+                    "--host" => host = next_val(args, &mut i)?,
+                    "--name" => name = next_val(args, &mut i)?,
+                    "--kind" => kind = next_val(args, &mut i)?,
+                    "--bind-host" => bind_host = Some(next_val(args, &mut i)?),
                     "--bind-port" => {
-                        let p = parse_u64_flag("--bind-port", &next_val(args, &mut i)?)?;
-                        map.insert("bind_port".to_string(), Value::from(p));
+                        bind_port = Some(parse_u16_flag("--bind-port", &next_val(args, &mut i)?)?);
                     }
-                    "--target-host" => {
-                        map.insert(
-                            "target_host".to_string(),
-                            Value::String(next_val(args, &mut i)?),
-                        );
-                    }
+                    "--target-host" => target_host = Some(next_val(args, &mut i)?),
                     "--target-port" => {
-                        let p = parse_u64_flag("--target-port", &next_val(args, &mut i)?)?;
-                        map.insert("target_port".to_string(), Value::from(p));
+                        target_port =
+                            Some(parse_u16_flag("--target-port", &next_val(args, &mut i)?)?);
                     }
                     "--auto-start" => {
-                        map.insert("auto_start".to_string(), Value::Bool(true));
+                        auto_start = Some(true);
                         i += 1;
                     }
                     "--no-auto-reconnect" => {
-                        map.insert("auto_reconnect".to_string(), Value::Bool(false));
+                        auto_reconnect = Some(false);
+                        i += 1;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
                         i += 1;
                     }
                     other => {
-                        return Err(CoreError::InvalidInput(format!(
-                            "unexpected forward upsert flag: {other}"
-                        )));
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected forward upsert flag: {other}"),
+                            "Run `terratty cli --help` to see valid forward upsert flags.",
+                        ));
                     }
                 }
             }
-            tool_upsert_forward(vault, &map)
+            let bind_port = bind_port.ok_or_else(|| {
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    "missing required --bind-port",
+                    "Pass --bind-port <1-65535>.",
+                )
+            })?;
+            core.upsert_forward(
+                &UpsertForwardArgs {
+                    id,
+                    host,
+                    name,
+                    kind,
+                    bind_host,
+                    bind_port,
+                    target_host,
+                    target_port,
+                    auto_start,
+                    auto_reconnect,
+                    dry_run,
+                },
+                ActionSource::Cli,
+            )
         }
         "delete" | "rm" => {
             let target = args.get(1).ok_or_else(|| {
-                CoreError::InvalidInput("forward delete requires <id-or-name>".to_string())
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    "forward delete requires <id-or-name>",
+                    "Use: forward delete <id-or-name> [--host <host>] --confirm",
+                )
             })?;
-            let mut map = Map::new();
-            map.insert("forward".to_string(), Value::String(target.clone()));
+            let mut host = None;
+            let mut confirm = false;
+            let mut dry_run = false;
             let mut i = 2;
             while i < args.len() {
-                if args[i] == "--host" {
-                    map.insert("host".to_string(), Value::String(next_val(args, &mut i)?));
-                } else {
-                    return Err(CoreError::InvalidInput(format!(
-                        "unexpected forward delete flag: {}",
-                        args[i]
-                    )));
+                match args[i].as_str() {
+                    "--host" => host = Some(next_val(args, &mut i)?),
+                    "--confirm" => {
+                        confirm = true;
+                        i += 1;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(AppError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unexpected forward delete flag: {other}"),
+                            "Use: forward delete <id-or-name> [--host <host>] [--confirm] [--dry-run]",
+                        ));
+                    }
                 }
             }
-            tool_delete_forward(vault, &map)
+            core.delete_forward(
+                &DeleteForwardArgs {
+                    forward: target.clone(),
+                    host,
+                    dry_run,
+                    confirm,
+                },
+                ActionSource::Cli,
+            )
         }
-        other => Err(CoreError::InvalidInput(format!(
-            "unknown forward action '{other}' (expected list, upsert, or delete)"
-        ))),
+        other => Err(AppError::new(
+            "INVALID_ARGUMENT",
+            format!("unknown forward action '{other}'"),
+            "Expected list, upsert, or delete.",
+        )),
     }
 }
 
-fn next_val(args: &[String], idx: &mut usize) -> CoreResult<String> {
+fn next_val(args: &[String], idx: &mut usize) -> Result<String, AppError> {
     let flag = &args[*idx];
     let Some(val) = args.get(*idx + 1) else {
-        return Err(CoreError::InvalidInput(format!(
-            "flag '{flag}' requires a value"
-        )));
+        return Err(AppError::new(
+            "INVALID_ARGUMENT",
+            format!("flag '{flag}' requires a value"),
+            format!("Provide a value after {flag}."),
+        ));
     };
     *idx += 2;
     Ok(val.clone())
 }
 
-fn parse_u64_flag(flag: &str, raw: &str) -> CoreResult<u64> {
-    raw.trim()
-        .parse::<u64>()
-        .map_err(|e| CoreError::InvalidInput(format!("invalid numeric value for '{flag}': {e}")))
+fn parse_u16_flag(flag: &str, raw: &str) -> Result<u16, AppError> {
+    let val = raw.trim().parse::<u16>().map_err(|e| {
+        AppError::new(
+            "INVALID_ARGUMENT",
+            format!("invalid port for '{flag}': {e}"),
+            format!("Pass a valid port number (1-65535) for {flag}."),
+        )
+    })?;
+    if val == 0 {
+        return Err(AppError::new(
+            "INVALID_ARGUMENT",
+            format!("port '{flag}' must be between 1 and 65535"),
+            format!("Pass a non-zero port number for {flag}."),
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_u32_flag(flag: &str, raw: &str) -> Result<u32, AppError> {
+    raw.trim().parse::<u32>().map_err(|e| {
+        AppError::new(
+            "INVALID_ARGUMENT",
+            format!("invalid numeric value for '{flag}': {e}"),
+            format!("Pass a non-negative integer for {flag}."),
+        )
+    })
+}
+
+fn parse_usize_flag(flag: &str, raw: &str) -> Result<usize, AppError> {
+    raw.trim().parse::<usize>().map_err(|e| {
+        AppError::new(
+            "INVALID_ARGUMENT",
+            format!("invalid numeric value for '{flag}': {e}"),
+            format!("Pass a positive integer for {flag}."),
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
 
     struct TempTestDir {
@@ -1500,134 +2431,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
-    }
-
-    #[test]
-    fn mcp_stdio_end_to_end_manages_hosts_scripts_and_forwards() {
-        let dir = TempTestDir::new();
-        let db_path = dir.path().join("vault.db");
-        let gui_vault = Vault::open(&db_path).expect("open gui vault");
-        let initial_ver = gui_vault.data_version().expect("initial data_version");
-
-        let mcp_vault = Vault::open(&db_path).expect("open mcp vault");
-        let requests = [
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized"
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list",
-                "params": {}
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "upsert_host",
-                    "arguments": {
-                        "name": "cloud-node-01",
-                        "hostname": "198.51.100.10",
-                        "username": "ubuntu",
-                        "os": "ubuntu",
-                        "tag_color": "peach"
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "upsert_script",
-                    "arguments": {
-                        "name": "Restart Systemd Unit",
-                        "category": "Systemd",
-                        "body": "sudo systemctl restart {{service}} && sudo systemctl status {{service}} --no-pager",
-                        "auto_run": false
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "upsert_forward",
-                    "arguments": {
-                        "host": "cloud-node-01",
-                        "name": "Grafana Local",
-                        "kind": "local",
-                        "bind_host": "127.0.0.1",
-                        "bind_port": 13000,
-                        "target_host": "127.0.0.1",
-                        "target_port": 3000
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {
-                    "name": "vault_info",
-                    "arguments": {}
-                }
-            }),
-        ];
-
-        let mut input = String::new();
-        for req in &requests {
-            input.push_str(&serde_json::to_string(req).expect("serialize req"));
-            input.push('\n');
-        }
-
-        let mut output = Vec::new();
-        handle_mcp_stream(&mcp_vault, dir.path(), Cursor::new(input), &mut output)
-            .expect("handle_mcp_stream");
-
-        let lines: Vec<Value> = String::from_utf8(output)
-            .expect("utf8")
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("valid json response"))
-            .collect();
-
-        // Notification produces no response -> 6 responses for 7 messages.
-        assert_eq!(lines.len(), 6);
-        assert_eq!(lines[0]["id"], 1);
-        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "terratty");
-        assert!(
-            lines[1]["result"]["tools"]
-                .as_array()
-                .expect("tools array")
-                .len()
-                >= 12
-        );
-        assert_eq!(lines[2]["result"]["isError"], false);
-        assert_eq!(lines[3]["result"]["isError"], false);
-        assert_eq!(lines[4]["result"]["isError"], false);
-
-        // Verify cross-connection SQLite PRAGMA data_version incremented so GUI hot-reloads.
-        let after_ver = gui_vault.data_version().expect("after data_version");
-        assert_ne!(after_ver, initial_ver);
-
-        let scripts = gui_vault.list_scripts().expect("list scripts");
-        assert_eq!(scripts.len(), 1);
-        assert_eq!(scripts[0].params.len(), 1);
-        assert_eq!(scripts[0].params[0].name, "service");
-
-        let forwards = gui_vault.list_forwards().expect("list forwards");
-        assert_eq!(forwards.len(), 1);
-        assert_eq!(forwards[0].bind_port, 13000);
-        assert_eq!(forwards[0].target_port, Some(3000));
     }
 
     #[test]
@@ -1691,11 +2494,61 @@ mod tests {
         assert_eq!(fwd_json["forward"]["kind"], "dynamic_socks5");
         assert_eq!(fwd_json["forward"]["bind_port"], 10808);
 
-        let info = run_cli(&["info".into()], base).expect("cli info");
+        let info = run_cli(&["info".into()], base.clone()).expect("cli info");
         let info_json: Value = serde_json::from_str(&info).expect("info json");
         assert_eq!(info_json["counts"]["hosts"], 1);
         assert_eq!(info_json["counts"]["scripts"], 1);
         assert_eq!(info_json["counts"]["forwards"], 1);
+
+        let doctor = run_cli(&["--json".into(), "doctor".into()], base).expect("cli doctor");
+        let doctor_json: Value = serde_json::from_str(&doctor).expect("doctor json");
+        assert_eq!(doctor_json["ok"], true);
+        assert_eq!(doctor_json["data"]["healthy"], true);
+    }
+
+    #[test]
+    fn debug_bundle_creates_redacted_zip_with_expected_entries() {
+        let dir = TempTestDir::new();
+        let core = AiCore::open(dir.path()).expect("open AiCore");
+        fs::create_dir_all(core.log_dir()).unwrap();
+        let fake_tok = concat!("ghp_", "1234567890abcdefghij123456");
+        fs::write(
+            core.log_dir().join("app.jsonl.2026-12-24"),
+            format!(
+                "{{\"level\":\"INFO\",\"target\":\"audit\",\"fields\":{{\"token\":\"{fake_tok}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let zip_out = dir.path().join("bundle.zip");
+        let res = core
+            .debug_bundle(
+                &DebugBundleArgs {
+                    out: zip_out.clone(),
+                },
+                ActionSource::Cli,
+            )
+            .expect("debug_bundle");
+        assert!(zip_out.is_file());
+        assert!(res["bytes"].as_u64().unwrap_or(0) > 0);
+
+        let file = fs::File::open(&zip_out).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            names.push(archive.by_index(i).unwrap().name().to_string());
+        }
+        assert!(names.contains(&"version.json".to_string()));
+        assert!(names.contains(&"doctor.json".to_string()));
+        assert!(names.contains(&"status.json".to_string()));
+        assert!(names.contains(&"config_redacted.json".to_string()));
+        assert!(names.iter().any(|n| n.starts_with("logs/app.jsonl")));
+
+        let mut log_entry = archive.by_name("logs/app.jsonl.2026-12-24").unwrap();
+        let mut log_text = String::new();
+        std::io::Read::read_to_string(&mut log_entry, &mut log_text).unwrap();
+        assert!(!log_text.contains(fake_tok));
+        assert!(log_text.contains("[REDACTED-TOKEN]"));
     }
 
     #[test]

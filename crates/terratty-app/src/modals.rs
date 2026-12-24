@@ -2275,13 +2275,19 @@ fn render_settings(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(rgb_hsla(palette.text_muted))
-                                .child("terratty cli script upsert --name ... --body ..."),
+                                .child("terratty doctor --json  |  terratty status --json  |  terratty mcp --print-config"),
                         )
                         .child(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(rgb_hsla(palette.text_muted))
-                                .child("terratty cli forward upsert --host ... --kind local --bind-port 8080 --target-port 80"),
+                                .child("terratty script upsert --name ... --body ... --json"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb_hsla(palette.text_muted))
+                                .child("terratty forward upsert --host ... --kind local --bind-port 8080 --target-port 80 --json"),
                         ),
                 );
         }

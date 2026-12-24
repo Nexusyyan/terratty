@@ -10,7 +10,7 @@ use terratty_core::{
     AppSettings, AuthMethod, AvailableUpdate, CoreResult, ForwardRule, HostGroup, HostOs,
     HostProfile, I18n, KeyringSecretStore, KnownHostEntry, Locale, MemorySecretStore,
     MemorySnapshot, QuickScript, ScriptParam, SecretStore, SecretString, SharedRuntime,
-    StagedUpdate, TagColor, ThemeMode, Vault, current_memory_snapshot, default_vault_data_dir,
+    StagedUpdate, TagColor, ThemeMode, Vault, current_memory_snapshot,
 };
 use terratty_forward::{
     ForwardError, ForwardHandle, ForwardManager, ForwardResult, SshSessionConnectedCallback,
@@ -189,14 +189,8 @@ pub struct CliOptions {
 }
 
 impl CliOptions {
-    pub fn parse_from_env() -> Self {
-        Self::parse_iter(std::env::args().skip(1))
-    }
-
     pub fn resolved_data_dir(&self) -> PathBuf {
-        self.audit_data_dir
-            .clone()
-            .unwrap_or_else(default_app_data_dir)
+        terratty_core::resolve_profile_dir(self.audit_data_dir.clone())
     }
 
     fn parse_theme(val: &str) -> Option<ThemeMode> {
@@ -238,7 +232,11 @@ impl CliOptions {
         let mut opts = Self::default();
         let mut iter = args.into_iter().map(Into::into);
         while let Some(arg) = iter.next() {
-            if let Some(path) = arg.strip_prefix("--audit-data-dir=") {
+            if let Some(path) = arg
+                .strip_prefix("--profile=")
+                .or_else(|| arg.strip_prefix("--data-dir="))
+                .or_else(|| arg.strip_prefix("--audit-data-dir="))
+            {
                 if !path.trim().is_empty() {
                     opts.audit_data_dir = Some(PathBuf::from(path));
                 }
@@ -280,7 +278,7 @@ impl CliOptions {
             }
 
             match arg.as_str() {
-                "--audit-data-dir" => {
+                "--profile" | "--data-dir" | "--audit-data-dir" => {
                     if let Some(path) = iter.next() {
                         opts.audit_data_dir = Some(PathBuf::from(path));
                     }
@@ -852,7 +850,9 @@ impl AppState {
         cli: &CliOptions,
         startup_intent: LaunchIntent,
     ) -> CoreResult<Self> {
-        let audit_mode = cli.audit_data_dir.is_some();
+        let env_profile_set =
+            std::env::var_os(terratty_core::PROFILE_ENV_VAR).is_some_and(|v| !v.is_empty());
+        let audit_mode = cli.audit_data_dir.is_some() || env_profile_set;
         let data_dir = cli.resolved_data_dir();
         let db_path = data_dir.join("vault.db");
 
@@ -1227,12 +1227,28 @@ impl AppState {
 
     pub fn save_settings(&mut self) -> CoreResult<()> {
         self.i18n.set_locale(self.settings.locale);
-        self.vault.save_settings(&self.settings)
+        self.vault.save_settings(&self.settings)?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "save_settings",
+            object_id = "app_settings"
+        );
+        Ok(())
     }
 
     pub fn upsert_host(&mut self, host: HostProfile) -> CoreResult<()> {
+        let host_id = host.id;
+        let host_name = host.name.clone();
         self.vault.upsert_host(&host)?;
         self.hosts = self.vault.list_hosts()?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "upsert_host",
+            object_id = %host_id,
+            name = %host_name
+        );
         Ok(())
     }
 
@@ -1251,8 +1267,16 @@ impl AppState {
             }
         }
         let id = host.id;
+        let host_name = host.name.clone();
         self.vault.upsert_host(&host)?;
         self.hosts = self.vault.list_hosts()?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "upsert_imported_host",
+            object_id = %id,
+            name = %host_name
+        );
         Ok(id)
     }
 
@@ -1292,10 +1316,10 @@ impl AppState {
 
     /// Remove a trusted host key record from either the TerraTTY vault or `~/.ssh/known_hosts`.
     pub fn delete_known_host_record(&mut self, record: &KnownHostRecord) -> CoreResult<bool> {
-        match record.source {
+        let removed = match record.source {
             KnownHostSource::Vault => self
                 .vault
-                .delete_known_host(&record.host_pattern, &record.key_type),
+                .delete_known_host(&record.host_pattern, &record.key_type)?,
             KnownHostSource::SystemFile => {
                 let Some(line_no) = record.line_number else {
                     return Ok(false);
@@ -1323,9 +1347,19 @@ impl AppState {
                     }
                     std::fs::write(&path, out)?;
                 }
-                Ok(removed)
+                removed
             }
+        };
+        if removed {
+            tracing::info!(
+                target: "audit",
+                source = "gui",
+                action = "delete_known_host",
+                object_id = %record.host_pattern,
+                key_type = %record.key_type
+            );
         }
+        Ok(removed)
     }
 
     pub fn delete_host(&mut self, id: Uuid) -> CoreResult<()> {
@@ -1366,12 +1400,27 @@ impl AppState {
         self.vault.delete_host(id)?;
         self.hosts = self.vault.list_hosts()?;
         self.forwards = self.vault.list_forwards()?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "delete_host",
+            object_id = %id
+        );
         Ok(())
     }
 
     pub fn upsert_forward(&mut self, rule: ForwardRule) -> CoreResult<()> {
+        let rule_id = rule.id;
+        let rule_name = rule.name.clone();
         self.vault.upsert_forward(&rule)?;
         self.forwards = self.vault.list_forwards()?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "upsert_forward",
+            object_id = %rule_id,
+            name = %rule_name
+        );
         Ok(())
     }
 
@@ -1382,18 +1431,39 @@ impl AppState {
         });
         self.vault.delete_forward(id)?;
         self.forwards = self.vault.list_forwards()?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "delete_forward",
+            object_id = %id
+        );
         Ok(())
     }
 
     pub fn upsert_script(&mut self, script: QuickScript) -> CoreResult<()> {
+        let script_id = script.id;
+        let script_name = script.name.clone();
         self.vault.upsert_script(&script)?;
         self.scripts = self.vault.list_scripts()?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "upsert_script",
+            object_id = %script_id,
+            name = %script_name
+        );
         Ok(())
     }
 
     pub fn delete_script(&mut self, id: Uuid) -> CoreResult<()> {
         self.vault.delete_script(id)?;
         self.scripts = self.vault.list_scripts()?;
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "delete_script",
+            object_id = %id
+        );
         Ok(())
     }
 
@@ -1681,11 +1751,6 @@ pub fn parse_jump_spec(spec: &str, default_user: &str) -> (String, String, u16) 
     }
 
     (user, rest.to_string(), 22)
-}
-
-/// Platform-standard application data directory for storing the SQLite vault.
-pub fn default_app_data_dir() -> PathBuf {
-    default_vault_data_dir()
 }
 
 #[cfg(test)]
