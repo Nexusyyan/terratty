@@ -55,8 +55,8 @@
   - 自动探测并适配 **Linux**（`/proc` + `df -Pk`）、**macOS / BSD**（`sysctl` / `vm_stat` / `df -Pk`）与 **Windows**（兼容 PowerShell `pwsh`/`powershell` 与 OpenSSH 默认 `cmd.exe`，采用语言无关的 CIM 原始计数器与 .NET `DriveInfo`/`NetworkInterface`）。
   - 展示 CPU 利用率、Load Average / Windows 处理器队列、内存/Swap（页面文件）、网络收发速率及自动过滤伪文件系统后的磁盘容量。
 - **内置 AI / MCP 与无界面 CLI 自动化**：
-  - 同一原生可执行文件内置本地 stdio JSON-RPC 2.0 MCP 服务（`terratty mcp`）与无界面 JSON CLI（`terratty cli`）。
-  - 支持 Antigravity、Claude Code、Codex、Cursor 等 AI 助手直接编写带 `{{var}}` 参数的快捷脚本、配置端口转发（`-L`/`-R`/`-D`）与整理主机；写入 SQLite WAL 后实时热同步到已打开的 TerraTTY 窗口，全程绝不暴露任何钥匙串密码或私钥口令。
+  - 同一原生可执行文件内置官方 `rmcp` 本地 stdio MCP 服务（`terratty mcp`）与结构化 `--json` CLI（`terratty <cmd> --json`，并向下兼容 `terratty cli`），配套 `doctor`、`status`、每日滚动 JSONL `logs`、`debug-bundle` 与 `--profile` 隔离。
+  - 支持 Antigravity、Claude Code、Codex、Cursor 等 AI 助手进行运行诊断、编写带 `{{var}}` 参数的快捷脚本、配置端口转发（`-L`/`-R`/`-D`）与整理主机，变更支持 `dry_run` 预览，删除强制 `confirm: true` 二次确认；写入 SQLite WAL 后实时热同步到已打开窗口，全程绝不暴露钥匙串密码或私钥口令。
 - **macOS / Windows 双端签名自动更新**：
   - 应用内一键检查、流式下载并重启更新，基于 GitHub Releases 发布签名清单（`latest.json` + `latest.json.sig`）。
   - 强制执行 **Ed25519 数字签名校验** 与 **SHA-256 完整性校验**，通过后执行原子替换并平滑重启（macOS `.app` 包 / Windows 单文件 `.exe`）。
@@ -112,11 +112,15 @@ terratty --new-tab
 terratty --new-window --cwd /path/to/project
 ```
 
-## AI / MCP 与 CLI 自动化接入
+## AI 集成（MCP 与 CLI）
 
-TerraTTY 在同一原生二进制内内置了本地 **MCP（Model Context Protocol）** 服务与 **无界面 CLI**，让 AI 编程助手可以帮你编写快捷脚本、配置端口转发与整理主机列表——全程不读取系统钥匙串密码，也不会在后台私自执行远端命令。
+TerraTTY 在同一原生二进制内内置了基于官方 `rmcp` 的本地 **MCP（Model Context Protocol）** 服务与结构化 **`--json` CLI**，让 AI 编程助手可以运行自检、查看日志、编写快捷脚本、配置端口转发与整理主机列表——全程不读取系统钥匙串密码，也不会在后台私自执行远端命令。
 
-可在应用内打开 **设置 -> AI / MCP 自动化接入 -> 复制 MCP 配置**，或直接将以下配置粘贴到 Antigravity / Claude Code / Codex / Cursor 的 MCP 配置中：
+### MCP 客户端配置
+
+执行 `terratty mcp --print-config`（或在应用内打开 **设置 -> AI 与自动化 -> 复制 MCP 配置**）即可输出指向当前本机可执行文件的即贴配置。
+
+**Antigravity（AGY）**（`~/.gemini/config/mcp_config.json`）与 **Claude Code**（项目根目录 `.mcp.json`）：
 
 ```json
 {
@@ -129,30 +133,61 @@ TerraTTY 在同一原生二进制内内置了本地 **MCP（Model Context Protoc
 }
 ```
 
-Windows 用户将 `"command"` 替换为本机 `terratty.exe` 路径即可。内置 MCP 工具包含：`vault_info`、`list_hosts`、`upsert_host`、`delete_host`、`list_groups`、`upsert_group`、`list_scripts`、`upsert_script`、`delete_script`、`list_forwards`、`upsert_forward`、`delete_forward`、`list_known_hosts`。
-
-也可以在终端或任何脚本/Agent 中直接调用 `terratty cli`：
+**Claude Code CLI**：
 
 ```bash
-# 添加带 {{service}} 参数的快捷脚本（自动提取占位符参数）
-terratty cli script upsert \
+claude mcp add terratty -- /Applications/TerraTTY.app/Contents/MacOS/terratty mcp
+```
+
+**Codex**（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.terratty]
+command = "/Applications/TerraTTY.app/Contents/MacOS/terratty"
+args = ["mcp"]
+```
+
+Windows 用户将 `"command"`（或命令行路径）替换为本机 `terratty.exe` 路径即可。
+
+内置 MCP 工具共 16 项（均标注 `readOnlyHint` / `destructiveHint` / `idempotentHint`）：
+- **只读诊断**：`doctor`、`status`、`tail_logs`、`vault_info`、`list_known_hosts`
+- **只读查询**：`list_hosts`、`list_groups`、`list_scripts`、`list_forwards`
+- **变更写入（支持 `dry_run` 预览）**：`upsert_host`、`upsert_group`、`upsert_script`、`upsert_forward`
+- **破坏性删除（支持 `dry_run`，执行必须传 `confirm: true`）**：`delete_host`、`delete_script`、`delete_forward`
+
+### 无界面 CLI（`--json` 与 `--profile`）
+
+所有核心操作与诊断命令传入 `--json` 后都会在 stdout 输出统一 JSON 信封（`{"ok":true,"data":...}` 或 `{"ok":false,"error":{"code","message","hint"}}`），退出码严格区分 `0`（成功）、`1`（业务/领域错误）、`2`（参数用法错误）。自动化与测试请使用 `--profile <DIR>`（或环境变量 `TERRATTY_PROFILE`）隔离数据、日志与单实例 IPC：
+
+```bash
+# 运行自检、状态快照、结构化 JSONL 日志查询与脱敏诊断包导出
+terratty doctor --json
+terratty status --json
+terratty logs --lines 50 --json
+terratty debug-bundle --out ./terratty-diag.zip --json
+terratty mcp --print-config
+
+# 预览（dry-run）或添加带 {{service}} 参数的快捷脚本（自动提取占位符参数）
+terratty script upsert \
   --name "Restart Service" \
   --category "Systemd" \
-  --body "sudo systemctl restart {{service}} && sudo systemctl status {{service}} --no-pager"
+  --body "sudo systemctl restart {{service}} && sudo systemctl status {{service}} --no-pager" \
+  --dry-run --json
 
 # 为已有主机别名添加本地（-L）或 SOCKS5（-D）端口转发
-terratty cli forward upsert \
+terratty forward upsert \
   --host prod-app \
   --name "Grafana Tunnel" \
   --kind local \
   --bind-port 13000 \
   --target-host 127.0.0.1 \
-  --target-port 3000
+  --target-port 3000 --json
 
-# 查看配置库统计或输出当前二进制对应的 MCP 配置 JSON
-terratty cli info
-terratty cli mcp-config
+# 破坏性删除需要显式 --confirm
+terratty host delete prod-app --confirm --json
 ```
+
+原有 `terratty cli <resource> <action>` 子命令及 `--data-dir` / `--audit-data-dir` 参数继续作为向下兼容别名保留。结构化每日滚动日志保存在 `<profile>/logs/app.jsonl.YYYY-MM-DD`（级别由 `TERRATTY_LOG` 控制，人类可读 WARN+ 仅输出至 `stderr`，绝不污染 `stdout`），每次写操作均记录带 `source = "cli" | "mcp" | "gui"` 的 `audit` 事件。
 
 ## 安全与隐私设计
 

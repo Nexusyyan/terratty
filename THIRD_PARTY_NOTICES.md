@@ -33,6 +33,14 @@ dependencies**, including the GPU UI stack (`gpui-kit` / `gpui-component` /
 | `tokio` | `1.54.1` | `MIT` | https://github.com/tokio-rs/tokio |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
+| `clap` | `4.6.10` | `MIT OR Apache-2.0` | https://github.com/clap-rs/clap |
+| `rmcp` | `3.17.0` | `MIT` | https://github.com/modelcontextprotocol/rust-sdk |
+| `schemars` | `1.2.3` | `MIT` | https://github.com/GREsau/schemars |
+| `tracing-subscriber` | `0.3.24` | `MIT` | https://github.com/tokio-rs/tracing |
+| `tracing-appender` | `0.2.6` | `MIT` | https://github.com/tokio-rs/tracing |
+| `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
+| `zip` | `2.6.1` | `MIT` | https://github.com/zip-rs/zip2 |
+| `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
 
 ## Bundled C Libraries
 

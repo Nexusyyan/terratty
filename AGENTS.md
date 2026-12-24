@@ -19,19 +19,35 @@ Cross-platform (macOS + Windows), pure-Rust, GPU-accelerated SSH, SFTP, and Loca
   - `assets/bundle/Info.plist` & `scripts/build-macos-app.sh` -- macOS `.app` packaging & ad-hoc signing
   - `DESIGN.md` -- Canonical UI design specification locked to `04-notion-arc-warm` (`pinned: true`)
 
+## Agent Interfaces
+
+- **CLI**: `terratty <command> --json` -> `{"ok":true,"data":...}` / `{"ok":false,"error":{"code","message","hint"}}`; exit `0` ok, `1` domain error, `2` usage. Legacy `terratty cli ...` remains supported for backward compatibility.
+- **MCP**: `terratty mcp` (stdio, official `rmcp` 3.x; 16 annotated tools covering diagnostics and vault management, `dry_run` on mutations, `confirm: true` on destructive deletes). Print client config: `terratty mcp --print-config`.
+- **Diagnostics**: `terratty doctor --json`, `terratty status --json`, `terratty logs --lines 100 --json`, `terratty debug-bundle --out <zip> --json`.
+- **Logs**: `<profile>/logs/app.jsonl.YYYY-MM-DD` (daily rolling JSONL, `TERRATTY_LOG` env filter; human WARN+ on stderr; never stdout; `audit` target events with `source = cli|mcp|gui`).
+- **Isolation**: always pass `--profile <TEMP_DIR>` (or `TERRATTY_PROFILE`) when testing; never touch the real profile (`--data-dir` and `--audit-data-dir` remain aliases).
+
 ## Verification Commands
 
 ```bash
 # 1. Pure 7-bit ASCII source audit & privacy/secret hygiene check
-node -e 'const fs=require("node:fs"),p=require("node:path"),ex=new Set(["target","node_modules","dist",".git","dist-release","release-artifacts","release-stage"]),ok=/\.(rs|toml|yml|yaml|sh|ts|tsx|js|jsx|mjs|cjs|py|ps1)$/i;(function w(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory()){if(!ex.has(e.name))w(f)}else if(e.isFile()&&ok.test(e.name)&&fs.readFileSync(f).some(b=>b>127)){console.error("Non-ASCII:",f);process.exit(1)}}})(".");console.log("OK: pure 7-bit ASCII");'
+node scripts/check-ascii.mjs --root .
 node scripts/check-privacy.mjs
 
-# 2. Formatting, lint, and full workspace tests
+# 2. Formatting, lint, and full workspace tests (incl. real-binary CLI & MCP contract tests)
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 
-# 3. Release macOS .app bundle build & signature check
+# 3. Agent-interface smoke run in an isolated profile
+TMP_PROFILE="$(mktemp -d)"
+target/debug/terratty --profile "$TMP_PROFILE" --json doctor
+target/debug/terratty --profile "$TMP_PROFILE" --json status
+target/debug/terratty mcp --print-config
+target/debug/terratty --profile "$TMP_PROFILE" logs --lines 5 --json
+rm -rf "$TMP_PROFILE"
+
+# 4. Release macOS .app bundle build & signature check
 ./scripts/build-macos-app.sh
 codesign --verify --deep --strict dist/TerraTTY.app
 ```

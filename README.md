@@ -62,8 +62,8 @@ zero-idle-wakeup guardrails:
   - Cross-platform automatic probe detection across **Linux** (`/proc` + `df -Pk`), **macOS / BSD** (`sysctl`, `vm_stat`, `df -Pk`), and **Windows** (direct PowerShell `pwsh`/`powershell` and stock OpenSSH `cmd.exe` via locale-independent CIM raw counters + .NET `DriveInfo`/`NetworkInterface`).
   - CPU, load average / Windows processor queue, memory/swap (pagefile), network throughput deltas, and pseudo-fs-filtered disk capacity charts.
 - **AI / MCP & Headless CLI Automation**:
-  - Built-in stdio JSON-RPC 2.0 MCP server (`terratty mcp`) and non-interactive JSON CLI (`terratty cli`) inside the single native binary.
-  - Allows AI assistants (Antigravity, Claude Code, Codex, Cursor) to create or update Quick Scripts (with automatic `{{var}}` parameter extraction), Port Forwards (`-L`/`-R`/`-D`), Hosts, and Groups. Changes persist to SQLite WAL and hot-reload live into open TerraTTY windows while never exposing passwords or private-key passphrases.
+  - Built-in official `rmcp` stdio MCP server (`terratty mcp`) and structured `--json` CLI (`terratty <cmd> --json`, plus backward-compatible `terratty cli`) inside the single native binary, with `doctor`, `status`, daily rolling JSONL `logs`, `debug-bundle`, and `--profile` isolation.
+  - Allows AI assistants (Antigravity, Claude Code, Codex, Cursor) to diagnose health and create or update Quick Scripts (with automatic `{{var}}` parameter extraction), Port Forwards (`-L`/`-R`/`-D`), Hosts, and Groups with `dry_run` preview and `confirm: true` delete guards. Changes persist to SQLite WAL and hot-reload live into open TerraTTY windows while never exposing passwords or private-key passphrases.
 - **Native Signed Auto-Updates (macOS & Windows)**:
   - One-click in-app update checks and streaming downloads backed by GitHub Releases (`latest.json` + `latest.json.sig`).
   - Mandatory **Ed25519 signature verification** + **SHA-256 payload verification** before atomic `.app` bundle (macOS) or `.exe` (Windows) swap and relaunch.
@@ -119,11 +119,15 @@ terratty --new-tab
 terratty --new-window --cwd /path/to/project
 ```
 
-## AI / MCP & CLI Integration
+## AI Integration
 
-TerraTTY ships a built-in local **MCP (Model Context Protocol)** server and **headless CLI** in the same binary so AI coding agents can write Quick Scripts, configure Port Forwards, and organize Hosts on your behalf — without ever reading OS Keychain passwords or executing commands behind your back.
+TerraTTY ships a built-in local **MCP (Model Context Protocol)** server (`rmcp`) and structured **`--json` CLI** in the same binary so AI coding agents can inspect health, read structured logs, write Quick Scripts, configure Port Forwards, and organize Hosts — without ever reading OS Keychain passwords or executing commands behind your back.
 
-Open **Settings -> AI & MCP Automation -> Copy MCP Config**, or paste the following into your MCP client config (Antigravity, Claude Code, Codex, Cursor):
+### MCP Client Configuration
+
+Run `terratty mcp --print-config` (or open **Settings -> AI & MCP -> Copy MCP Config**) to print a ready-to-paste config pointing at your local binary.
+
+**Antigravity (AGY)** (`~/.gemini/config/mcp_config.json`) & **Claude Code** (project `.mcp.json`):
 
 ```json
 {
@@ -136,30 +140,61 @@ Open **Settings -> AI & MCP Automation -> Copy MCP Config**, or paste the follow
 }
 ```
 
-On Windows, point `"command"` at your `terratty.exe` path. Exposed MCP tools include `vault_info`, `list_hosts`, `upsert_host`, `delete_host`, `list_groups`, `upsert_group`, `list_scripts`, `upsert_script`, `delete_script`, `list_forwards`, `upsert_forward`, `delete_forward`, and `list_known_hosts`.
-
-You can also automate TerraTTY directly from any shell or terminal agent via `terratty cli`:
+**Claude Code CLI**:
 
 ```bash
-# Add a parameterized Quick Script (auto-extracts {{service}})
-terratty cli script upsert \
+claude mcp add terratty -- /Applications/TerraTTY.app/Contents/MacOS/terratty mcp
+```
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.terratty]
+command = "/Applications/TerraTTY.app/Contents/MacOS/terratty"
+args = ["mcp"]
+```
+
+On Windows, point `"command"` (or the CLI path) at your `terratty.exe` path.
+
+Exposed MCP tools (16 total, all annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`):
+- **Diagnostics (read-only)**: `doctor`, `status`, `tail_logs`, `vault_info`, `list_known_hosts`
+- **Read**: `list_hosts`, `list_groups`, `list_scripts`, `list_forwards`
+- **Mutate (`dry_run` supported)**: `upsert_host`, `upsert_group`, `upsert_script`, `upsert_forward`
+- **Destructive (`dry_run` supported, requires `confirm: true`)**: `delete_host`, `delete_script`, `delete_forward`
+
+### Headless CLI (`--json` & `--profile`)
+
+Every operational and diagnostic command emits a unified JSON envelope (`{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","hint"}}`) with exit code `0` (ok), `1` (domain error), or `2` (usage error) when `--json` is passed. Use `--profile <DIR>` (or `TERRATTY_PROFILE`) to isolate data, logs, and IPC during automation or testing:
+
+```bash
+# Self-diagnostics, runtime snapshot, structured JSONL logs, and redacted debug bundle
+terratty doctor --json
+terratty status --json
+terratty logs --lines 50 --json
+terratty debug-bundle --out ./terratty-diag.zip --json
+terratty mcp --print-config
+
+# Preview (dry-run) or create a parameterized Quick Script (auto-extracts {{service}})
+terratty script upsert \
   --name "Restart Service" \
   --category "Systemd" \
-  --body "sudo systemctl restart {{service}} && sudo systemctl status {{service}} --no-pager"
+  --body "sudo systemctl restart {{service}} && sudo systemctl status {{service}} --no-pager" \
+  --dry-run --json
 
 # Add a Local (-L) or SOCKS5 (-D) port forward bound to a saved host alias
-terratty cli forward upsert \
+terratty forward upsert \
   --host prod-app \
   --name "Grafana Tunnel" \
   --kind local \
   --bind-port 13000 \
   --target-host 127.0.0.1 \
-  --target-port 3000
+  --target-port 3000 --json
 
-# Inspect vault counts or print your machine's exact MCP JSON snippet
-terratty cli info
-terratty cli mcp-config
+# Destructive delete requires explicit --confirm
+terratty host delete prod-app --confirm --json
 ```
+
+Legacy `terratty cli <resource> <action>` subcommands and `--data-dir` / `--audit-data-dir` flags remain supported as backward-compatible aliases. Structured daily rolling JSONL logs are written to `<profile>/logs/app.jsonl.YYYY-MM-DD` (level via `TERRATTY_LOG`, human WARN+ on `stderr`, never `stdout`), with `audit` target events recording `source = "cli" | "mcp" | "gui"` on every mutation.
 
 ## Security & Privacy
 
