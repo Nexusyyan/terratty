@@ -120,12 +120,32 @@ impl ForwardHandle {
     }
 }
 
+const DEFAULT_FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout bounds applied to per-connection dials and SOCKS5 handshakes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardTimeouts {
+    pub connect: Duration,
+    pub socks5_handshake: Duration,
+}
+
+impl Default for ForwardTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: DEFAULT_FORWARD_CONNECT_TIMEOUT,
+            socks5_handshake: DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
+        }
+    }
+}
+
 /// Manages active Local (`-L`), Remote (`-R`), and Dynamic SOCKS5 (`-D`) port
 /// forwarding rules with atomic metrics, clean teardown, and bounded backoff
 /// auto-reconnect.
 pub struct ForwardManager {
     entries: Arc<RwLock<HashMap<Uuid, ManagedForward>>>,
     backoff: BackoffPolicy,
+    timeouts: ForwardTimeouts,
 }
 
 impl Default for ForwardManager {
@@ -145,12 +165,24 @@ impl ForwardManager {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
             backoff,
+            timeouts: ForwardTimeouts::default(),
         }
+    }
+
+    /// Override per-connection dial and SOCKS5 handshake timeouts.
+    pub fn with_timeouts(mut self, timeouts: ForwardTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 
     /// Return the configured reconnect backoff policy.
     pub fn backoff_policy(&self) -> BackoffPolicy {
         self.backoff
+    }
+
+    /// Return the configured per-connection timeout policy.
+    pub fn timeouts(&self) -> ForwardTimeouts {
+        self.timeouts
     }
 
     /// Start a forwarding rule backed by a pre-established [`TunnelTransport`].
@@ -192,13 +224,16 @@ impl ForwardManager {
         let task_bound = Arc::clone(&bound);
         let task_metrics = Arc::clone(&metrics);
         let task_cancel = cancel.clone();
-        let backoff = self.backoff;
+        let policy = SupervisorPolicy {
+            backoff: self.backoff,
+            timeouts: self.timeouts,
+        };
 
         let task = tokio::spawn(async move {
             run_supervisor(
                 task_rule,
                 provider,
-                backoff,
+                policy,
                 task_state_tx,
                 task_bound,
                 task_metrics,
@@ -421,16 +456,23 @@ fn validate_rule(rule: &ForwardRule) -> ForwardResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SupervisorPolicy {
+    backoff: BackoffPolicy,
+    timeouts: ForwardTimeouts,
+}
+
 async fn run_supervisor(
     rule: ForwardRule,
     provider: Arc<dyn TransportProvider>,
-    backoff: BackoffPolicy,
+    policy: SupervisorPolicy,
     state_tx: watch::Sender<ForwardState>,
     bound: Arc<RwLock<BoundEndpoint>>,
     metrics: Arc<ForwardMetrics>,
     cancel: CancellationToken,
 ) {
-    let mut tracker = backoff.tracker();
+    let mut tracker = policy.backoff.tracker();
+    let timeouts = policy.timeouts;
 
     loop {
         if cancel.is_cancelled() {
@@ -467,6 +509,7 @@ async fn run_supervisor(
                         run_local_forward(
                             &rule,
                             transport,
+                            timeouts,
                             &metrics,
                             &cancel,
                             &mut tracker,
@@ -478,6 +521,7 @@ async fn run_supervisor(
                         run_socks5_forward(
                             &rule,
                             transport,
+                            timeouts,
                             &metrics,
                             &cancel,
                             &mut tracker,
@@ -489,6 +533,7 @@ async fn run_supervisor(
                         run_remote_forward(
                             &rule,
                             transport,
+                            timeouts,
                             &metrics,
                             &cancel,
                             &mut tracker,
@@ -576,6 +621,7 @@ fn reap_finished(conns: &mut JoinSet<()>) {
 async fn run_local_forward<F>(
     rule: &ForwardRule,
     transport: Arc<dyn TunnelTransport>,
+    timeouts: ForwardTimeouts,
     metrics: &Arc<ForwardMetrics>,
     cancel: &CancellationToken,
     tracker: &mut crate::stats::BackoffTracker,
@@ -631,17 +677,28 @@ where
                     let origin_ip = peer_addr.ip().to_string();
                     let open_res = tokio::select! {
                         _ = conn_cancel.cancelled() => return,
-                        res = transport.open_direct_tcpip(
-                            &target_host,
-                            target_port,
-                            &origin_ip,
-                            peer_addr.port(),
+                        res = tokio::time::timeout(
+                            timeouts.connect,
+                            transport.open_direct_tcpip(
+                                &target_host,
+                                target_port,
+                                &origin_ip,
+                                peer_addr.port(),
+                            ),
                         ) => res,
                     };
                     let mut upstream = match open_res {
-                        Ok(stream) => stream,
-                        Err(err) => {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
                             debug!(error = %err, "local forward upstream open failed");
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(
+                                target = %format!("{target_host}:{target_port}"),
+                                timeout_ms = timeouts.connect.as_millis() as u64,
+                                "local forward upstream connect timed out"
+                            );
                             return;
                         }
                     };
@@ -668,6 +725,7 @@ where
 async fn run_socks5_forward<F>(
     rule: &ForwardRule,
     transport: Arc<dyn TunnelTransport>,
+    timeouts: ForwardTimeouts,
     metrics: &Arc<ForwardMetrics>,
     cancel: &CancellationToken,
     tracker: &mut crate::stats::BackoffTracker,
@@ -712,12 +770,23 @@ where
                     let _guard = metrics.track_connection();
                     let target = tokio::select! {
                         _ = conn_cancel.cancelled() => return,
-                        res = negotiate_socks5(&mut client_stream) => res,
+                        res = tokio::time::timeout(
+                            timeouts.socks5_handshake,
+                            negotiate_socks5(&mut client_stream),
+                        ) => res,
                     };
                     let (target_host, target_port) = match target {
-                        Ok(pair) => pair,
-                        Err(err) => {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(err)) => {
                             debug!(error = %err, "socks5 handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(
+                                peer = %peer_addr,
+                                timeout_ms = timeouts.socks5_handshake.as_millis() as u64,
+                                "socks5 handshake timed out"
+                            );
                             return;
                         }
                     };
@@ -725,17 +794,20 @@ where
                     let origin_ip = peer_addr.ip().to_string();
                     let open_res = tokio::select! {
                         _ = conn_cancel.cancelled() => return,
-                        res = transport.open_direct_tcpip(
-                            &target_host,
-                            target_port,
-                            &origin_ip,
-                            peer_addr.port(),
+                        res = tokio::time::timeout(
+                            timeouts.connect,
+                            transport.open_direct_tcpip(
+                                &target_host,
+                                target_port,
+                                &origin_ip,
+                                peer_addr.port(),
+                            ),
                         ) => res,
                     };
 
                     let mut upstream = match open_res {
-                        Ok(stream) => stream,
-                        Err(err) => {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
                             debug!(
                                 target = %format!("{target_host}:{target_port}"),
                                 error = %err,
@@ -750,6 +822,20 @@ where
                                 _ => REP_GENERAL_FAILURE,
                             };
                             let _ = send_socks5_reply(&mut client_stream, code, local_addr).await;
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(
+                                target = %format!("{target_host}:{target_port}"),
+                                timeout_ms = timeouts.connect.as_millis() as u64,
+                                "socks5 upstream connect timed out"
+                            );
+                            let _ = send_socks5_reply(
+                                &mut client_stream,
+                                REP_GENERAL_FAILURE,
+                                local_addr,
+                            )
+                            .await;
                             return;
                         }
                     };
@@ -783,6 +869,7 @@ where
 async fn run_remote_forward<F>(
     rule: &ForwardRule,
     transport: Arc<dyn TunnelTransport>,
+    timeouts: ForwardTimeouts,
     metrics: &Arc<ForwardMetrics>,
     cancel: &CancellationToken,
     tracker: &mut crate::stats::BackoffTracker,
@@ -837,15 +924,26 @@ where
                     let _guard = metrics.track_connection();
                     let dial_res = tokio::select! {
                         _ = conn_cancel.cancelled() => return,
-                        res = TcpStream::connect((target_host.as_str(), target_port)) => res,
+                        res = tokio::time::timeout(
+                            timeouts.connect,
+                            TcpStream::connect((target_host.as_str(), target_port)),
+                        ) => res,
                     };
                     let mut local_stream = match dial_res {
-                        Ok(stream) => stream,
-                        Err(err) => {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
                             debug!(
                                 target = %format!("{target_host}:{target_port}"),
                                 error = %err,
                                 "remote forward local dial failed"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(
+                                target = %format!("{target_host}:{target_port}"),
+                                timeout_ms = timeouts.connect.as_millis() as u64,
+                                "remote forward local dial timed out"
                             );
                             return;
                         }
@@ -1715,5 +1813,119 @@ mod tests {
             let _ = sess.disconnect().await;
         }
         echo_stop.cancel();
+    }
+
+    struct HangingDialTransport {
+        closed: Notify,
+    }
+
+    impl HangingDialTransport {
+        fn new() -> Self {
+            Self {
+                closed: Notify::new(),
+            }
+        }
+    }
+
+    impl TunnelTransport for HangingDialTransport {
+        fn open_direct_tcpip<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _originator_ip: &'a str,
+            _originator_port: u16,
+        ) -> BoxFuture<'a, ForwardResult<BoxedStream>> {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+
+        fn request_tcpip_forward<'a>(
+            &'a self,
+            _bind_host: &'a str,
+            _bind_port: u16,
+        ) -> BoxFuture<'a, ForwardResult<u16>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn accept_forwarded_tcpip<'a>(
+            &'a self,
+            _bind_host: &'a str,
+            _bind_port: u16,
+        ) -> BoxFuture<'a, ForwardResult<ForwardedConnection>> {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+
+        fn cancel_tcpip_forward<'a>(
+            &'a self,
+            _bind_host: &'a str,
+            _bind_port: u16,
+        ) -> BoxFuture<'a, ForwardResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn wait_closed(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async { self.closed.notified().await })
+        }
+    }
+
+    #[tokio::test]
+    async fn local_forward_upstream_open_times_out_and_releases_connection() {
+        let manager = ForwardManager::new().with_timeouts(ForwardTimeouts {
+            connect: Duration::from_millis(80),
+            socks5_handshake: Duration::from_millis(80),
+        });
+        let transport: Arc<dyn TunnelTransport> = Arc::new(HangingDialTransport::new());
+        let rule = ForwardRule::new_local(
+            Uuid::new_v4(),
+            "Local Timeout Guard",
+            "127.0.0.1",
+            0,
+            "127.0.0.1",
+            9999,
+        );
+        let handle = manager.start_rule(rule, transport).unwrap();
+        let port = handle.wait_active(Duration::from_secs(2)).await.unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("client must observe EOF after upstream connect timeout")
+            .unwrap();
+        assert_eq!(read_res, 0);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(handle.metrics().snapshot().active_connections, 0);
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn socks5_stalled_handshake_times_out_and_releases_connection() {
+        let manager = ForwardManager::new().with_timeouts(ForwardTimeouts {
+            connect: Duration::from_millis(80),
+            socks5_handshake: Duration::from_millis(80),
+        });
+        let transport: Arc<dyn TunnelTransport> = Arc::new(HangingDialTransport::new());
+        let rule = ForwardRule::new_socks5(Uuid::new_v4(), "SOCKS5 Timeout Guard", "127.0.0.1", 0);
+        let handle = manager.start_rule(rule, transport).unwrap();
+        let port = handle.wait_active(Duration::from_secs(2)).await.unwrap();
+
+        // Connect and stall without sending the SOCKS5 greeting.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("stalled SOCKS5 client must be closed after handshake timeout")
+            .unwrap();
+        assert_eq!(read_res, 0);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(handle.metrics().snapshot().active_connections, 0);
+        manager.stop_all().await;
     }
 }

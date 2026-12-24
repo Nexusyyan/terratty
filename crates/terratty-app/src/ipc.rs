@@ -45,7 +45,14 @@ impl SingleInstanceServer {
     ///
     /// Returns `None` when another live instance already owns the endpoint or if binding fails.
     pub fn bind(data_dir: &Path) -> Option<(Self, mpsc::Receiver<LaunchIntent>)> {
-        let _ = std::fs::create_dir_all(data_dir);
+        if let Err(err) = std::fs::create_dir_all(data_dir) {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                error = %err,
+                "failed to create data directory for single-instance IPC"
+            );
+            return None;
+        }
         #[cfg(windows)]
         {
             bind_windows(data_dir)
@@ -170,8 +177,75 @@ fn windows_pipe_name(data_dir: &Path) -> String {
 }
 
 #[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
+
+#[cfg(unix)]
+fn current_unix_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn unix_socket_location(data_dir: &Path) -> (PathBuf, PathBuf) {
+    let profile_run_dir = data_dir.join("run");
+    let profile_socket = profile_run_dir.join("ipc.sock");
+    if profile_socket.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return (profile_run_dir, profile_socket);
+    }
+    let private_tmp_dir =
+        std::env::temp_dir().join(format!("terratty-ipc-u{}", current_unix_euid()));
+    let fallback_socket = private_tmp_dir.join(format!("{}.sock", endpoint_hash(data_dir)));
+    (private_tmp_dir, fallback_socket)
+}
+
+#[cfg(unix)]
+fn ensure_private_unix_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing non-directory or symlink IPC runtime dir: {}",
+                dir.display()
+            ),
+        ));
+    }
+    let expected_uid = current_unix_euid();
+    if meta.uid() != expected_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "IPC runtime dir {} is owned by uid {}, expected {}",
+                dir.display(),
+                meta.uid(),
+                expected_uid
+            ),
+        ));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(unix)]
 fn unix_socket_path(data_dir: &Path) -> PathBuf {
-    std::env::temp_dir().join(format!("terratty-ipc-{}.sock", endpoint_hash(data_dir)))
+    unix_socket_location(data_dir).1
 }
 
 #[cfg(windows)]
@@ -353,17 +427,58 @@ async fn try_send_async(data_dir: &Path, intent: &LaunchIntent) -> bool {
 fn bind_unix(data_dir: &Path) -> Option<(SingleInstanceServer, mpsc::Receiver<LaunchIntent>)> {
     use std::os::unix::fs::PermissionsExt;
 
-    let path = unix_socket_path(data_dir);
+    let (parent_dir, path) = unix_socket_location(data_dir);
+    if let Err(err) = ensure_private_unix_dir(&parent_dir) {
+        tracing::warn!(
+            dir = %parent_dir.display(),
+            error = %err,
+            "failed to prepare 0700 private Unix IPC runtime directory"
+        );
+        return None;
+    }
+
     if path.exists() {
         if std::os::unix::net::UnixStream::connect(&path).is_ok() {
             return None;
         }
-        let _ = std::fs::remove_file(&path);
+        if let Err(err) = std::fs::remove_file(&path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to remove stale Unix IPC socket"
+            );
+            return None;
+        }
     }
 
     let _guard = SharedRuntime::global().handle().enter();
-    let listener = tokio::net::UnixListener::bind(&path).ok()?;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to bind Unix IPC socket"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to restrict Unix IPC socket permissions to 0600"
+        );
+        drop(listener);
+        if let Err(rm_err) = std::fs::remove_file(&path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %rm_err,
+                "failed to clean up Unix IPC socket after permission error"
+            );
+        }
+        return None;
+    }
 
     let (tx, rx) = mpsc::channel(IPC_CHANNEL_CAPACITY);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -496,6 +611,34 @@ mod tests {
 
         let (rebound, _rx2) = SingleInstanceServer::bind(&dir).expect("re-bind IPC after shutdown");
         drop(rebound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_ipc_socket_lives_in_private_0700_dir_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("tt-ipc-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let (mut server, _rx) = SingleInstanceServer::bind(&dir).expect("bind unix IPC");
+        let (parent_dir, sock_path) = unix_socket_location(&dir);
+        let parent_mode = std::fs::metadata(&parent_dir)
+            .expect("parent dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = std::fs::metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        assert_eq!(parent_mode, 0o700, "parent IPC dir must be 0700");
+        assert_eq!(sock_mode, 0o600, "IPC socket must be 0600");
+
+        server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

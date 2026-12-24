@@ -517,18 +517,28 @@ fn upsert_known_hosts_file(
         .truncate(true)
         .open(path)?;
     writeln!(file, "{new_line}")?;
-    set_private_file_permissions(path);
+    set_private_file_permissions(path)?;
     Ok(())
 }
 
 #[cfg(unix)]
-fn set_private_file_permissions(path: &Path) {
+fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to set 0600 permissions on known_hosts file"
+        );
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) {}
+fn set_private_file_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// Match a canonical host pattern (e.g. `example.com` or `[127.0.0.1]:2222`)
 /// against a comma-separated list of OpenSSH host patterns (`*`, `?`, and `!negation`).

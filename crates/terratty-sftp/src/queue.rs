@@ -218,8 +218,14 @@ impl TransferQueue {
 
     fn persist_batches_best_effort(&self) {
         let path = self.persistence_path.read().ok().and_then(|g| g.clone());
-        if let Some(path) = path {
-            let _ = self.save_batches_to_path(&path);
+        if let Some(path) = path
+            && let Err(err) = self.save_batches_to_path(&path)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist SFTP transfer batches"
+            );
         }
     }
 

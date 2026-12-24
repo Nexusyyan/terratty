@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -320,11 +320,15 @@ pub fn run_elevated_pty_helper(spec_path: &Path) -> PtyResult<()> {
         .filter(|bytes| bytes.len() == TOKEN_BYTES)
         .ok_or_else(|| PtyError::Open("invalid bridge authentication token".to_string()))?;
 
-    let mut stream = TcpStream::connect(("127.0.0.1", spec.port))
+    let bridge_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, spec.port));
+    let mut stream = TcpStream::connect_timeout(&bridge_addr, Duration::from_secs(10))
         .map_err(|err| PtyError::Open(format!("failed to connect to parent bridge: {err}")))?;
     let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(PtyError::Io)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(PtyError::Io)?;
 
     stream.write_all(PROTOCOL_MAGIC)?;
@@ -339,6 +343,7 @@ pub fn run_elevated_pty_helper(spec_path: &Path) -> PtyResult<()> {
         ));
     }
     stream.set_read_timeout(None).map_err(PtyError::Io)?;
+    stream.set_write_timeout(None).map_err(PtyError::Io)?;
 
     let pty_cfg = PtyConfig {
         shell: spec.shell,

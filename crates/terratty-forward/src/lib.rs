@@ -5,7 +5,7 @@ pub mod stats;
 pub mod transport;
 
 pub use error::{ForwardError, ForwardResult};
-pub use manager::{ForwardHandle, ForwardManager, ForwardStatus};
+pub use manager::{ForwardHandle, ForwardManager, ForwardStatus, ForwardTimeouts};
 pub use socks5::{
     ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_NO_ACCEPTABLE, AUTH_NO_AUTH, CMD_CONNECT,
     REP_ADDRESS_TYPE_NOT_SUPPORTED, REP_COMMAND_NOT_SUPPORTED, REP_CONNECTION_REFUSED,
