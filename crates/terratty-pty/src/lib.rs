@@ -598,8 +598,10 @@ mod tests {
         };
         let (pty, mut rx) = LocalPty::spawn(config).expect("spawn sh for cwd test");
 
+        // Split the marker in the command text so PTY input echo never satisfies
+        // `collect_until_contains` before `/bin/sh` actually executes `cd`.
         let cmd = format!(
-            "cd '{}' && echo TT_CWD_READY\n",
+            "cd '{}' && printf 'TT_CWD_%s\\n' READY\n",
             canonical_target.to_string_lossy().replace('\'', "'\\''")
         );
         pty.write(cmd.as_bytes()).expect("write cd command");
