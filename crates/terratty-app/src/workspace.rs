@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -18,7 +19,7 @@ use gpui_kit::{
 use terratty_core::{
     DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, QuickScript, SecretString,
     SharedRuntime, TagColor, ThemeMode, UpdateCheckOutcome, UpdaterConfig, UpdaterError,
-    apply_staged_update_and_relaunch, check_for_update, download_and_stage_update,
+    apply_staged_update_and_relaunch, check_for_update, download_and_stage_update_cancellable,
     mcp_config_snippet, open_url_in_browser,
 };
 use terratty_monitor::detect_remote_os;
@@ -138,6 +139,7 @@ pub struct WorkspaceView {
     _rss_task: Task<()>,
     _progress_watch_task: Task<()>,
     _updater_task: Option<Task<()>>,
+    updater_cancel: Option<Arc<AtomicBool>>,
     _prompt_tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -481,6 +483,7 @@ impl WorkspaceView {
             _rss_task: rss_task,
             _progress_watch_task: progress_watch_task,
             _updater_task: None,
+            updater_cancel: None,
             _prompt_tasks: prompt_tasks,
             _subscriptions: vec![
                 host_search_sub,
@@ -2111,12 +2114,14 @@ impl WorkspaceView {
         cx.notify();
 
         let cfg = UpdaterConfig::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.updater_cancel = Some(Arc::clone(&cancel));
         let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, total_hint));
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let avail_for_dl = available.clone();
 
         SharedRuntime::global().spawn(async move {
-            let res = download_and_stage_update(&avail_for_dl, &cfg, |p| {
+            let res = download_and_stage_update_cancellable(&avail_for_dl, &cfg, cancel, |p| {
                 let _ = prog_tx.send_replace((p.downloaded_bytes, p.total_bytes));
             })
             .await;
@@ -2151,9 +2156,14 @@ impl WorkspaceView {
                     res = &mut done_rx => {
                         if let Ok(result) = res {
                             let _ = this.update(cx, |view, cx| {
+                                view.updater_cancel = None;
                                 view.app_state.update(cx, |st, _| match result {
                                     Ok(staged) => {
                                         st.update_status = UpdateStatus::ReadyToInstall(staged);
+                                    }
+                                    Err(UpdaterError::Cancelled) => {
+                                        st.update_status =
+                                            UpdateStatus::Available(avail_for_ui.clone());
                                     }
                                     Err(err) => {
                                         st.update_status = UpdateStatus::Error(err.to_string());
@@ -2168,9 +2178,13 @@ impl WorkspaceView {
             }
             if let Ok(result) = done_rx.await {
                 let _ = this.update(cx, |view, cx| {
+                    view.updater_cancel = None;
                     view.app_state.update(cx, |st, _| match result {
                         Ok(staged) => {
                             st.update_status = UpdateStatus::ReadyToInstall(staged);
+                        }
+                        Err(UpdaterError::Cancelled) => {
+                            st.update_status = UpdateStatus::Available(avail_for_ui.clone());
                         }
                         Err(err) => {
                             st.update_status = UpdateStatus::Error(err.to_string());
@@ -2181,6 +2195,20 @@ impl WorkspaceView {
             }
         });
         self._updater_task = Some(task);
+    }
+
+    /// Cancel an in-flight update download cleanly and return to the available state.
+    pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.updater_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self._updater_task = None;
+        self.app_state.update(cx, |st, _| {
+            if let UpdateStatus::Downloading { update, .. } = &st.update_status {
+                st.update_status = UpdateStatus::Available(update.clone());
+            }
+        });
+        cx.notify();
     }
 
     /// Atomically install a verified staged update and quit so the new version launches.

@@ -384,6 +384,7 @@
   "updater.release_notes": "发布说明",
   "updater.retry": "重试",
   "updater.not_published": "暂未检测到已发布的更新包。",
+  "updater.translocated_hint": "当前正从 macOS 应用隔离目录运行，请将 TerraTTY.app 移入 /Applications 以启用应用内一键更新。",
   "updater.badge_ready": "可更新",
   "common.save": "保存",
   "common.cancel": "取消",

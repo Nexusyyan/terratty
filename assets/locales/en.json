@@ -384,6 +384,7 @@
   "updater.release_notes": "Releases",
   "updater.retry": "Retry",
   "updater.not_published": "No published release found yet.",
+  "updater.translocated_hint": "Running from macOS App Translocation. Move TerraTTY.app to /Applications to enable one-click in-app updates.",
   "updater.badge_ready": "Ready",
   "common.save": "Save",
   "common.cancel": "Cancel",

@@ -2953,6 +2953,20 @@ fn render_updater_card(
                 ),
         );
 
+    if terratty_core::current_exe_translocated() {
+        let hint = i18n.t("updater.translocated_hint").to_string();
+        card = card.child(
+            div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(RADIUS_SM))
+                .bg(rgb_hsla(palette.warn_soft))
+                .text_size(px(12.0))
+                .text_color(rgb_hsla(palette.warn))
+                .child(SharedString::from(hint)),
+        );
+    }
+
     match status {
         UpdateStatus::Idle => {
             let check_label = i18n.t("updater.check_now").to_string();
@@ -3171,6 +3185,7 @@ fn render_updater_card(
                     format_update_bytes(*downloaded_bytes),
                 ),
             };
+            let cancel_label = i18n.t("common.cancel").to_string();
             card = card.child(
                 div()
                     .flex()
@@ -3178,9 +3193,26 @@ fn render_updater_card(
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(rgb_hsla(palette.text_secondary))
-                            .child(SharedString::from(progress_text)),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb_hsla(palette.text_secondary))
+                                    .child(SharedString::from(progress_text)),
+                            )
+                            .child(modal_secondary_btn(
+                                "updater-cancel-download",
+                                cancel_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_update_download(cx);
+                                }),
+                            )),
                     )
                     .child(
                         div()

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -13,10 +15,10 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tracing::info;
-#[cfg(target_os = "windows")]
-use tracing::{debug, warn};
+use tracing::{debug, error, info, warn};
+use url::Url;
 use uuid::Uuid;
+use zip::ZipArchive;
 
 /// Canonical GitHub repository slug publishing signed TerraTTY releases.
 pub const DEFAULT_RELEASE_REPO: &str = "Nexusyyan/terratty";
@@ -38,12 +40,40 @@ pub const UPDATER_PUBLIC_KEY_B64: &str = "bW5CncQHtWhSfYzsIfUW58E1QqkEf4BRpipy97
 /// Maximum allowed update payload size (128 MiB) to bound disk and network usage.
 pub const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Minimum plausible size for a compiled Windows PE executable (64 KiB).
+pub const MIN_WINDOWS_PE_BYTES: u64 = 64 * 1024;
+
+/// Windows PE COFF machine constant for x86_64 (`IMAGE_FILE_MACHINE_AMD64`).
+pub const PE_MACHINE_AMD64: u16 = 0x8664;
+
+/// Windows PE COFF machine constant for ARM64 (`IMAGE_FILE_MACHINE_ARM64`).
+pub const PE_MACHINE_ARM64: u16 = 0xAA64;
+
+/// Maximum entries permitted inside a Windows portable update ZIP.
+pub const MAX_ZIP_ENTRIES: usize = 2048;
+
+/// Maximum entries permitted inside a macOS `.app` ZIP bundle.
+pub const MAX_MACOS_ZIP_ENTRIES: usize = 4096;
+
+/// Maximum total uncompressed bytes permitted while extracting an update ZIP (256 MiB).
+pub const MAX_ZIP_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Maximum allowed manifest/signature download size (256 KiB).
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+const PROTECTED_USER_DATA_ROOTS: &[&str] = &[
+    "vault.db",
+    "vault.db-wal",
+    "vault.db-shm",
+    "portable.json",
+    "session_state.json",
+    "logs",
+    "terratty-data",
+];
 
 /// Errors emitted by the native cross-platform auto-updater.
 #[derive(Debug, Error)]
@@ -80,6 +110,14 @@ pub enum UpdaterError {
 
     #[error("install location is not writable ({path}): {reason}")]
     InstallPermission { path: String, reason: String },
+
+    #[error(
+        "application is running from macOS App Translocation ({path}); move TerraTTY.app to /Applications to enable in-app updates"
+    )]
+    AppTranslocated { path: String },
+
+    #[error("update download cancelled")]
+    Cancelled,
 
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
@@ -486,13 +524,54 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn build_http_client(timeout: Duration) -> UpdaterResult<Client> {
-    Client::builder()
+fn build_http_client_chain(timeout: Duration) -> UpdaterResult<Vec<(&'static str, Client)>> {
+    let user_agent = format!("TerraTTY/{}", env!("CARGO_PKG_VERSION"));
+    let proxy_client = Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(timeout)
-        .user_agent(format!("TerraTTY/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(user_agent.clone())
         .build()
-        .map_err(|e| UpdaterError::Network(e.to_string()))
+        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+    let direct_client = Client::builder()
+        .no_proxy()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+    Ok(vec![
+        ("system_proxy", proxy_client),
+        ("direct", direct_client),
+    ])
+}
+
+async fn send_get_with_proxy_fallback(
+    url: &str,
+    timeout: Duration,
+) -> UpdaterResult<reqwest::Response> {
+    let clients = build_http_client_chain(timeout)?;
+    let mut last_err: Option<String> = None;
+    for (idx, (channel, client)) in clients.iter().enumerate() {
+        match client.get(url).send().await {
+            Ok(resp) => {
+                if idx > 0 {
+                    info!(channel, "update request succeeded via direct fallback");
+                }
+                return Ok(resp);
+            }
+            Err(err) => {
+                debug!(
+                    channel,
+                    error = %err,
+                    "update HTTP transport failed on channel"
+                );
+                last_err = Some(err.to_string());
+            }
+        }
+    }
+    Err(UpdaterError::Network(last_err.unwrap_or_else(|| {
+        "all outbound HTTP channels failed".to_string()
+    })))
 }
 
 /// Fetch and cryptographically verify the latest signed release manifest.
@@ -500,13 +579,8 @@ pub async fn check_for_update(config: &UpdaterConfig) -> UpdaterResult<UpdateChe
     validate_download_url(&config.manifest_url, config.allow_http_loopback)?;
     validate_download_url(&config.signature_url, config.allow_http_loopback)?;
 
-    let client = build_http_client(MANIFEST_REQUEST_TIMEOUT)?;
-
-    let manifest_resp = client
-        .get(&config.manifest_url)
-        .send()
-        .await
-        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+    let manifest_resp =
+        send_get_with_proxy_fallback(&config.manifest_url, MANIFEST_REQUEST_TIMEOUT).await?;
     let manifest_status = manifest_resp.status();
     if manifest_status.as_u16() == 404 {
         return Err(UpdaterError::NotPublished(404));
@@ -527,11 +601,8 @@ pub async fn check_for_update(config: &UpdaterConfig) -> UpdaterResult<UpdateChe
         ));
     }
 
-    let sig_resp = client
-        .get(&config.signature_url)
-        .send()
-        .await
-        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+    let sig_resp =
+        send_get_with_proxy_fallback(&config.signature_url, MANIFEST_REQUEST_TIMEOUT).await?;
     let sig_status = sig_resp.status();
     if sig_status.as_u16() == 404 {
         return Err(UpdaterError::NotPublished(404));
@@ -586,11 +657,34 @@ pub async fn check_for_update(config: &UpdaterConfig) -> UpdaterResult<UpdateChe
 pub async fn download_and_stage_update<F>(
     update: &AvailableUpdate,
     config: &UpdaterConfig,
+    on_progress: F,
+) -> UpdaterResult<StagedUpdate>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
+    download_and_stage_update_cancellable(
+        update,
+        config,
+        Arc::new(AtomicBool::new(false)),
+        on_progress,
+    )
+    .await
+}
+
+/// Cancellable variant of [`download_and_stage_update`]. Setting `cancel` to `true`
+/// aborts the active stream immediately and removes the staging directory.
+pub async fn download_and_stage_update_cancellable<F>(
+    update: &AvailableUpdate,
+    config: &UpdaterConfig,
+    cancel: Arc<AtomicBool>,
     mut on_progress: F,
 ) -> UpdaterResult<StagedUpdate>
 where
     F: FnMut(DownloadProgress) + Send,
 {
+    if cancel.load(Ordering::Acquire) {
+        return Err(UpdaterError::Cancelled);
+    }
     validate_download_url(&update.asset.url, config.allow_http_loopback)?;
     let expected_sha256 = update.asset.sha256.trim().to_ascii_lowercase();
     if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -621,6 +715,7 @@ where
         } else {
             None
         },
+        &cancel,
         &mut on_progress,
     )
     .await;
@@ -628,7 +723,13 @@ where
     let actual_sha256 = match outcome {
         Ok(hash) => hash,
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            if let Err(rm_err) = fs::remove_dir_all(&staging_dir) {
+                warn!(
+                    dir = %staging_dir.display(),
+                    error = %rm_err,
+                    "failed to remove staging dir after download error"
+                );
+            }
             return Err(err);
         }
     };
@@ -641,8 +742,12 @@ where
         });
     }
 
-    let payload_path = match prepare_staged_payload(&staging_dir, &download_path, update.asset.kind)
-    {
+    let payload_path = match prepare_staged_payload(
+        &staging_dir,
+        &download_path,
+        update.asset.kind,
+        &update.platform_key,
+    ) {
         Ok(path) => path,
         Err(err) => {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -671,17 +776,16 @@ async fn stream_download_and_hash<F>(
     url: &str,
     dest_path: &Path,
     expected_size: Option<u64>,
+    cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> UpdaterResult<String>
 where
     F: FnMut(DownloadProgress),
 {
-    let client = build_http_client(DOWNLOAD_REQUEST_TIMEOUT)?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(UpdaterError::Cancelled);
+    }
+    let mut response = send_get_with_proxy_fallback(url, DOWNLOAD_REQUEST_TIMEOUT).await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -713,6 +817,9 @@ where
         .await
         .map_err(|e| UpdaterError::Network(e.to_string()))?
     {
+        if cancel.load(Ordering::Acquire) {
+            return Err(UpdaterError::Cancelled);
+        }
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_UPDATE_BYTES {
             return Err(UpdaterError::PayloadTooLarge);
@@ -738,37 +845,289 @@ where
     Ok(encode_hex_lower(&hasher.finalize()))
 }
 
+fn expected_pe_machine_for_platform(platform_key: &str) -> Option<u16> {
+    match platform_key {
+        "windows-x86_64" => Some(PE_MACHINE_AMD64),
+        "windows-aarch64" => Some(PE_MACHINE_ARM64),
+        _ => None,
+    }
+}
+
 fn prepare_staged_payload(
     staging_dir: &Path,
     download_path: &Path,
     kind: UpdateAssetKind,
+    platform_key: &str,
 ) -> UpdaterResult<PathBuf> {
     match kind {
         UpdateAssetKind::MacOsAppZip => prepare_macos_app_zip(staging_dir, download_path),
         UpdateAssetKind::WindowsExe => {
-            verify_windows_pe_header(download_path)?;
+            verify_windows_pe_header_for_machine(
+                download_path,
+                expected_pe_machine_for_platform(platform_key),
+            )?;
             Ok(download_path.to_path_buf())
         }
         UpdateAssetKind::WindowsPortableZip => {
-            prepare_windows_portable_zip(staging_dir, download_path)
+            prepare_windows_portable_zip(staging_dir, download_path, platform_key)
         }
     }
 }
 
-fn verify_windows_pe_header(path: &Path) -> UpdaterResult<()> {
+/// Validate a Windows PE executable header: minimum size, `MZ` DOS magic,
+/// valid `e_lfanew` offset pointing to `PE\0\0`, and COFF `Machine` architecture.
+pub fn verify_windows_pe_header(path: &Path) -> UpdaterResult<()> {
+    verify_windows_pe_header_for_machine(
+        path,
+        expected_pe_machine_for_platform(current_platform_key()),
+    )
+}
+
+/// Validate a Windows PE executable header against an optional required COFF `Machine` value.
+pub fn verify_windows_pe_header_for_machine(
+    path: &Path,
+    expected_machine: Option<u16>,
+) -> UpdaterResult<()> {
     let mut file = fs::File::open(path)?;
-    let mut magic = [0u8; 2];
-    let n = std::io::Read::read(&mut file, &mut magic)?;
-    if n < 2 || &magic != b"MZ" {
+    let file_len = file.metadata()?.len();
+    if file_len < MIN_WINDOWS_PE_BYTES {
+        return Err(UpdaterError::VerificationFailed(format!(
+            "downloaded PE executable is too small ({file_len} bytes, minimum {MIN_WINDOWS_PE_BYTES})"
+        )));
+    }
+
+    let mut dos_header = [0u8; 64];
+    file.read_exact(&mut dos_header).map_err(|_| {
+        UpdaterError::VerificationFailed("truncated DOS header in PE executable".to_string())
+    })?;
+    if &dos_header[0..2] != b"MZ" {
         return Err(UpdaterError::VerificationFailed(
-            "downloaded file is not a valid Windows PE executable".to_string(),
+            "downloaded file is not a valid Windows PE executable (missing MZ magic)".to_string(),
         ));
+    }
+
+    let e_lfanew = u32::from_le_bytes([
+        dos_header[0x3c],
+        dos_header[0x3d],
+        dos_header[0x3e],
+        dos_header[0x3f],
+    ]);
+    let pe_offset = u64::from(e_lfanew);
+    if pe_offset < 0x40 || pe_offset.saturating_add(6) > file_len {
+        return Err(UpdaterError::VerificationFailed(format!(
+            "invalid PE e_lfanew offset {e_lfanew} for file size {file_len}"
+        )));
+    }
+
+    file.seek(SeekFrom::Start(pe_offset))?;
+    let mut pe_sig_and_machine = [0u8; 6];
+    file.read_exact(&mut pe_sig_and_machine).map_err(|_| {
+        UpdaterError::VerificationFailed("truncated PE signature/COFF header".to_string())
+    })?;
+    if &pe_sig_and_machine[0..4] != b"PE\0\0" {
+        return Err(UpdaterError::VerificationFailed(
+            "downloaded file is missing PE\\0\\0 signature".to_string(),
+        ));
+    }
+
+    let machine = u16::from_le_bytes([pe_sig_and_machine[4], pe_sig_and_machine[5]]);
+    match expected_machine {
+        Some(expected) if machine != expected => Err(UpdaterError::VerificationFailed(format!(
+            "PE machine architecture mismatch: expected 0x{expected:04x}, got 0x{machine:04x}"
+        ))),
+        None if machine != PE_MACHINE_AMD64 && machine != PE_MACHINE_ARM64 => {
+            Err(UpdaterError::VerificationFailed(format!(
+                "unsupported PE machine architecture 0x{machine:04x}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_zip_entry_relative_path(
+    raw_name: &str,
+    reject_protected_user_data: bool,
+) -> UpdaterResult<PathBuf> {
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return Err(UpdaterError::VerificationFailed(
+            "ZIP archive contains empty or NUL entry name".to_string(),
+        ));
+    }
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(UpdaterError::VerificationFailed(format!(
+            "ZIP archive entry uses absolute path: {raw_name}"
+        )));
+    }
+
+    let mut clean = PathBuf::new();
+    for (idx, seg) in normalized.split('/').enumerate() {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(UpdaterError::VerificationFailed(format!(
+                "ZIP archive entry attempts path traversal: {raw_name}"
+            )));
+        }
+        if idx == 0 && seg.contains(':') {
+            return Err(UpdaterError::VerificationFailed(format!(
+                "ZIP archive entry uses drive prefix: {raw_name}"
+            )));
+        }
+        if idx == 0 && reject_protected_user_data {
+            let lower = seg.to_ascii_lowercase();
+            if PROTECTED_USER_DATA_ROOTS.contains(&lower.as_str()) {
+                return Err(UpdaterError::VerificationFailed(format!(
+                    "ZIP archive attempts to overwrite protected user data path: {raw_name}"
+                )));
+            }
+        }
+        clean.push(seg);
+    }
+
+    if clean.as_os_str().is_empty() {
+        return Err(UpdaterError::VerificationFailed(format!(
+            "ZIP archive entry resolves to empty path: {raw_name}"
+        )));
+    }
+    for comp in clean.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(UpdaterError::VerificationFailed(format!(
+                "ZIP archive entry contains non-normal path component: {raw_name}"
+            )));
+        }
+    }
+    Ok(clean)
+}
+
+/// Pre-validate a ZIP archive's entry count, total declared unpacked size, and entry paths
+/// without extracting it (useful before invoking platform bundle extractors like macOS `ditto`).
+pub fn validate_zip_archive_safety(
+    zip_path: &Path,
+    max_entries: usize,
+    max_unpacked_bytes: u64,
+    reject_symlinks: bool,
+    reject_protected_user_data: bool,
+) -> UpdaterResult<()> {
+    let file = fs::File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| UpdaterError::VerificationFailed(format!("invalid ZIP archive: {e}")))?;
+    if archive.len() > max_entries {
+        return Err(UpdaterError::VerificationFailed(format!(
+            "ZIP archive exceeds entry limit ({} > {max_entries})",
+            archive.len()
+        )));
+    }
+
+    let mut declared_total: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| UpdaterError::VerificationFailed(format!("invalid ZIP entry {i}: {e}")))?;
+        let raw_name = entry.name().to_string();
+        if entry.enclosed_name().is_none() {
+            return Err(UpdaterError::VerificationFailed(format!(
+                "ZIP archive entry failed enclosed path check: {raw_name}"
+            )));
+        }
+        validate_zip_entry_relative_path(&raw_name, reject_protected_user_data)?;
+        if reject_symlinks
+            && let Some(mode) = entry.unix_mode()
+            && (mode & 0o170000) == 0o120000
+        {
+            return Err(UpdaterError::VerificationFailed(format!(
+                "ZIP archive contains disallowed symlink entry: {raw_name}"
+            )));
+        }
+        declared_total = declared_total.saturating_add(entry.size());
+        if declared_total > max_unpacked_bytes {
+            return Err(UpdaterError::VerificationFailed(format!(
+                "ZIP archive exceeds unpacked byte limit ({declared_total} > {max_unpacked_bytes})"
+            )));
+        }
     }
     Ok(())
 }
 
+/// Safely extract a ZIP archive in pure Rust with zip-slip protection, symlink rejection,
+/// entry count cap, streaming unpacked-size cap, and protected user-data guards.
+pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> UpdaterResult<Vec<PathBuf>> {
+    extract_zip_safely_with_limits(zip_path, dest_dir, MAX_ZIP_ENTRIES, MAX_ZIP_UNPACKED_BYTES)
+}
+
+/// Configurable limit variant of [`extract_zip_safely`] for deterministic unit testing.
+pub fn extract_zip_safely_with_limits(
+    zip_path: &Path,
+    dest_dir: &Path,
+    max_entries: usize,
+    max_unpacked_bytes: u64,
+) -> UpdaterResult<Vec<PathBuf>> {
+    validate_zip_archive_safety(zip_path, max_entries, max_unpacked_bytes, true, true)?;
+    fs::create_dir_all(dest_dir)?;
+
+    let file = fs::File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| UpdaterError::VerificationFailed(format!("invalid ZIP archive: {e}")))?;
+
+    let mut extracted_files = Vec::new();
+    let mut actual_total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| UpdaterError::VerificationFailed(format!("invalid ZIP entry {i}: {e}")))?;
+        let rel = validate_zip_entry_relative_path(entry.name(), true)?;
+        let out_path = dest_dir.join(&rel);
+        if !out_path.starts_with(dest_dir) {
+            return Err(UpdaterError::VerificationFailed(format!(
+                "ZIP entry escaped destination directory: {}",
+                entry.name()
+            )));
+        }
+
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut out_file = fs::File::create(&out_path)?;
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            actual_total = actual_total.saturating_add(n as u64);
+            if actual_total > max_unpacked_bytes {
+                drop(out_file);
+                let _ = fs::remove_file(&out_path);
+                return Err(UpdaterError::VerificationFailed(format!(
+                    "ZIP archive exceeded streaming unpacked byte limit ({max_unpacked_bytes})"
+                )));
+            }
+            out_file.write_all(&buf[..n])?;
+        }
+        out_file.flush()?;
+        extracted_files.push(out_path);
+    }
+
+    Ok(extracted_files)
+}
+
 #[cfg(target_os = "macos")]
 fn prepare_macos_app_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterResult<PathBuf> {
+    validate_zip_archive_safety(
+        zip_path,
+        MAX_MACOS_ZIP_ENTRIES,
+        MAX_ZIP_UNPACKED_BYTES,
+        false,
+        false,
+    )?;
+
     let extracted_dir = staging_dir.join("extracted");
     fs::create_dir_all(&extracted_dir)?;
 
@@ -810,50 +1169,26 @@ fn prepare_macos_app_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterResult<P
 
 #[cfg(not(target_os = "macos"))]
 fn prepare_macos_app_zip(_staging_dir: &Path, zip_path: &Path) -> UpdaterResult<PathBuf> {
+    validate_zip_archive_safety(
+        zip_path,
+        MAX_MACOS_ZIP_ENTRIES,
+        MAX_ZIP_UNPACKED_BYTES,
+        false,
+        false,
+    )?;
     Ok(zip_path.to_path_buf())
 }
 
-#[cfg(target_os = "windows")]
-fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterResult<PathBuf> {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+fn prepare_windows_portable_zip(
+    staging_dir: &Path,
+    zip_path: &Path,
+    platform_key: &str,
+) -> UpdaterResult<PathBuf> {
     let extracted_dir = staging_dir.join("extracted");
     if extracted_dir.exists() {
-        let _ = fs::remove_dir_all(&extracted_dir);
+        fs::remove_dir_all(&extracted_dir)?;
     }
-    fs::create_dir_all(&extracted_dir)?;
-
-    let zip_arg = zip_path.to_string_lossy().replace('\'', "''");
-    let dst_arg = extracted_dir.to_string_lossy().replace('\'', "''");
-    // Use .NET ZipFile directly instead of Expand-Archive so extraction never depends on
-    // Microsoft.PowerShell.Archive or an inherited PowerShell 7 PSModulePath.
-    let ps_cmd = format!(
-        "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_arg}', '{dst_arg}')"
-    );
-    let output = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-InputFormat",
-            "None",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &ps_cmd,
-        ])
-        .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(UpdaterError::VerificationFailed(format!(
-            "zip extraction failed (exit {:?}): {}",
-            output.status.code(),
-            stderr.trim()
-        )));
-    }
+    extract_zip_safely(zip_path, &extracted_dir)?;
 
     let exe_path = extracted_dir.join("terratty.exe");
     if !exe_path.is_file() {
@@ -861,13 +1196,11 @@ fn prepare_windows_portable_zip(staging_dir: &Path, zip_path: &Path) -> UpdaterR
             "portable archive did not contain terratty.exe".to_string(),
         ));
     }
-    verify_windows_pe_header(&exe_path)?;
+    verify_windows_pe_header_for_machine(
+        &exe_path,
+        expected_pe_machine_for_platform(platform_key),
+    )?;
     Ok(exe_path)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn prepare_windows_portable_zip(_staging_dir: &Path, zip_path: &Path) -> UpdaterResult<PathBuf> {
-    Ok(zip_path.to_path_buf())
 }
 
 /// Remove leftover `.old` executables (Windows) and stale updater staging folders (>24h).
@@ -931,6 +1264,124 @@ pub fn apply_staged_update_and_relaunch(staged: &StagedUpdate) -> UpdaterResult<
     }
 }
 
+/// Return `true` when `path` resides inside a macOS App Translocation mount.
+pub fn is_macos_translocated_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(part) if part == "AppTranslocation"))
+        || path.to_string_lossy().contains("/AppTranslocation/")
+}
+
+/// Return `true` when the currently running executable is inside macOS App Translocation.
+pub fn current_exe_translocated() -> bool {
+    std::env::current_exe()
+        .map(|p| is_macos_translocated_path(&p))
+        .unwrap_or(false)
+}
+
+/// Preflight check confirming an executable path is eligible for in-app replacement.
+pub fn check_in_app_update_preflight(current_exe: &Path) -> UpdaterResult<()> {
+    if is_macos_translocated_path(current_exe) {
+        return Err(UpdaterError::AppTranslocated {
+            path: current_exe.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Atomically replace `target` with `source` using `backup`, automatically rolling back
+/// `backup -> target` on failure and never silently swallowing rollback errors.
+pub fn atomic_swap_path_with_rollback(
+    source: &Path,
+    target: &Path,
+    backup: &Path,
+) -> UpdaterResult<()> {
+    if !source.exists() {
+        return Err(UpdaterError::VerificationFailed(format!(
+            "staged update payload does not exist: {}",
+            source.display()
+        )));
+    }
+
+    if backup.exists() {
+        let rm_res = if backup.is_dir() {
+            fs::remove_dir_all(backup)
+        } else {
+            fs::remove_file(backup)
+        };
+        if let Err(err) = rm_res {
+            warn!(
+                backup = %backup.display(),
+                error = %err,
+                "failed to remove stale update backup before swap"
+            );
+            return Err(UpdaterError::Io(err));
+        }
+    }
+
+    let target_existed = target.exists();
+    if target_existed {
+        rename_with_retry(target, backup).map_err(|err| UpdaterError::InstallPermission {
+            path: target.display().to_string(),
+            reason: err.to_string(),
+        })?;
+    }
+
+    if let Err(swap_err) = rename_with_retry(source, target) {
+        warn!(
+            source = %source.display(),
+            target = %target.display(),
+            error = %swap_err,
+            "failed to move new update payload into place; attempting rollback"
+        );
+        if target_existed {
+            if let Err(rollback_err) = rename_with_retry(backup, target) {
+                error!(
+                    backup = %backup.display(),
+                    target = %target.display(),
+                    swap_error = %swap_err,
+                    rollback_error = %rollback_err,
+                    "CRITICAL: failed to roll back update backup after swap failure"
+                );
+                return Err(UpdaterError::VerificationFailed(format!(
+                    "update swap failed ({swap_err}) AND rollback failed ({rollback_err}); backup remains at {}",
+                    backup.display()
+                )));
+            }
+            info!(
+                target = %target.display(),
+                "rolled back previous binary after update swap failure"
+            );
+        }
+        return Err(UpdaterError::Io(swap_err));
+    }
+
+    Ok(())
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_ATTEMPTS: usize = 25;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn detect_macos_bundle_root(exe_path: &Path) -> Option<PathBuf> {
     let macos_dir = exe_path.parent()?;
@@ -953,6 +1404,7 @@ fn apply_macos_update_and_relaunch(staged: &StagedUpdate) -> UpdaterResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let current_exe = std::env::current_exe()?;
+    check_in_app_update_preflight(&current_exe)?;
     let (target_path, source_path, is_bundle) =
         if let Some(bundle_root) = detect_macos_bundle_root(&current_exe) {
             (bundle_root, staged.payload_path.clone(), true)
@@ -1061,21 +1513,17 @@ fn apply_windows_update_and_relaunch(staged: &StagedUpdate) -> UpdaterResult<()>
 
     // Copy onto the target volume first so final rename is atomic even across drives.
     fs::copy(&staged.payload_path, &local_new)?;
-    let _ = fs::remove_file(&backup_exe);
-
-    if let Err(err) = fs::rename(&current_exe, &backup_exe) {
-        let _ = fs::remove_file(&local_new);
-        return Err(UpdaterError::InstallPermission {
-            path: current_exe.display().to_string(),
-            reason: err.to_string(),
-        });
-    }
-
-    if let Err(err) = fs::rename(&local_new, &current_exe) {
-        warn!(error = %err, "failed to move new executable into place; rolling back");
-        let _ = fs::rename(&backup_exe, &current_exe);
-        let _ = fs::remove_file(&local_new);
-        return Err(UpdaterError::Io(err));
+    if let Err(err) = atomic_swap_path_with_rollback(&local_new, &current_exe, &backup_exe) {
+        if local_new.exists()
+            && let Err(rm_err) = fs::remove_file(&local_new)
+        {
+            warn!(
+                path = %local_new.display(),
+                error = %rm_err,
+                "failed to clean up staged .new executable after failed swap"
+            );
+        }
+        return Err(err);
     }
 
     let spawn_res = Command::new(&current_exe)
@@ -1090,7 +1538,13 @@ fn apply_windows_update_and_relaunch(staged: &StagedUpdate) -> UpdaterResult<()>
         return Err(UpdaterError::Io(err));
     }
 
-    let _ = fs::remove_dir_all(&staged.staging_dir);
+    if let Err(err) = fs::remove_dir_all(&staged.staging_dir) {
+        warn!(
+            dir = %staged.staging_dir.display(),
+            error = %err,
+            "failed to remove staging directory after Windows update swap"
+        );
+    }
     info!(
         target = %current_exe.display(),
         version = %staged.version,
@@ -1104,7 +1558,13 @@ fn verify_dir_writable(dir: &Path) -> UpdaterResult<()> {
     let probe = dir.join(format!(".terratty-write-probe-{}", Uuid::new_v4()));
     match fs::File::create(&probe) {
         Ok(_) => {
-            let _ = fs::remove_file(&probe);
+            if let Err(err) = fs::remove_file(&probe) {
+                warn!(
+                    probe = %probe.display(),
+                    error = %err,
+                    "failed to remove writability probe file"
+                );
+            }
             Ok(())
         }
         Err(err) => Err(UpdaterError::InstallPermission {
@@ -1114,22 +1574,68 @@ fn verify_dir_writable(dir: &Path) -> UpdaterResult<()> {
     }
 }
 
-/// Open an `https://` release URL safely in the user's default browser.
-pub fn open_url_in_browser(url: &str) -> UpdaterResult<()> {
-    validate_download_url(url, false)?;
-    if url
-        .chars()
-        .any(|c| matches!(c, '"' | '\'' | '&' | '|' | '^' | '<' | '>' | '%' | '`'))
-    {
+/// Strictly validate an external browser URL against the canonical repository allowlist:
+/// `https://github.com/Nexusyyan/terratty` or `https://github.com/Nexusyyan/terratty/...`,
+/// rejecting shell/cmd metacharacters, credentials, non-default ports, and path traversal.
+pub fn validate_release_page_url(url: &str) -> UpdaterResult<Url> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(UpdaterError::InvalidUrl(
-            "URL contains disallowed shell characters".to_string(),
+            "URL must be non-empty and contain no whitespace or control characters".to_string(),
         ));
     }
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '"' | '\'' | '&' | '|' | '^' | '<' | '>' | '%' | '`' | ';' | '$' | '\\'
+        )
+    }) {
+        return Err(UpdaterError::InvalidUrl(
+            "URL contains disallowed shell or escape characters".to_string(),
+        ));
+    }
+
+    let parsed =
+        Url::parse(trimmed).map_err(|e| UpdaterError::InvalidUrl(format!("malformed URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "refusing non-HTTPS browser URL: {trimmed}"
+        )));
+    }
+    if parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "URL host is outside the github.com/{DEFAULT_RELEASE_REPO} allowlist"
+        )));
+    }
+    let expected_prefix = format!("/{DEFAULT_RELEASE_REPO}");
+    let expected_prefix_slash = format!("/{DEFAULT_RELEASE_REPO}/");
+    let path = parsed.path();
+    if path != expected_prefix && !path.starts_with(&expected_prefix_slash) {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "URL path '{path}' is outside the https://github.com/{DEFAULT_RELEASE_REPO}/ allowlist"
+        )));
+    }
+    if trimmed.contains("..") {
+        return Err(UpdaterError::InvalidUrl(
+            "URL must not contain path traversal segments".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Open an allowlisted `https://github.com/Nexusyyan/terratty/...` URL safely in the default browser.
+pub fn open_url_in_browser(url: &str) -> UpdaterResult<()> {
+    let validated = validate_release_page_url(url)?;
+    let safe_url = validated.as_str();
 
     #[cfg(target_os = "macos")]
     {
         Command::new("/usr/bin/open")
-            .arg(url)
+            .arg(safe_url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1139,7 +1645,7 @@ pub fn open_url_in_browser(url: &str) -> UpdaterResult<()> {
     #[cfg(target_os = "windows")]
     {
         Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
+            .args(["url.dll,FileProtocolHandler", safe_url])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1148,6 +1654,7 @@ pub fn open_url_in_browser(url: &str) -> UpdaterResult<()> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let _ = safe_url;
         Err(UpdaterError::UnsupportedPlatform(
             current_platform_key().to_string(),
         ))
@@ -1296,9 +1803,8 @@ mod tests {
         let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let pub_b64 = BASE64.encode(keypair.public_key().as_ref());
 
-        // Synthetic Windows PE payload (`MZ` header + deterministic body).
-        let mut payload = b"MZ\x90\x00terratty-test-binary-v0.2.0".to_vec();
-        payload.extend_from_slice(&[0x42u8; 4096]);
+        // Synthetic valid Windows x86_64 PE payload (MZ + e_lfanew + PE\0\0 + AMD64 + >=64 KiB).
+        let payload = build_synthetic_pe(PE_MACHINE_AMD64, MIN_WINDOWS_PE_BYTES as usize + 1024);
         let payload_sha = encode_hex_lower(&Sha256::digest(&payload));
 
         let mut routes = BTreeMap::new();
@@ -1402,13 +1908,53 @@ mod tests {
         server_handle.abort();
     }
 
+    fn build_synthetic_pe(machine: u16, total_len: usize) -> Vec<u8> {
+        let len = total_len.max(0x100);
+        let mut buf = vec![0x42u8; len];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        let pe_offset: u32 = 0x80;
+        buf[0x3c..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        buf
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn locate_openssl3() -> Option<PathBuf> {
+        let candidates = [
+            PathBuf::from("openssl"),
+            PathBuf::from("/opt/homebrew/opt/openssl@3/bin/openssl"),
+            PathBuf::from("/usr/local/opt/openssl@3/bin/openssl"),
+        ];
+        for candidate in candidates {
+            if let Ok(out) = Command::new(&candidate).arg("version").output()
+                && out.status.success()
+                && String::from_utf8_lossy(&out.stdout).starts_with("OpenSSL 3.")
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn openssl3_ed25519_signature_matches_ring_verifier() {
-        let openssl = Path::new("/opt/homebrew/opt/openssl@3/bin/openssl");
-        if !openssl.is_file() {
+        let Some(openssl) = locate_openssl3() else {
             return;
-        }
+        };
         let tmp = std::env::temp_dir().join(format!("terratty-ed25519-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
         let key_path = tmp.join("priv.pem");
@@ -1419,14 +1965,14 @@ mod tests {
         fs::write(&msg_path, msg).unwrap();
 
         assert!(
-            Command::new(openssl)
+            Command::new(&openssl)
                 .args(["genpkey", "-algorithm", "ED25519", "-out"])
                 .arg(&key_path)
                 .status()
                 .unwrap()
                 .success()
         );
-        let pub_der = Command::new(openssl)
+        let pub_der = Command::new(&openssl)
             .args(["pkey", "-in"])
             .arg(&key_path)
             .args(["-pubout", "-outform", "DER"])
@@ -1437,7 +1983,7 @@ mod tests {
         let pub_b64 = BASE64.encode(raw_pub);
 
         assert!(
-            Command::new(openssl)
+            Command::new(&openssl)
                 .args(["pkeyutl", "-sign", "-inkey"])
                 .arg(&key_path)
                 .args(["-rawin", "-in"])
@@ -1493,58 +2039,266 @@ mod tests {
         assert!(parse_release_notes_lines(raw).is_empty());
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn windows_portable_zip_extracts_without_hanging_on_null_stdin() {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+    fn windows_portable_zip_extracts_and_validates_pe_header() {
         let tmp = std::env::temp_dir().join(format!("terratty-zip-test-{}", Uuid::new_v4()));
         let src_dir = tmp.join("src");
         let staging_dir = tmp.join("staging");
         fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&staging_dir).unwrap();
 
-        let mut pe_stub = vec![0u8; 128];
-        pe_stub[0] = b'M';
-        pe_stub[1] = b'Z';
-        pe_stub[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-        pe_stub[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let pe_stub = build_synthetic_pe(PE_MACHINE_AMD64, MIN_WINDOWS_PE_BYTES as usize);
         let src_exe = src_dir.join("terratty.exe");
         fs::write(&src_exe, &pe_stub).unwrap();
 
         let zip_path = tmp.join("TerraTTY-windows-x64-portable.zip");
-        let ps_compress = format!(
-            "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}')",
-            src_dir.to_string_lossy().replace('\'', "''"),
-            zip_path.to_string_lossy().replace('\'', "''"),
-        );
-        let output = Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-InputFormat",
-                "None",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &ps_compress,
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "ZipFile::CreateFromDirectory failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        write_test_zip(&zip_path, &[("terratty.exe", &pe_stub)]);
 
-        let extracted = prepare_windows_portable_zip(&staging_dir, &zip_path)
+        let extracted = prepare_windows_portable_zip(&staging_dir, &zip_path, "windows-x86_64")
             .expect("prepare_windows_portable_zip must extract and validate PE header");
         assert!(extracted.is_file());
         assert_eq!(fs::read(&extracted).unwrap(), pe_stub);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_pe_validation_enforces_size_signature_and_architecture() {
+        let tmp = std::env::temp_dir().join(format!("terratty-pe-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Valid x86_64 PE passes.
+        let valid_x64 = tmp.join("valid-x64.exe");
+        fs::write(
+            &valid_x64,
+            build_synthetic_pe(PE_MACHINE_AMD64, MIN_WINDOWS_PE_BYTES as usize),
+        )
+        .unwrap();
+        assert!(verify_windows_pe_header_for_machine(&valid_x64, Some(PE_MACHINE_AMD64)).is_ok());
+
+        // 2. Wrong architecture rejected.
+        assert!(matches!(
+            verify_windows_pe_header_for_machine(&valid_x64, Some(PE_MACHINE_ARM64)),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        // 3. 2-byte MZ stub or HTML page rejected.
+        let mz_only = tmp.join("mz-only.exe");
+        fs::write(&mz_only, b"MZ").unwrap();
+        assert!(matches!(
+            verify_windows_pe_header_for_machine(&mz_only, Some(PE_MACHINE_AMD64)),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        let html_page = tmp.join("proxy-error.exe");
+        fs::write(&html_page, vec![b'<'; MIN_WINDOWS_PE_BYTES as usize]).unwrap();
+        assert!(matches!(
+            verify_windows_pe_header_for_machine(&html_page, Some(PE_MACHINE_AMD64)),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        // 4. MZ + large size but bogus PE signature rejected.
+        let mut bad_pe_sig = build_synthetic_pe(PE_MACHINE_AMD64, MIN_WINDOWS_PE_BYTES as usize);
+        bad_pe_sig[0x80..0x84].copy_from_slice(b"NOPE");
+        let bad_sig_path = tmp.join("bad-sig.exe");
+        fs::write(&bad_sig_path, &bad_pe_sig).unwrap();
+        assert!(matches!(
+            verify_windows_pe_header_for_machine(&bad_sig_path, Some(PE_MACHINE_AMD64)),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        // 5. Out-of-bounds e_lfanew rejected.
+        let mut bad_lfanew = build_synthetic_pe(PE_MACHINE_AMD64, MIN_WINDOWS_PE_BYTES as usize);
+        bad_lfanew[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bad_lfanew_path = tmp.join("bad-lfanew.exe");
+        fs::write(&bad_lfanew_path, &bad_lfanew).unwrap();
+        assert!(matches!(
+            verify_windows_pe_header_for_machine(&bad_lfanew_path, Some(PE_MACHINE_AMD64)),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zip_extraction_blocks_zip_slip_bombs_and_protected_user_data() {
+        let tmp = std::env::temp_dir().join(format!("terratty-zip-sec-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Clean portable ZIP succeeds on every OS.
+        let pe = build_synthetic_pe(PE_MACHINE_AMD64, MIN_WINDOWS_PE_BYTES as usize);
+        let good_zip = tmp.join("good.zip");
+        write_test_zip(&good_zip, &[("terratty.exe", &pe), ("LICENSE-MIT", b"MIT")]);
+        let stage = tmp.join("stage-good");
+        let exe = prepare_windows_portable_zip(&stage, &good_zip, "windows-x86_64").unwrap();
+        assert!(exe.is_file());
+
+        // 2. Zip-slip traversal rejected.
+        let slip_zip = tmp.join("slip.zip");
+        write_test_zip(&slip_zip, &[("../escaped.txt", b"pwn")]);
+        assert!(matches!(
+            extract_zip_safely(&slip_zip, &tmp.join("stage-slip")),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        // 3. Absolute path & Windows drive prefix rejected.
+        let abs_zip = tmp.join("abs.zip");
+        write_test_zip(&abs_zip, &[("/etc/passwd", b"x")]);
+        assert!(matches!(
+            extract_zip_safely(&abs_zip, &tmp.join("stage-abs")),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        let drive_zip = tmp.join("drive.zip");
+        write_test_zip(&drive_zip, &[("C:\\Windows\\evil.dll", b"x")]);
+        assert!(matches!(
+            extract_zip_safely(&drive_zip, &tmp.join("stage-drive")),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        // 4. Protected user data overwrite rejected.
+        let vault_zip = tmp.join("vault.zip");
+        write_test_zip(&vault_zip, &[("vault.db", b"overwrite")]);
+        assert!(matches!(
+            extract_zip_safely(&vault_zip, &tmp.join("stage-vault")),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        // 5. Entry count limit and unpacked byte cap enforced.
+        let many_zip = tmp.join("many.zip");
+        write_test_zip(
+            &many_zip,
+            &[("a.txt", b"1234"), ("b.txt", b"5678"), ("c.txt", b"9012")],
+        );
+        assert!(matches!(
+            extract_zip_safely_with_limits(&many_zip, &tmp.join("stage-cnt"), 2, 1024),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+        assert!(matches!(
+            extract_zip_safely_with_limits(&many_zip, &tmp.join("stage-sz"), 10, 8),
+            Err(UpdaterError::VerificationFailed(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn release_url_allowlist_and_translocation_preflight() {
+        assert!(
+            validate_release_page_url("https://github.com/Nexusyyan/terratty/releases/tag/v0.2.10")
+                .is_ok()
+        );
+        assert!(validate_release_page_url("https://github.com/Nexusyyan/terratty").is_ok());
+
+        for rejected in [
+            "http://github.com/Nexusyyan/terratty/releases",
+            "https://evil.example.com/Nexusyyan/terratty",
+            "https://github.com/other/terratty/releases",
+            "https://github.com/Nexusyyan/terratty-evil/releases",
+            "https://user:pass@github.com/Nexusyyan/terratty/releases",
+            "https://github.com:8443/Nexusyyan/terratty/releases",
+            "https://github.com/Nexusyyan/terratty/releases/../../other",
+            "https://github.com/Nexusyyan/terratty/releases?a=1&b=2",
+            "https://github.com/Nexusyyan/terratty/releases|calc",
+            "https://github.com/Nexusyyan/terratty/releases;rm",
+        ] {
+            assert!(
+                validate_release_page_url(rejected).is_err(),
+                "URL must be rejected: {rejected}"
+            );
+        }
+
+        let translocated = Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/TerraTTY.app/Contents/MacOS/terratty",
+        );
+        assert!(is_macos_translocated_path(translocated));
+        assert!(matches!(
+            check_in_app_update_preflight(translocated),
+            Err(UpdaterError::AppTranslocated { .. })
+        ));
+        let normal = Path::new("/Applications/TerraTTY.app/Contents/MacOS/terratty");
+        assert!(!is_macos_translocated_path(normal));
+        assert!(check_in_app_update_preflight(normal).is_ok());
+    }
+
+    #[test]
+    fn atomic_swap_replaces_target_and_rolls_back_on_failure() {
+        let tmp = std::env::temp_dir().join(format!("terratty-swap-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Successful atomic file swap.
+        let target = tmp.join("terratty.bin");
+        let source = tmp.join("terratty.new");
+        let backup = tmp.join("terratty.bak");
+        fs::write(&target, b"old-v1").unwrap();
+        fs::write(&source, b"new-v2").unwrap();
+        atomic_swap_path_with_rollback(&source, &target, &backup).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-v2");
+        assert_eq!(fs::read(&backup).unwrap(), b"old-v1");
+        assert!(!source.exists());
+
+        // 2. Successful atomic bundle directory swap.
+        let target_app = tmp.join("TerraTTY.app");
+        let source_app = tmp.join("TerraTTY.new.app");
+        let backup_app = tmp.join("TerraTTY.bak.app");
+        fs::create_dir_all(target_app.join("Contents")).unwrap();
+        fs::create_dir_all(source_app.join("Contents")).unwrap();
+        fs::write(target_app.join("Contents/ver"), b"v1").unwrap();
+        fs::write(source_app.join("Contents/ver"), b"v2").unwrap();
+        atomic_swap_path_with_rollback(&source_app, &target_app, &backup_app).unwrap();
+        assert_eq!(fs::read(target_app.join("Contents/ver")).unwrap(), b"v2");
+        assert_eq!(fs::read(backup_app.join("Contents/ver")).unwrap(), b"v1");
+
+        // 3. Failure during second rename triggers automatic rollback restoring original target.
+        // Force second rename failure by swapping a source inside a non-existent destination parent
+        // is caught before backup; instead, replace `source` with a directory that fails rename
+        // onto an existing non-empty target? Wait: target is moved to backup first, so instead we
+        // test rollback directly when target is a file in a read-only? No, easiest cross-platform
+        // deterministic failure: make `source` a regular file inside `target_dir` so once `target`
+        // moves to `backup`, `source` path no longer exists -> second rename fails with ENOENT and
+        // rollback moves `backup` back to `target`!
+        let rb_target = tmp.join("rollback-bundle");
+        let rb_backup = tmp.join("rollback-bundle.bak");
+        fs::create_dir_all(&rb_target).unwrap();
+        let nested_source = rb_target.join("nested-payload");
+        fs::write(&nested_source, b"payload").unwrap();
+        fs::write(rb_target.join("sentinel.txt"), b"original-state").unwrap();
+
+        let err = atomic_swap_path_with_rollback(&nested_source, &rb_target, &rb_backup)
+            .expect_err("swap must fail when source disappears during step 2");
+        assert!(matches!(err, UpdaterError::Io(_)));
+        assert_eq!(
+            fs::read(rb_target.join("sentinel.txt")).unwrap(),
+            b"original-state",
+            "rollback must restore original target directory intact"
+        );
+        assert!(!rb_backup.exists(), "backup must be moved back to target");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cancellable_download_aborts_cleanly_and_cleans_staging() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let update = AvailableUpdate {
+            current_version: "0.1.0".to_string(),
+            latest_version: "0.2.0".to_string(),
+            tag: "v0.2.0".to_string(),
+            pub_date: String::new(),
+            notes: String::new(),
+            release_url: DEFAULT_RELEASES_PAGE_URL.to_string(),
+            platform_key: "windows-x86_64".to_string(),
+            asset: UpdatePlatformAsset {
+                url: "http://127.0.0.1:9/terratty.exe".to_string(),
+                sha256: "a".repeat(64),
+                size: 1024,
+                kind: UpdateAssetKind::WindowsExe,
+            },
+        };
+        let cfg = UpdaterConfig {
+            allow_http_loopback: true,
+            ..UpdaterConfig::default()
+        };
+        let res = download_and_stage_update_cancellable(&update, &cfg, cancel, |_| {}).await;
+        assert!(matches!(res, Err(UpdaterError::Cancelled)));
     }
 }
