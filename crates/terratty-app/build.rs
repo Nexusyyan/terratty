@@ -2,6 +2,10 @@ fn main() {
     println!("cargo:rerun-if-changed=../../assets/bundle/terratty.ico");
     println!("cargo:rerun-if-changed=../../assets/icons/terratty-logo-128.png");
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbol,_main");
+    }
+
     #[cfg(target_os = "windows")]
     {
         let mut res = winresource::WindowsResource::new();

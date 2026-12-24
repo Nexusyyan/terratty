@@ -70,6 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
+          node scripts/check-privacy.mjs
           python3 - <<'PY'
           import os
           import plistlib
@@ -128,8 +129,8 @@ jobs:
         if: ${{ inputs.skip_rust_checks != true }}
         run: |
           set -euo pipefail
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
 
       - name: Build and ad-hoc sign TerraTTY.app
         run: |
@@ -202,6 +203,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-privacy.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $cargoToml = Get-Content -Raw -Path "Cargo.toml"
           if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -249,16 +252,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace
+          cargo test --locked --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows portable package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release -p terratty-app --bin terratty
+          cargo build --release --locked -p terratty-app --bin terratty
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Copy-Item target\release\terratty.exe release-artifacts\terratty.exe

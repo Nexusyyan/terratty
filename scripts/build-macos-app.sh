@@ -11,7 +11,7 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 echo "[build-macos-app] Building release binary (${BIN_NAME})..."
-cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p terratty-app --bin "${BIN_NAME}"
+cargo build --release --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p terratty-app --bin "${BIN_NAME}"
 
 echo "[build-macos-app] Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
