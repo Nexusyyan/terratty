@@ -1932,6 +1932,7 @@ mod tests {
         writer.finish().unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     fn locate_openssl3() -> Option<PathBuf> {
         let candidates = [
             PathBuf::from("openssl"),
