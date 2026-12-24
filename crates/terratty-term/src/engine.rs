@@ -1117,6 +1117,272 @@ fn trim_url_trailing_punctuation(mut url: &str) -> &str {
     url
 }
 
+const MAX_OSC_CWD_BYTES: usize = 4096;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OscScanState {
+    #[default]
+    Ground,
+    SawEsc,
+    InOsc,
+    InOscEsc,
+    IgnoreOsc,
+    IgnoreOscEsc,
+}
+
+#[derive(Debug, Default)]
+struct OscCwdTracker {
+    state: OscScanState,
+    buf: Vec<u8>,
+    osc_cwd: Option<String>,
+    title_cwd: Option<String>,
+    initial_cwd: Option<String>,
+}
+
+impl OscCwdTracker {
+    fn live_osc_cwd(&self) -> Option<&str> {
+        self.osc_cwd.as_deref()
+    }
+
+    fn title_cwd(&self) -> Option<&str> {
+        self.title_cwd.as_deref()
+    }
+
+    fn current_cwd(&self) -> Option<&str> {
+        self.osc_cwd
+            .as_deref()
+            .or(self.title_cwd.as_deref())
+            .or(self.initial_cwd.as_deref())
+    }
+
+    fn set_initial_cwd(&mut self, cwd: Option<String>) {
+        if self.initial_cwd.is_none() {
+            self.initial_cwd = cwd.and_then(|raw| normalize_cwd_candidate(&raw));
+        }
+    }
+
+    fn advance(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.state {
+                OscScanState::Ground => {
+                    if b == 0x1b {
+                        self.state = OscScanState::SawEsc;
+                    }
+                }
+                OscScanState::SawEsc => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.state = OscScanState::InOsc;
+                    } else if b == 0x1b {
+                        self.state = OscScanState::SawEsc;
+                    } else {
+                        self.state = OscScanState::Ground;
+                    }
+                }
+                OscScanState::InOsc => {
+                    if b == 0x07 {
+                        self.finish_osc();
+                        self.state = OscScanState::Ground;
+                    } else if b == 0x1b {
+                        self.state = OscScanState::InOscEsc;
+                    } else if self.buf.len() < MAX_OSC_CWD_BYTES {
+                        self.buf.push(b);
+                    } else {
+                        self.buf.clear();
+                        self.state = OscScanState::IgnoreOsc;
+                    }
+                }
+                OscScanState::InOscEsc => {
+                    if b == b'\\' {
+                        self.finish_osc();
+                        self.state = OscScanState::Ground;
+                    } else if b == b']' {
+                        self.buf.clear();
+                        self.state = OscScanState::InOsc;
+                    } else {
+                        self.buf.clear();
+                        self.state = OscScanState::Ground;
+                    }
+                }
+                OscScanState::IgnoreOsc => {
+                    if b == 0x07 {
+                        self.state = OscScanState::Ground;
+                    } else if b == 0x1b {
+                        self.state = OscScanState::IgnoreOscEsc;
+                    }
+                }
+                OscScanState::IgnoreOscEsc => {
+                    if b == b'\\' {
+                        self.state = OscScanState::Ground;
+                    } else if b == b']' {
+                        self.buf.clear();
+                        self.state = OscScanState::InOsc;
+                    } else {
+                        self.state = OscScanState::IgnoreOsc;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_osc(&mut self) {
+        if let Ok(payload) = std::str::from_utf8(&self.buf) {
+            if let Some(parsed) = parse_osc_cwd_payload(payload) {
+                self.osc_cwd = Some(parsed);
+            } else if let Some(title) = payload
+                .strip_prefix("0;")
+                .or_else(|| payload.strip_prefix("2;"))
+                && let Some(parsed) = parse_osc_title_cwd(title)
+            {
+                self.title_cwd = Some(parsed);
+            }
+        }
+        self.buf.clear();
+    }
+}
+
+fn parse_osc_cwd_payload(payload: &str) -> Option<String> {
+    if let Some(rest) = payload.strip_prefix("7;") {
+        return parse_osc7_uri(rest);
+    }
+    if let Some(rest) = payload.strip_prefix("9;9;") {
+        return normalize_cwd_candidate(rest);
+    }
+    if let Some(rest) = payload.strip_prefix("777;cwd;") {
+        return normalize_cwd_candidate(rest);
+    }
+    None
+}
+
+fn parse_osc_title_cwd(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Strip optional leading `(venv) ` / `(chroot)` tags emitted by default bash/zsh prompts.
+    let mut after_tags = trimmed;
+    while let Some(rest) = after_tags.strip_prefix('(') {
+        let Some(close) = rest.find(')') else {
+            break;
+        };
+        if close == 0 || close > 48 {
+            break;
+        }
+        after_tags = rest[close + 1..].trim_start();
+    }
+
+    // Match standard `user@host: /path` or `user@host:~/path` shell titles.
+    if let Some((prefix, rest)) = after_tags.split_once(':')
+        && is_user_at_host_prefix(prefix.trim())
+    {
+        return parse_strict_dir_path(rest.trim(), true);
+    }
+
+    // Fall back to bare directory titles (e.g. `~/dev/terratty`, `/var/log`, `C:\Users\demo`),
+    // rejecting window titles formatted as `<file> - <App>`.
+    if trimmed.contains(" - ") {
+        return None;
+    }
+    parse_strict_dir_path(trimmed, false)
+}
+
+fn is_user_at_host_prefix(prefix: &str) -> bool {
+    let Some((user, host)) = prefix.split_once('@') else {
+        return false;
+    };
+    if user.is_empty() || host.is_empty() || host.contains('@') {
+        return false;
+    }
+    let valid_part = |s: &str| {
+        s.chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '/' && c != '\\')
+    };
+    valid_part(user) && valid_part(host)
+}
+
+fn parse_strict_dir_path(candidate: &str, from_host_prefix: bool) -> Option<String> {
+    let cleaned = normalize_cwd_candidate(candidate)?;
+    let lower = cleaned.to_ascii_lowercase();
+    if [".exe", ".cmd", ".bat", ".com", ".ps1"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return None;
+    }
+    if cleaned == "~" || cleaned.starts_with("~/") {
+        return Some(cleaned);
+    }
+    if cleaned.starts_with('/') && (from_host_prefix || !cleaned.starts_with("//")) {
+        return Some(cleaned);
+    }
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(cleaned);
+    }
+    None
+}
+
+fn parse_osc7_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    let after_scheme = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))?;
+    let slash_idx = after_scheme.find('/')?;
+    let raw_path = &after_scheme[slash_idx..];
+    let decoded = percent_decode_utf8(raw_path)?;
+    // Convert Windows drive URIs like `/C:/Users/demo` into `C:\Users\demo`.
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        let win_path = decoded[1..].replace('/', "\\");
+        return normalize_cwd_candidate(&win_path);
+    }
+    normalize_cwd_candidate(&decoded)
+}
+
+fn percent_decode_utf8(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_cwd_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_OSC_CWD_BYTES {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,270 +1755,4 @@ mod tests {
         assert_eq!(reused.cols, 0);
         assert_eq!(reused.rows, 0);
     }
-}
-
-const MAX_OSC_CWD_BYTES: usize = 4096;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum OscScanState {
-    #[default]
-    Ground,
-    SawEsc,
-    InOsc,
-    InOscEsc,
-    IgnoreOsc,
-    IgnoreOscEsc,
-}
-
-#[derive(Debug, Default)]
-struct OscCwdTracker {
-    state: OscScanState,
-    buf: Vec<u8>,
-    osc_cwd: Option<String>,
-    title_cwd: Option<String>,
-    initial_cwd: Option<String>,
-}
-
-impl OscCwdTracker {
-    fn live_osc_cwd(&self) -> Option<&str> {
-        self.osc_cwd.as_deref()
-    }
-
-    fn title_cwd(&self) -> Option<&str> {
-        self.title_cwd.as_deref()
-    }
-
-    fn current_cwd(&self) -> Option<&str> {
-        self.osc_cwd
-            .as_deref()
-            .or(self.title_cwd.as_deref())
-            .or(self.initial_cwd.as_deref())
-    }
-
-    fn set_initial_cwd(&mut self, cwd: Option<String>) {
-        if self.initial_cwd.is_none() {
-            self.initial_cwd = cwd.and_then(|raw| normalize_cwd_candidate(&raw));
-        }
-    }
-
-    fn advance(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            match self.state {
-                OscScanState::Ground => {
-                    if b == 0x1b {
-                        self.state = OscScanState::SawEsc;
-                    }
-                }
-                OscScanState::SawEsc => {
-                    if b == b']' {
-                        self.buf.clear();
-                        self.state = OscScanState::InOsc;
-                    } else if b == 0x1b {
-                        self.state = OscScanState::SawEsc;
-                    } else {
-                        self.state = OscScanState::Ground;
-                    }
-                }
-                OscScanState::InOsc => {
-                    if b == 0x07 {
-                        self.finish_osc();
-                        self.state = OscScanState::Ground;
-                    } else if b == 0x1b {
-                        self.state = OscScanState::InOscEsc;
-                    } else if self.buf.len() < MAX_OSC_CWD_BYTES {
-                        self.buf.push(b);
-                    } else {
-                        self.buf.clear();
-                        self.state = OscScanState::IgnoreOsc;
-                    }
-                }
-                OscScanState::InOscEsc => {
-                    if b == b'\\' {
-                        self.finish_osc();
-                        self.state = OscScanState::Ground;
-                    } else if b == b']' {
-                        self.buf.clear();
-                        self.state = OscScanState::InOsc;
-                    } else {
-                        self.buf.clear();
-                        self.state = OscScanState::Ground;
-                    }
-                }
-                OscScanState::IgnoreOsc => {
-                    if b == 0x07 {
-                        self.state = OscScanState::Ground;
-                    } else if b == 0x1b {
-                        self.state = OscScanState::IgnoreOscEsc;
-                    }
-                }
-                OscScanState::IgnoreOscEsc => {
-                    if b == b'\\' {
-                        self.state = OscScanState::Ground;
-                    } else if b == b']' {
-                        self.buf.clear();
-                        self.state = OscScanState::InOsc;
-                    } else {
-                        self.state = OscScanState::IgnoreOsc;
-                    }
-                }
-            }
-        }
-    }
-
-    fn finish_osc(&mut self) {
-        if let Ok(payload) = std::str::from_utf8(&self.buf) {
-            if let Some(parsed) = parse_osc_cwd_payload(payload) {
-                self.osc_cwd = Some(parsed);
-            } else if let Some(title) = payload
-                .strip_prefix("0;")
-                .or_else(|| payload.strip_prefix("2;"))
-                && let Some(parsed) = parse_osc_title_cwd(title)
-            {
-                self.title_cwd = Some(parsed);
-            }
-        }
-        self.buf.clear();
-    }
-}
-
-fn parse_osc_cwd_payload(payload: &str) -> Option<String> {
-    if let Some(rest) = payload.strip_prefix("7;") {
-        return parse_osc7_uri(rest);
-    }
-    if let Some(rest) = payload.strip_prefix("9;9;") {
-        return normalize_cwd_candidate(rest);
-    }
-    if let Some(rest) = payload.strip_prefix("777;cwd;") {
-        return normalize_cwd_candidate(rest);
-    }
-    None
-}
-
-fn parse_osc_title_cwd(title: &str) -> Option<String> {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Strip optional leading `(venv) ` / `(chroot)` tags emitted by default bash/zsh prompts.
-    let mut after_tags = trimmed;
-    while let Some(rest) = after_tags.strip_prefix('(') {
-        let Some(close) = rest.find(')') else {
-            break;
-        };
-        if close == 0 || close > 48 {
-            break;
-        }
-        after_tags = rest[close + 1..].trim_start();
-    }
-
-    // Match standard `user@host: /path` or `user@host:~/path` shell titles.
-    if let Some((prefix, rest)) = after_tags.split_once(':')
-        && is_user_at_host_prefix(prefix.trim())
-    {
-        return parse_strict_dir_path(rest.trim(), true);
-    }
-
-    // Fall back to bare directory titles (e.g. `~/dev/terratty`, `/var/log`, `C:\Users\demo`),
-    // rejecting window titles formatted as `<file> - <App>`.
-    if trimmed.contains(" - ") {
-        return None;
-    }
-    parse_strict_dir_path(trimmed, false)
-}
-
-fn is_user_at_host_prefix(prefix: &str) -> bool {
-    let Some((user, host)) = prefix.split_once('@') else {
-        return false;
-    };
-    if user.is_empty() || host.is_empty() || host.contains('@') {
-        return false;
-    }
-    let valid_part = |s: &str| {
-        s.chars()
-            .all(|c| !c.is_whitespace() && !c.is_control() && c != '/' && c != '\\')
-    };
-    valid_part(user) && valid_part(host)
-}
-
-fn parse_strict_dir_path(candidate: &str, from_host_prefix: bool) -> Option<String> {
-    let cleaned = normalize_cwd_candidate(candidate)?;
-    let lower = cleaned.to_ascii_lowercase();
-    if [".exe", ".cmd", ".bat", ".com", ".ps1"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-    {
-        return None;
-    }
-    if cleaned == "~" || cleaned.starts_with("~/") {
-        return Some(cleaned);
-    }
-    if cleaned.starts_with('/') && (from_host_prefix || !cleaned.starts_with("//")) {
-        return Some(cleaned);
-    }
-    let bytes = cleaned.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return Some(cleaned);
-    }
-    None
-}
-
-fn parse_osc7_uri(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    let after_scheme = trimmed
-        .strip_prefix("file://")
-        .or_else(|| trimmed.strip_prefix("FILE://"))?;
-    let slash_idx = after_scheme.find('/')?;
-    let raw_path = &after_scheme[slash_idx..];
-    let decoded = percent_decode_utf8(raw_path)?;
-    // Convert Windows drive URIs like `/C:/Users/demo` into `C:\Users\demo`.
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        let win_path = decoded[1..].replace('/', "\\");
-        return normalize_cwd_candidate(&win_path);
-    }
-    normalize_cwd_candidate(&decoded)
-}
-
-fn percent_decode_utf8(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn normalize_cwd_candidate(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_OSC_CWD_BYTES {
-        return None;
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
