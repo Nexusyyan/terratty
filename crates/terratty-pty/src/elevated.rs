@@ -17,6 +17,7 @@ use crate::{LocalPty, PtyConfig, PtyError, PtyEvent, PtyResult, detect_default_s
 const PROTOCOL_MAGIC: &[u8; 5] = b"TTYP1";
 const TOKEN_BYTES: usize = 32;
 const MAX_FRAME_LEN: usize = 1024 * 1024;
+const ELEVATED_INPUT_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "windows")]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -244,7 +245,12 @@ impl ElevatedPty {
         }
         let mut guard = self.writer.lock().map_err(|_| PtyError::LockPoisoned)?;
         let stream = guard.as_mut().ok_or(PtyError::Closed)?;
-        write_frame(stream, TAG_INPUT, data)?;
+        for chunk in data.chunks(ELEVATED_INPUT_CHUNK_BYTES) {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(PtyError::Closed);
+            }
+            write_frame(stream, TAG_INPUT, chunk)?;
+        }
         stream.flush()?;
         Ok(())
     }
@@ -288,7 +294,7 @@ impl ElevatedPty {
 
     fn shutdown_internal(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.writer.lock()
+        if let Ok(mut guard) = self.writer.try_lock()
             && let Some(mut stream) = guard.take()
         {
             let _ = write_frame(&mut stream, TAG_CLOSE, &[]);

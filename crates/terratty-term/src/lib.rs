@@ -5,7 +5,8 @@ pub mod palette;
 
 pub use coalescer::{
     CoalescerConfig, CoalescerStats, DEFAULT_COALESCE_MAX_MS, DEFAULT_COALESCE_MIN_MS,
-    DEFAULT_MAX_BATCH_BYTES, FrameCoalescer,
+    DEFAULT_ENGINE_FEED_CHUNK_BYTES, DEFAULT_MAX_BATCH_BYTES, DEFAULT_UI_FRAME_INTERVAL_MS,
+    FrameCoalescer,
 };
 pub use engine::{
     CellStyleFlags, CursorKind, DEFAULT_SCROLLBACK_LINES, MIN_COLS, MIN_ROWS, RenderCell,

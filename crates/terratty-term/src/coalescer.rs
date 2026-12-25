@@ -9,6 +9,12 @@ pub const DEFAULT_COALESCE_MAX_MS: u64 = 8;
 /// Maximum bytes buffered before forcing an immediate batch flush (256 KiB cap).
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 256 * 1024;
 
+/// Target UI frame interval during sustained terminal output (~60 Hz).
+pub const DEFAULT_UI_FRAME_INTERVAL_MS: u64 = 16;
+
+/// Maximum bytes applied to `TerminalEngine::feed_bytes` per lock hold on the background reader.
+pub const DEFAULT_ENGINE_FEED_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Configuration for `FrameCoalescer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoalescerConfig {
@@ -81,6 +87,19 @@ impl FrameCoalescer {
 
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
+    }
+
+    /// Returns `true` when buffered bytes have reached `max_batch_bytes`.
+    pub fn is_batch_full(&self) -> bool {
+        self.buffer.len() >= self.config.max_batch_bytes
+    }
+
+    /// Append bytes during a channel drain loop. Returns `true` only when the batch byte
+    /// ceiling (`max_batch_bytes`) is reached, unlike [`Self::push`] which also returns `true`
+    /// once `min_interval` has elapsed.
+    pub fn push_until_full(&mut self, bytes: &[u8]) -> bool {
+        let _ = self.push_at(bytes, Instant::now());
+        self.is_batch_full()
     }
 
     /// Append bytes using `Instant::now()`. Returns `true` if a flush is ready now.
@@ -227,5 +246,28 @@ mod tests {
             .take_batch_at(t0 + Duration::from_millis(1), false)
             .unwrap();
         assert_eq!(batch.len(), 2048);
+    }
+
+    #[test]
+    fn push_until_full_drains_past_min_interval_until_byte_cap() {
+        let cfg = CoalescerConfig {
+            min_interval: Duration::from_millis(4),
+            max_latency: Duration::from_millis(8),
+            max_batch_bytes: 1024,
+        };
+        let mut coalescer = FrameCoalescer::new(cfg);
+
+        // Even on the very first chunk or after waiting > min_interval, `push_until_full`
+        // must keep draining until `max_batch_bytes` is reached.
+        let mut drained_chunks = 0usize;
+        for _ in 0..100 {
+            drained_chunks += 1;
+            if coalescer.push_until_full(&[b'x'; 64]) {
+                break;
+            }
+        }
+        assert_eq!(drained_chunks, 16);
+        assert_eq!(coalescer.pending_bytes(), 1024);
+        assert!(coalescer.is_batch_full());
     }
 }

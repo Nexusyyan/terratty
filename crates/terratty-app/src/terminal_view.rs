@@ -6,7 +6,7 @@ use std::panic::Location;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -31,7 +31,8 @@ use terratty_pty::{
 };
 use terratty_ssh::{SessionEvent, SshSession, SshShellEvent, SshShellWriter};
 use terratty_term::{
-    CursorKind, DEFAULT_SCROLLBACK_LINES, FrameCoalescer, KeyInput, Modifiers as TermModifiers,
+    CursorKind, DEFAULT_ENGINE_FEED_CHUNK_BYTES, DEFAULT_SCROLLBACK_LINES,
+    DEFAULT_UI_FRAME_INTERVAL_MS, KeyInput, Modifiers as TermModifiers,
     MouseButton as TermMouseButton, MouseEventKind, MouseInput, RenderCursor, RenderSnapshot,
     SearchHighlight, SelectionMode, TerminalEngine, WarmTermPalette, encode_key, encode_mouse,
     encode_paste,
@@ -94,6 +95,456 @@ pub enum TerminalSessionKind {
 
 const SSH_WRITE_HIGH_WATER_CHUNKS: usize = 256;
 const SSH_WRITE_HIGH_WATER_BYTES: usize = 256 * 1024;
+const LOCAL_WRITE_CHUNK_BYTES: usize = 4 * 1024;
+const SSH_PASTE_CHUNK_BYTES: usize = 16 * 1024;
+const ENGINE_FEED_BATCH_BYTES: usize = DEFAULT_ENGINE_FEED_CHUNK_BYTES;
+const UI_FRAME_INTERVAL: Duration = Duration::from_millis(DEFAULT_UI_FRAME_INTERVAL_MS);
+const SEARCH_SYNC_INTERVAL: Duration = Duration::from_millis(150);
+
+struct LocalWriteQueueState {
+    writes: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+struct LocalWriteQueueInner {
+    state: Mutex<LocalWriteQueueState>,
+    wake: Condvar,
+}
+
+/// Ordered non-blocking writer queue for local and elevated PTY backends.
+///
+/// Large pastes are split into 4 KiB slices and written on a dedicated worker thread
+/// so the GPUI UI thread never blocks on a full OS PTY / ConPTY input pipe and cannot
+/// deadlock against terminal output draining.
+#[derive(Clone)]
+struct LocalWriteQueue {
+    inner: Arc<LocalWriteQueueInner>,
+}
+
+impl LocalWriteQueue {
+    fn spawn_for_sink<F>(mut sink: F) -> Self
+    where
+        F: FnMut(&[u8]) -> Result<(), String> + Send + 'static,
+    {
+        let inner = Arc::new(LocalWriteQueueInner {
+            state: Mutex::new(LocalWriteQueueState {
+                writes: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let worker_inner = Arc::clone(&inner);
+        let run_worker = move || {
+            loop {
+                let next_chunk = {
+                    let mut guard = match worker_inner.state.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while guard.writes.is_empty() && !guard.closed {
+                        guard = match worker_inner.wake.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.closed {
+                        break;
+                    }
+                    guard.writes.pop_front()
+                };
+
+                let Some(chunk) = next_chunk else {
+                    continue;
+                };
+                if let Err(err) = sink(&chunk) {
+                    let is_closed = worker_inner.state.lock().map(|g| g.closed).unwrap_or(true);
+                    if !is_closed {
+                        tracing::warn!(error = %err, "failed to write to pty");
+                    }
+                    break;
+                }
+            }
+        };
+
+        let spawn_res = std::thread::Builder::new()
+            .name("terratty-pty-writer".to_string())
+            .stack_size(256 * 1024)
+            .spawn(run_worker);
+        if let Err(err) = spawn_res {
+            tracing::warn!(error = %err, "failed to spawn pty writer thread");
+        }
+
+        Self { inner }
+    }
+
+    fn enqueue_write(&self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return false;
+        };
+        if guard.closed {
+            return false;
+        }
+        for chunk in data.chunks(LOCAL_WRITE_CHUNK_BYTES) {
+            guard.writes.push_back(chunk.to_vec());
+        }
+        drop(guard);
+        self.inner.wake.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.inner.state.lock() {
+            guard.closed = true;
+            guard.writes.clear();
+        }
+        self.inner.wake.notify_all();
+    }
+}
+
+enum OutputStreamItem {
+    Bytes(Vec<u8>),
+    Disconnected(String),
+}
+
+enum UiStreamSignal {
+    FrameReady,
+    SshConnected {
+        session: SshSession,
+        writer: SshWriteQueue,
+    },
+    Disconnected(String),
+}
+
+struct UiWakeBridge {
+    tx: mpsc::Sender<UiStreamSignal>,
+    frame_pending: AtomicBool,
+    clipboards: Mutex<Vec<String>>,
+}
+
+impl UiWakeBridge {
+    fn new(tx: mpsc::Sender<UiStreamSignal>) -> Arc<Self> {
+        Arc::new(Self {
+            tx,
+            frame_pending: AtomicBool::new(false),
+            clipboards: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn notify_frame(&self, new_clipboards: Vec<String>) {
+        if !new_clipboards.is_empty()
+            && let Ok(mut clips) = self.clipboards.lock()
+        {
+            clips.extend(new_clipboards);
+        }
+        if !self.frame_pending.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.try_send(UiStreamSignal::FrameReady);
+        }
+    }
+
+    fn take_frame_updates(&self) -> Vec<String> {
+        self.frame_pending.store(false, Ordering::Release);
+        self.clipboards
+            .lock()
+            .map(|mut clips| std::mem::take(&mut *clips))
+            .unwrap_or_default()
+    }
+
+    async fn notify_ssh_connected(&self, session: SshSession, writer: SshWriteQueue) -> bool {
+        self.tx
+            .send(UiStreamSignal::SshConnected { session, writer })
+            .await
+            .is_ok()
+    }
+
+    async fn notify_disconnected(&self, reason: String) {
+        let _ = self.tx.send(UiStreamSignal::Disconnected(reason)).await;
+    }
+}
+
+/// Shared background output pump state that feeds coalesced byte batches into
+/// `TerminalEngine` off the UI thread and throttles GPUI repaints to ~60 Hz
+/// while keeping idle-to-active keystroke echo at zero artificial delay.
+struct OutputPumpState {
+    batch: Vec<u8>,
+    ui_dirty: bool,
+    last_ui_notify: Option<tokio::time::Instant>,
+    search_pending: bool,
+    last_search_sync: tokio::time::Instant,
+    first_batch_seen: bool,
+    frame_interval: Duration,
+    search_interval: Duration,
+}
+
+impl OutputPumpState {
+    fn new(frame_interval: Duration, search_interval: Duration) -> Self {
+        Self {
+            batch: Vec::with_capacity(8192),
+            ui_dirty: false,
+            last_ui_notify: None,
+            search_pending: false,
+            last_search_sync: tokio::time::Instant::now(),
+            first_batch_seen: false,
+            frame_interval,
+            search_interval,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        let ui_deadline = if self.ui_dirty {
+            Some(
+                self.last_ui_notify
+                    .map_or_else(tokio::time::Instant::now, |t| t + self.frame_interval),
+            )
+        } else {
+            None
+        };
+        let search_deadline = if self.search_pending {
+            Some(self.last_search_sync + self.search_interval)
+        } else {
+            None
+        };
+        match (ui_deadline, search_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.batch.extend_from_slice(bytes);
+    }
+
+    fn batch_full(&self) -> bool {
+        self.batch.len() >= ENGINE_FEED_BATCH_BYTES
+    }
+
+    fn has_pending_bytes(&self) -> bool {
+        !self.batch.is_empty()
+    }
+
+    fn flush_batch<F, R>(
+        &mut self,
+        engine: &Arc<Mutex<TerminalEngine>>,
+        ui: &UiWakeBridge,
+        force_ui: bool,
+        mut on_pty_replies: F,
+        on_first_batch: R,
+    ) -> Option<String>
+    where
+        F: FnMut(Vec<Vec<u8>>) -> Option<String>,
+        R: FnOnce(),
+    {
+        if self.batch.is_empty() {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let (pty_writes, clipboards) = {
+            if let Ok(mut eng) = engine.lock() {
+                let search_dirty = eng.feed_bytes_deferred_search(&self.batch);
+                if search_dirty {
+                    self.search_pending = true;
+                }
+                if self.search_pending
+                    && (force_ui
+                        || now.saturating_duration_since(self.last_search_sync)
+                            >= self.search_interval)
+                {
+                    eng.sync_search_if_dirty();
+                    self.search_pending = false;
+                    self.last_search_sync = now;
+                }
+                (eng.drain_pty_writes(), eng.drain_clipboard_stores())
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
+
+        self.batch.clear();
+        if self.batch.capacity() > ENGINE_FEED_BATCH_BYTES * 2 {
+            self.batch.shrink_to(ENGINE_FEED_BATCH_BYTES);
+        }
+
+        let disconnect_err = if pty_writes.is_empty() {
+            None
+        } else {
+            on_pty_replies(pty_writes)
+        };
+
+        if !self.first_batch_seen {
+            self.first_batch_seen = true;
+            if disconnect_err.is_none() {
+                on_first_batch();
+            }
+        }
+
+        self.ui_dirty = true;
+        let has_clips = !clipboards.is_empty();
+        let frame_due = force_ui
+            || has_clips
+            || disconnect_err.is_some()
+            || self
+                .last_ui_notify
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.frame_interval);
+        if frame_due {
+            ui.notify_frame(clipboards);
+            self.ui_dirty = false;
+            self.last_ui_notify = Some(now);
+        }
+        disconnect_err
+    }
+
+    fn flush_due_timers(&mut self, engine: &Arc<Mutex<TerminalEngine>>, ui: &UiWakeBridge) {
+        let now = tokio::time::Instant::now();
+        if self.search_pending
+            && now.saturating_duration_since(self.last_search_sync) >= self.search_interval
+        {
+            if let Ok(mut eng) = engine.lock()
+                && eng.sync_search_if_dirty()
+            {
+                self.ui_dirty = true;
+            }
+            self.search_pending = false;
+            self.last_search_sync = now;
+        }
+        if self.ui_dirty
+            && self
+                .last_ui_notify
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.frame_interval)
+        {
+            ui.notify_frame(Vec::new());
+            self.ui_dirty = false;
+            self.last_ui_notify = Some(now);
+        }
+    }
+
+    fn finalize_before_disconnect(
+        &mut self,
+        engine: &Arc<Mutex<TerminalEngine>>,
+        ui: &UiWakeBridge,
+    ) {
+        if self.search_pending {
+            if let Ok(mut eng) = engine.lock()
+                && eng.sync_search_if_dirty()
+            {
+                self.ui_dirty = true;
+            }
+            self.search_pending = false;
+        }
+        if self.ui_dirty {
+            ui.notify_frame(Vec::new());
+            self.ui_dirty = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutputPumpConfig {
+    default_eof_reason: &'static str,
+    frame_interval: Duration,
+    search_interval: Duration,
+}
+
+async fn run_terminal_output_pump<E, Map, Replies>(
+    mut rx: mpsc::Receiver<E>,
+    mut map_event: Map,
+    engine: Arc<Mutex<TerminalEngine>>,
+    closed: Arc<AtomicBool>,
+    ui: Arc<UiWakeBridge>,
+    config: OutputPumpConfig,
+    mut on_pty_replies: Replies,
+) where
+    Map: FnMut(E) -> OutputStreamItem,
+    Replies: FnMut(Vec<Vec<u8>>) -> Option<String>,
+{
+    let mut pump = OutputPumpState::new(config.frame_interval, config.search_interval);
+    let mut disconnect_reason: Option<String> = None;
+
+    loop {
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+
+        if let Some(deadline) = pump.next_deadline() {
+            tokio::select! {
+                biased;
+                ev = rx.recv() => match ev {
+                    Some(event) => match map_event(event) {
+                        OutputStreamItem::Bytes(bytes) => pump.push_bytes(&bytes),
+                        OutputStreamItem::Disconnected(reason) => disconnect_reason = Some(reason),
+                    },
+                    None => disconnect_reason = Some(config.default_eof_reason.to_string()),
+                },
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        } else {
+            match rx.recv().await {
+                Some(event) => match map_event(event) {
+                    OutputStreamItem::Bytes(bytes) => pump.push_bytes(&bytes),
+                    OutputStreamItem::Disconnected(reason) => disconnect_reason = Some(reason),
+                },
+                None => disconnect_reason = Some(config.default_eof_reason.to_string()),
+            }
+        }
+
+        if disconnect_reason.is_none() && pump.has_pending_bytes() {
+            while !pump.batch_full() {
+                match rx.try_recv() {
+                    Ok(event) => match map_event(event) {
+                        OutputStreamItem::Bytes(bytes) => pump.push_bytes(&bytes),
+                        OutputStreamItem::Disconnected(reason) => {
+                            disconnect_reason = Some(reason);
+                            break;
+                        }
+                    },
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnect_reason = Some(config.default_eof_reason.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let hit_batch_cap = pump.batch_full();
+        if pump.has_pending_bytes()
+            && let Some(err) = pump.flush_batch(
+                &engine,
+                &ui,
+                disconnect_reason.is_some(),
+                &mut on_pty_replies,
+                || {},
+            )
+        {
+            disconnect_reason.get_or_insert(err);
+        }
+
+        pump.flush_due_timers(&engine, &ui);
+
+        if let Some(reason) = disconnect_reason {
+            pump.finalize_before_disconnect(&engine, &ui);
+            if !closed.load(Ordering::Acquire) {
+                ui.notify_disconnected(reason).await;
+            }
+            break;
+        }
+        if hit_batch_cap {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+fn map_pty_event(event: PtyEvent, default_exit: &str) -> OutputStreamItem {
+    match event {
+        PtyEvent::Output(bytes) => OutputStreamItem::Bytes(bytes),
+        PtyEvent::Exit(code) => OutputStreamItem::Disconnected(match code {
+            Some(c) => format!("Process exited (status {c})"),
+            None => default_exit.to_string(),
+        }),
+        PtyEvent::Error(err) => OutputStreamItem::Disconnected(format!("PTY error: {err}")),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SshWriteError {
@@ -392,21 +843,17 @@ impl SshWriteQueue {
     }
 }
 
-enum SshBridgeEvent {
-    Connected {
-        session: SshSession,
-        writer: SshWriteQueue,
-    },
-    Banner(String),
-    Data(Vec<u8>),
-    Disconnected(String),
-}
-
 /// Active transport backing a `TerminalView`.
 enum TerminalBackend {
-    Local(Arc<LocalPty>),
+    Local {
+        pty: Arc<LocalPty>,
+        writer: LocalWriteQueue,
+    },
     #[cfg(target_os = "windows")]
-    ElevatedLocal(Arc<ElevatedPty>),
+    ElevatedLocal {
+        pty: Arc<ElevatedPty>,
+        writer: LocalWriteQueue,
+    },
     Connecting,
     Ssh {
         _session: SshSession,
@@ -455,6 +902,7 @@ pub struct TerminalView {
     cell_metrics: Rc<Cell<CellMetrics>>,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     snapshot_cache: Rc<RefCell<RenderSnapshot>>,
+    render_cache: Rc<RefCell<TerminalRenderCache>>,
     selection_dragging: bool,
     closed: Arc<AtomicBool>,
     exited_banner: Option<String>,
@@ -467,6 +915,7 @@ pub struct TerminalView {
     show_ssh_progress: bool,
     has_ever_connected: bool,
     ssh_connect_abort: Option<tokio::task::AbortHandle>,
+    reader_abort: Option<tokio::task::AbortHandle>,
     _reader_task: Option<Task<()>>,
     _progress_task: Option<Task<()>>,
     _blink_task: Option<Task<()>>,
@@ -530,9 +979,14 @@ impl TerminalView {
     }
 
     pub fn cancel_ssh_connect(&mut self, cx: &mut Context<Self>) {
+        self.closed.store(true, Ordering::Release);
         if let Some(abort) = self.ssh_connect_abort.take() {
             abort.abort();
         }
+        if let Some(abort) = self.reader_abort.take() {
+            abort.abort();
+        }
+        self._reader_task = None;
         if let Some(id) = self.ssh_attempt_id {
             self.app_state.read(cx).ssh_progress.cancel_attempt(id);
         }
@@ -556,7 +1010,7 @@ impl TerminalView {
         if let Some(cwd) = live_osc {
             return Some(cwd);
         }
-        if let TerminalBackend::Local(ref pty) = self.backend
+        if let TerminalBackend::Local { ref pty, .. } = self.backend
             && let Some(path) = pty.current_working_dir()
         {
             return Some(path.to_string_lossy().into_owned());
@@ -624,9 +1078,9 @@ impl TerminalView {
     pub fn status_summary(&self) -> (String, (usize, usize), bool) {
         let dims = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
         let is_live = match &self.backend {
-            TerminalBackend::Local(_) | TerminalBackend::Ssh { .. } => true,
+            TerminalBackend::Local { .. } | TerminalBackend::Ssh { .. } => true,
             #[cfg(target_os = "windows")]
-            TerminalBackend::ElevatedLocal(_) => true,
+            TerminalBackend::ElevatedLocal { .. } => true,
             TerminalBackend::Connecting | TerminalBackend::Disconnected => false,
         };
         let label = match &self.kind {
@@ -747,6 +1201,7 @@ impl TerminalView {
             snapshot_cache: Rc::new(RefCell::new(
                 RenderSnapshot::empty(WarmTermPalette::light()),
             )),
+            render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -759,6 +1214,7 @@ impl TerminalView {
             show_ssh_progress: false,
             has_ever_connected: true,
             ssh_connect_abort: None,
+            reader_abort: None,
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
@@ -845,6 +1301,7 @@ impl TerminalView {
             snapshot_cache: Rc::new(RefCell::new(
                 RenderSnapshot::empty(WarmTermPalette::light()),
             )),
+            render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -857,6 +1314,7 @@ impl TerminalView {
             show_ssh_progress: false,
             has_ever_connected: true,
             ssh_connect_abort: None,
+            reader_abort: None,
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
@@ -950,6 +1408,7 @@ impl TerminalView {
             snapshot_cache: Rc::new(RefCell::new(
                 RenderSnapshot::empty(WarmTermPalette::light()),
             )),
+            render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -962,6 +1421,7 @@ impl TerminalView {
             show_ssh_progress: true,
             has_ever_connected: false,
             ssh_connect_abort: None,
+            reader_abort: None,
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
@@ -1020,6 +1480,7 @@ impl TerminalView {
             snapshot_cache: Rc::new(RefCell::new(
                 RenderSnapshot::empty(WarmTermPalette::light()),
             )),
+            render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
@@ -1032,6 +1493,7 @@ impl TerminalView {
             show_ssh_progress: true,
             has_ever_connected: false,
             ssh_connect_abort: None,
+            reader_abort: None,
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
@@ -1084,37 +1546,74 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Write raw bytes to the active PTY/SSH backend.
+    fn shutdown_backend(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(abort) = self.ssh_connect_abort.take() {
+            abort.abort();
+        }
+        if let Some(abort) = self.reader_abort.take() {
+            abort.abort();
+        }
+        self._reader_task = None;
+        self._progress_task = None;
+        let old_backend = std::mem::replace(&mut self.backend, TerminalBackend::Disconnected);
+        match old_backend {
+            TerminalBackend::Local { pty, writer } => {
+                writer.close();
+                let _ = pty.kill();
+            }
+            #[cfg(target_os = "windows")]
+            TerminalBackend::ElevatedLocal { pty, writer } => {
+                writer.close();
+                let _ = pty.kill();
+            }
+            TerminalBackend::Ssh { writer, .. } => {
+                writer.request_close();
+            }
+            TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
+        }
+    }
+
+    /// Write raw bytes to the active PTY/SSH backend without blocking the UI thread.
     pub fn write_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if bytes.is_empty() {
             return;
         }
         match &self.backend {
-            TerminalBackend::Local(pty) => {
-                if let Err(err) = pty.write(bytes) {
-                    tracing::warn!(error = %err, "failed to write to local pty");
+            TerminalBackend::Local { writer, .. } => {
+                if !writer.enqueue_write(bytes) {
+                    tracing::warn!("failed to enqueue write to local pty (writer closed)");
                 }
             }
             #[cfg(target_os = "windows")]
-            TerminalBackend::ElevatedLocal(pty) => {
-                if let Err(err) = pty.write(bytes) {
-                    tracing::warn!(error = %err, "failed to write to elevated pty");
+            TerminalBackend::ElevatedLocal { writer, .. } => {
+                if !writer.enqueue_write(bytes) {
+                    tracing::warn!("failed to enqueue write to elevated pty (writer closed)");
                 }
             }
-            TerminalBackend::Ssh { writer, .. } => match writer.enqueue_write(bytes.to_vec()) {
-                Ok(status) => {
-                    if status.backpressured {
-                        tracing::debug!(
-                            queued_chunks = status.queued_chunks,
-                            queued_bytes = status.queued_bytes,
-                            "ssh write queue under backpressure; preserving ordered input"
-                        );
+            TerminalBackend::Ssh { writer, .. } => {
+                let mut backpressured_status = None;
+                for chunk in bytes.chunks(SSH_PASTE_CHUNK_BYTES) {
+                    match writer.enqueue_write(chunk.to_vec()) {
+                        Ok(status) => {
+                            if status.backpressured {
+                                backpressured_status = Some(status);
+                            }
+                        }
+                        Err(SshWriteError::Disconnected(reason)) => {
+                            self.handle_ssh_write_disconnect(reason, cx);
+                            return;
+                        }
                     }
                 }
-                Err(SshWriteError::Disconnected(reason)) => {
-                    self.handle_ssh_write_disconnect(reason, cx);
+                if let Some(status) = backpressured_status {
+                    tracing::debug!(
+                        queued_chunks = status.queued_chunks,
+                        queued_bytes = status.queued_bytes,
+                        "ssh write queue under backpressure; preserving ordered input"
+                    );
                 }
-            },
+            }
             TerminalBackend::Connecting => {}
             TerminalBackend::Disconnected => {
                 if self.exited_banner.is_none() {
@@ -1154,6 +1653,9 @@ impl TerminalView {
 
     /// Reconnect local PTY or SSH session while preserving the existing scrollback buffer.
     pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shutdown_backend();
+        self._blink_task = None;
+        self.render_cache.borrow_mut().last_grid_size = (0, 0);
         self.exited_banner = None;
         match &self.kind {
             TerminalSessionKind::Local { elevated, .. } => {
@@ -1191,9 +1693,10 @@ impl TerminalView {
                 }
             };
 
+            self.shutdown_backend();
             self.backend = TerminalBackend::Connecting;
             self.exited_banner = None;
-            self.closed.store(false, Ordering::Release);
+            self.closed = Arc::new(AtomicBool::new(false));
 
             if let Ok(mut eng) = self.engine.lock() {
                 eng.feed_bytes(b"\x1b[33mRequesting Administrator privileges (UAC)...\x1b[0m\r\n");
@@ -1230,7 +1733,7 @@ impl TerminalView {
                     return;
                 }
 
-                let (pty, mut pty_rx) = match spawn_res {
+                let (pty, pty_rx) = match spawn_res {
                     Ok((pty, pty_rx)) => (Arc::new(pty), pty_rx),
                     Err(err) => {
                         let reason = err.to_string();
@@ -1243,14 +1746,57 @@ impl TerminalView {
                     }
                 };
 
+                let pty_for_writer = Arc::clone(&pty);
+                let writer = LocalWriteQueue::spawn_for_sink(move |chunk| {
+                    pty_for_writer.write(chunk).map_err(|err| err.to_string())
+                });
+
+                let (ui_tx, mut ui_rx) = mpsc::channel::<UiStreamSignal>(16);
+                let ui_bridge = UiWakeBridge::new(ui_tx);
+                let writer_for_replies = writer.clone();
+                let engine_for_pump = Arc::clone(&engine);
+                let closed_for_pump = Arc::clone(&closed);
+                let ui_for_pump = Arc::clone(&ui_bridge);
+
+                let pump_handle = SharedRuntime::global().spawn(async move {
+                    run_terminal_output_pump(
+                        pty_rx,
+                        |ev| map_pty_event(ev, "Process exited"),
+                        engine_for_pump,
+                        closed_for_pump,
+                        ui_for_pump,
+                        OutputPumpConfig {
+                            default_eof_reason: "Admin shell session ended",
+                            frame_interval: UI_FRAME_INTERVAL,
+                            search_interval: SEARCH_SYNC_INTERVAL,
+                        },
+                        move |replies| {
+                            for reply in replies {
+                                let _ = writer_for_replies.enqueue_write(&reply);
+                            }
+                            None
+                        },
+                    )
+                    .await;
+                });
+                let mut pump_abort = Some(pump_handle.abort_handle());
+
                 let ok = this
                     .update(cx, |view, cx| {
-                        view.backend = TerminalBackend::ElevatedLocal(Arc::clone(&pty));
+                        view.backend = TerminalBackend::ElevatedLocal {
+                            pty: Arc::clone(&pty),
+                            writer: writer.clone(),
+                        };
+                        view.reader_abort = pump_abort.take();
                         view.exited_banner = None;
                         cx.notify();
                     })
                     .is_ok();
                 if !ok {
+                    if let Some(abort) = pump_abort {
+                        abort.abort();
+                    }
+                    writer.close();
                     let _ = pty.kill();
                     return;
                 }
@@ -1259,107 +1805,38 @@ impl TerminalView {
                 let (c, r) = engine.lock().map(|e| e.size()).unwrap_or((80, 24));
                 let _ = pty.resize(c as u16, r as u16);
 
-                let mut coalescer = FrameCoalescer::default();
-                let mut exited_reason: Option<String> = None;
-
-                loop {
+                while let Some(signal) = ui_rx.recv().await {
                     if closed.load(Ordering::Acquire) {
                         break;
                     }
-
-                    let mut disconnected = false;
-                    if coalescer.is_empty() {
-                        match pty_rx.recv().await {
-                            Some(PtyEvent::Output(bytes)) => {
-                                let _ = coalescer.push(&bytes);
-                            }
-                            Some(PtyEvent::Exit(code)) => {
-                                exited_reason = Some(match code {
-                                    Some(c) => format!("Process exited (status {c})"),
-                                    None => "Process exited".to_string(),
-                                });
-                                disconnected = true;
-                            }
-                            Some(PtyEvent::Error(err)) => {
-                                exited_reason = Some(format!("PTY error: {err}"));
-                                disconnected = true;
-                            }
-                            None => {
-                                disconnected = true;
-                            }
-                        }
-                    }
-
-                    if !disconnected {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(4))
-                            .await;
-                        loop {
-                            match pty_rx.try_recv() {
-                                Ok(PtyEvent::Output(bytes)) => {
-                                    if coalescer.push(&bytes) {
-                                        break;
+                    match signal {
+                        UiStreamSignal::FrameReady => {
+                            let clipboards = ui_bridge.take_frame_updates();
+                            let keep_going = this
+                                .update(cx, |view, cx| {
+                                    for clip in clipboards {
+                                        crate::clipboard::write_text(clip, cx);
                                     }
-                                }
-                                Ok(PtyEvent::Exit(code)) => {
-                                    exited_reason = Some(match code {
-                                        Some(c) => format!("Process exited (status {c})"),
-                                        None => "Process exited".to_string(),
-                                    });
-                                    disconnected = true;
-                                    break;
-                                }
-                                Ok(PtyEvent::Error(err)) => {
-                                    exited_reason = Some(format!("PTY error: {err}"));
-                                    disconnected = true;
-                                    break;
-                                }
-                                Err(mpsc::error::TryRecvError::Empty) => break,
-                                Err(mpsc::error::TryRecvError::Disconnected) => {
-                                    disconnected = true;
-                                    break;
-                                }
+                                    if view.active {
+                                        cx.notify();
+                                    }
+                                })
+                                .is_ok();
+                            if !keep_going {
+                                break;
                             }
                         }
-                    }
-
-                    if let Some(batch) = coalescer.take_batch(true) {
-                        let (pty_writes, clipboards) = {
-                            if let Ok(mut eng) = engine.lock() {
-                                eng.feed_bytes(&batch);
-                                (eng.drain_pty_writes(), eng.drain_clipboard_stores())
-                            } else {
-                                (Vec::new(), Vec::new())
-                            }
-                        };
-                        for reply in pty_writes {
-                            let _ = pty.write(&reply);
-                        }
-
-                        let keep_going = this
-                            .update(cx, |view, cx| {
-                                for clip in clipboards {
-                                    crate::clipboard::write_text(clip, cx);
-                                }
-                                if view.active {
-                                    cx.notify();
-                                }
-                            })
-                            .is_ok();
-                        if !keep_going {
+                        UiStreamSignal::SshConnected { .. } => {}
+                        UiStreamSignal::Disconnected(reason) => {
+                            writer.close();
+                            let _ = this.update(cx, |view, cx| {
+                                view.reader_abort = None;
+                                view.exited_banner = Some(reason);
+                                view.backend = TerminalBackend::Disconnected;
+                                cx.notify();
+                            });
                             break;
                         }
-                    }
-
-                    if disconnected {
-                        let reason = exited_reason
-                            .unwrap_or_else(|| "Admin shell session ended".to_string());
-                        let _ = this.update(cx, |view, cx| {
-                            view.exited_banner = Some(reason);
-                            view.backend = TerminalBackend::Disconnected;
-                            cx.notify();
-                        });
-                        break;
                     }
                 }
             });
@@ -1436,122 +1913,88 @@ impl TerminalView {
     fn attach_local_pty_reader(
         &mut self,
         pty: LocalPty,
-        mut rx: mpsc::Receiver<PtyEvent>,
+        rx: mpsc::Receiver<PtyEvent>,
         cx: &mut Context<Self>,
     ) {
+        self.shutdown_backend();
         let pty = Arc::new(pty);
-        self.backend = TerminalBackend::Local(Arc::clone(&pty));
+        let pty_for_writer = Arc::clone(&pty);
+        let writer = LocalWriteQueue::spawn_for_sink(move |chunk| {
+            pty_for_writer.write(chunk).map_err(|err| err.to_string())
+        });
+        self.backend = TerminalBackend::Local {
+            pty: Arc::clone(&pty),
+            writer: writer.clone(),
+        };
         self.exited_banner = None;
-        self.closed.store(false, Ordering::Release);
+        self.closed = Arc::new(AtomicBool::new(false));
 
         let engine = Arc::clone(&self.engine);
         let closed = Arc::clone(&self.closed);
-        let pty_for_replies = Arc::clone(&pty);
+        let (ui_tx, mut ui_rx) = mpsc::channel::<UiStreamSignal>(16);
+        let ui_bridge = UiWakeBridge::new(ui_tx);
 
-        // Event-driven reader awaiting `tokio::sync::mpsc::Receiver::recv()` directly
-        // (zero idle wakeups) with 4ms-8ms `FrameCoalescer` burst batching.
+        // Background Tokio pump parses coalesced PTY batches off the UI thread and wakes GPUI
+        // at most once per 16ms during bursts (zero idle wakeups, zero delay on idle keystrokes).
+        let writer_for_replies = writer.clone();
+        let closed_for_pump = Arc::clone(&closed);
+        let ui_for_pump = Arc::clone(&ui_bridge);
+        let pump_handle = SharedRuntime::global().spawn(async move {
+            run_terminal_output_pump(
+                rx,
+                |ev| map_pty_event(ev, "Process exited"),
+                engine,
+                closed_for_pump,
+                ui_for_pump,
+                OutputPumpConfig {
+                    default_eof_reason: "Shell session ended",
+                    frame_interval: UI_FRAME_INTERVAL,
+                    search_interval: SEARCH_SYNC_INTERVAL,
+                },
+                move |replies| {
+                    for reply in replies {
+                        let _ = writer_for_replies.enqueue_write(&reply);
+                    }
+                    None
+                },
+            )
+            .await;
+        });
+        self.reader_abort = Some(pump_handle.abort_handle());
+
         let task = cx.spawn(async move |this, cx| {
-            let mut coalescer = FrameCoalescer::default();
-            let mut exited_reason: Option<String> = None;
-
-            loop {
+            while let Some(signal) = ui_rx.recv().await {
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
-
-                let mut disconnected = false;
-                if coalescer.is_empty() {
-                    match rx.recv().await {
-                        Some(PtyEvent::Output(bytes)) => {
-                            let _ = coalescer.push(&bytes);
-                        }
-                        Some(PtyEvent::Exit(code)) => {
-                            exited_reason = Some(match code {
-                                Some(c) => format!("Process exited (status {c})"),
-                                None => "Process exited".to_string(),
-                            });
-                            disconnected = true;
-                        }
-                        Some(PtyEvent::Error(err)) => {
-                            exited_reason = Some(format!("PTY error: {err}"));
-                            disconnected = true;
-                        }
-                        None => {
-                            disconnected = true;
-                        }
-                    }
-                }
-
-                if !disconnected {
-                    // Short 4ms coalescing window for rapid bursts before flushing frame.
-                    cx.background_executor()
-                        .timer(Duration::from_millis(4))
-                        .await;
-                    loop {
-                        match rx.try_recv() {
-                            Ok(PtyEvent::Output(bytes)) => {
-                                if coalescer.push(&bytes) {
-                                    break;
+                match signal {
+                    UiStreamSignal::FrameReady => {
+                        let clipboards = ui_bridge.take_frame_updates();
+                        let keep_going = this
+                            .update(cx, |view, cx| {
+                                for clip in clipboards {
+                                    crate::clipboard::write_text(clip, cx);
                                 }
-                            }
-                            Ok(PtyEvent::Exit(code)) => {
-                                exited_reason = Some(match code {
-                                    Some(c) => format!("Process exited (status {c})"),
-                                    None => "Process exited".to_string(),
-                                });
-                                disconnected = true;
-                                break;
-                            }
-                            Ok(PtyEvent::Error(err)) => {
-                                exited_reason = Some(format!("PTY error: {err}"));
-                                disconnected = true;
-                                break;
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                disconnected = true;
-                                break;
-                            }
+                                if view.active {
+                                    cx.notify();
+                                }
+                            })
+                            .is_ok();
+                        if !keep_going {
+                            break;
                         }
                     }
-                }
-
-                if let Some(batch) = coalescer.take_batch(true) {
-                    let (pty_writes, clipboards) = {
-                        if let Ok(mut eng) = engine.lock() {
-                            eng.feed_bytes(&batch);
-                            (eng.drain_pty_writes(), eng.drain_clipboard_stores())
-                        } else {
-                            (Vec::new(), Vec::new())
-                        }
-                    };
-                    for reply in pty_writes {
-                        let _ = pty_for_replies.write(&reply);
-                    }
-
-                    let keep_going = this
-                        .update(cx, |view, cx| {
-                            for clip in clipboards {
-                                crate::clipboard::write_text(clip, cx);
-                            }
-                            if view.active {
-                                cx.notify();
-                            }
-                        })
-                        .is_ok();
-                    if !keep_going {
+                    UiStreamSignal::SshConnected { .. } => {}
+                    UiStreamSignal::Disconnected(reason) => {
+                        writer.close();
+                        let _ = this.update(cx, |view, cx| {
+                            view.reader_abort = None;
+                            view.exited_banner = Some(reason);
+                            view.backend = TerminalBackend::Disconnected;
+                            cx.notify();
+                        });
                         break;
                     }
-                }
-
-                if disconnected {
-                    let reason = exited_reason.unwrap_or_else(|| "Shell session ended".to_string());
-                    let _ = this.update(cx, |view, cx| {
-                        view.exited_banner = Some(reason);
-                        view.backend = TerminalBackend::Disconnected;
-                        cx.notify();
-                    });
-                    break;
                 }
             }
         });
@@ -1566,17 +2009,10 @@ impl TerminalView {
         let host_id = host.id;
         let (cols, rows) = self.engine.lock().map(|e| e.size()).unwrap_or((80, 24));
 
-        if let Some(abort) = self.ssh_connect_abort.take() {
-            abort.abort();
-        }
-        // Close any previous SSH writer channel cleanly without dropping scrollback.
-        if let TerminalBackend::Ssh { writer, .. } = &self.backend {
-            writer.request_close();
-        }
-
+        self.shutdown_backend();
         self.backend = TerminalBackend::Connecting;
         self.exited_banner = None;
-        self.closed.store(false, Ordering::Release);
+        self.closed = Arc::new(AtomicBool::new(false));
 
         let (existing_session, ssh_progress) = {
             let st = self.app_state.read(cx);
@@ -1648,9 +2084,16 @@ impl TerminalView {
             }
         }));
 
-        let (bridge_tx, mut bridge_rx) = mpsc::channel::<SshBridgeEvent>(128);
+        let (ui_tx, mut ui_rx) = mpsc::channel::<UiStreamSignal>(16);
+        let ui_bridge = UiWakeBridge::new(ui_tx);
         let closed_for_rt = Arc::clone(&self.closed);
         let progress_for_rt = ssh_progress.clone();
+        let engine_for_rt = Arc::clone(&self.engine);
+        let ui_for_rt = Arc::clone(&ui_bridge);
+        let mut pending_ssh_cd = self
+            .pending_ssh_restore_cwd
+            .take()
+            .and_then(|cwd| build_posix_ssh_cd_command(&cwd));
 
         let connect_handle = SharedRuntime::global().spawn(async move {
             let session = match existing_session {
@@ -1660,7 +2103,7 @@ impl TerminalView {
                     Err(err) => {
                         let reason = format!("SSH connection failed: {err}");
                         progress_for_rt.mark_failed(attempt_id, reason.clone());
-                        let _ = bridge_tx.send(SshBridgeEvent::Disconnected(reason)).await;
+                        ui_for_rt.notify_disconnected(reason).await;
                         return;
                     }
                 },
@@ -1682,7 +2125,7 @@ impl TerminalView {
                 Err(err) => {
                     let reason = format!("Failed to open remote shell: {err}");
                     progress_for_rt.mark_failed(attempt_id, reason.clone());
-                    let _ = bridge_tx.send(SshBridgeEvent::Disconnected(reason)).await;
+                    ui_for_rt.notify_disconnected(reason).await;
                     return;
                 }
             };
@@ -1695,297 +2138,344 @@ impl TerminalView {
 
             let (writer, mut shell_rx) = shell.split();
             let write_queue = SshWriteQueue::new();
-            let bridge_tx_for_writer = bridge_tx.clone();
+            let (writer_err_tx, mut writer_err_rx) = tokio::sync::oneshot::channel::<String>();
             write_queue
                 .clone()
                 .spawn_writer_task(writer, move |reason| {
-                    tokio::spawn(async move {
-                        let _ = bridge_tx_for_writer
-                            .send(SshBridgeEvent::Disconnected(reason))
-                            .await;
-                    });
+                    let _ = writer_err_tx.send(reason);
                 });
 
             let mut session_events = session.subscribe_events();
-            if bridge_tx
-                .send(SshBridgeEvent::Connected {
-                    session,
-                    writer: write_queue.clone(),
-                })
+            if !ui_for_rt
+                .notify_ssh_connected(session, write_queue.clone())
                 .await
-                .is_err()
             {
                 write_queue.request_close();
                 return;
             }
+
+            // Sync current viewport size immediately after shell attach.
+            let (c, r) = engine_for_rt.lock().map(|e| e.size()).unwrap_or((80, 24));
+            let _ = write_queue.enqueue_resize(c as u32, r as u32);
+
+            let mut pump = OutputPumpState::new(UI_FRAME_INTERVAL, SEARCH_SYNC_INTERVAL);
+            let mut disconnect_reason: Option<String> = None;
 
             loop {
                 if closed_for_rt.load(Ordering::Acquire) {
                     write_queue.request_close();
                     break;
                 }
-                tokio::select! {
-                    shell_ev = shell_rx.recv() => {
-                        match shell_ev {
-                            Some(SshShellEvent::Data(bytes))
-                            | Some(SshShellEvent::ExtendedData { data: bytes, .. }) => {
-                                if bridge_tx.send(SshBridgeEvent::Data(bytes)).await.is_err() {
-                                    write_queue.request_close();
-                                    break;
+
+                let next_deadline = pump.next_deadline();
+                if let Some(deadline) = next_deadline {
+                    tokio::select! {
+                        biased;
+                        shell_ev = shell_rx.recv() => {
+                            match shell_ev {
+                                Some(SshShellEvent::Data(bytes))
+                                | Some(SshShellEvent::ExtendedData { data: bytes, .. }) => {
+                                    pump.push_bytes(&bytes);
+                                }
+                                Some(SshShellEvent::ExitStatus(code)) => {
+                                    let msg = format!("Remote shell exited (status {code})");
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                                Some(SshShellEvent::ExitSignal { signal, message, .. }) => {
+                                    let msg = if message.is_empty() {
+                                        format!("Remote shell killed by {signal}")
+                                    } else {
+                                        format!("Remote shell killed by {signal}: {message}")
+                                    };
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                                Some(SshShellEvent::Eof) => {}
+                                Some(SshShellEvent::Closed) | None => {
+                                    let msg = "Remote SSH channel closed".to_string();
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
                                 }
                             }
-                            Some(SshShellEvent::ExitStatus(code)) => {
+                        }
+                        sess_ev = session_events.recv() => {
+                            match sess_ev {
+                                Ok(SessionEvent::Banner(text)) => {
+                                    let formatted = text.replace('\n', "\r\n");
+                                    pump.push_bytes(formatted.as_bytes());
+                                }
+                                Ok(SessionEvent::Disconnected { reason }) => {
+                                    let msg = format!("SSH disconnected: {reason}");
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    let msg = "SSH session closed".to_string();
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                            }
+                        }
+                        err = &mut writer_err_rx => {
+                            let msg = err.unwrap_or_else(|_| "Remote SSH channel closed".to_string());
+                            write_queue.mark_disconnected(msg.clone());
+                            disconnect_reason = Some(msg);
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {}
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        shell_ev = shell_rx.recv() => {
+                            match shell_ev {
+                                Some(SshShellEvent::Data(bytes))
+                                | Some(SshShellEvent::ExtendedData { data: bytes, .. }) => {
+                                    pump.push_bytes(&bytes);
+                                }
+                                Some(SshShellEvent::ExitStatus(code)) => {
+                                    let msg = format!("Remote shell exited (status {code})");
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                                Some(SshShellEvent::ExitSignal { signal, message, .. }) => {
+                                    let msg = if message.is_empty() {
+                                        format!("Remote shell killed by {signal}")
+                                    } else {
+                                        format!("Remote shell killed by {signal}: {message}")
+                                    };
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                                Some(SshShellEvent::Eof) => {}
+                                Some(SshShellEvent::Closed) | None => {
+                                    let msg = "Remote SSH channel closed".to_string();
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                            }
+                        }
+                        sess_ev = session_events.recv() => {
+                            match sess_ev {
+                                Ok(SessionEvent::Banner(text)) => {
+                                    let formatted = text.replace('\n', "\r\n");
+                                    pump.push_bytes(formatted.as_bytes());
+                                }
+                                Ok(SessionEvent::Disconnected { reason }) => {
+                                    let msg = format!("SSH disconnected: {reason}");
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    let msg = "SSH session closed".to_string();
+                                    write_queue.mark_disconnected(msg.clone());
+                                    disconnect_reason = Some(msg);
+                                }
+                            }
+                        }
+                        err = &mut writer_err_rx => {
+                            let msg = err.unwrap_or_else(|_| "Remote SSH channel closed".to_string());
+                            write_queue.mark_disconnected(msg.clone());
+                            disconnect_reason = Some(msg);
+                        }
+                    }
+                }
+
+                if disconnect_reason.is_none() && pump.has_pending_bytes() {
+                    while !pump.batch_full() {
+                        match shell_rx.try_recv() {
+                            Ok(SshShellEvent::Data(bytes))
+                            | Ok(SshShellEvent::ExtendedData { data: bytes, .. }) => {
+                                pump.push_bytes(&bytes);
+                            }
+                            Ok(SshShellEvent::ExitStatus(code)) => {
                                 let msg = format!("Remote shell exited (status {code})");
                                 write_queue.mark_disconnected(msg.clone());
-                                let _ = bridge_tx
-                                    .send(SshBridgeEvent::Disconnected(msg))
-                                    .await;
+                                disconnect_reason = Some(msg);
                                 break;
                             }
-                            Some(SshShellEvent::ExitSignal { signal, message, .. }) => {
+                            Ok(SshShellEvent::ExitSignal {
+                                signal, message, ..
+                            }) => {
                                 let msg = if message.is_empty() {
                                     format!("Remote shell killed by {signal}")
                                 } else {
                                     format!("Remote shell killed by {signal}: {message}")
                                 };
                                 write_queue.mark_disconnected(msg.clone());
-                                let _ = bridge_tx.send(SshBridgeEvent::Disconnected(msg)).await;
+                                disconnect_reason = Some(msg);
                                 break;
                             }
-                            Some(SshShellEvent::Eof) => {}
-                            Some(SshShellEvent::Closed) | None => {
+                            Ok(SshShellEvent::Eof) => {}
+                            Ok(SshShellEvent::Closed) => {
                                 let msg = "Remote SSH channel closed".to_string();
                                 write_queue.mark_disconnected(msg.clone());
-                                let _ = bridge_tx
-                                    .send(SshBridgeEvent::Disconnected(msg))
-                                    .await;
+                                disconnect_reason = Some(msg);
                                 break;
                             }
-                        }
-                    }
-                    sess_ev = session_events.recv() => {
-                        match sess_ev {
-                            Ok(SessionEvent::Banner(text)) => {
-                                let _ = bridge_tx.send(SshBridgeEvent::Banner(text)).await;
-                            }
-                            Ok(SessionEvent::Disconnected { reason }) => {
-                                let msg = format!("SSH disconnected: {reason}");
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                let msg = "Remote SSH channel closed".to_string();
                                 write_queue.mark_disconnected(msg.clone());
-                                let _ = bridge_tx
-                                    .send(SshBridgeEvent::Disconnected(msg))
-                                    .await;
-                                break;
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                write_queue.mark_disconnected("SSH session closed".to_string());
+                                disconnect_reason = Some(msg);
                                 break;
                             }
                         }
                     }
+                }
+
+                let hit_batch_cap = pump.batch_full();
+                if pump.has_pending_bytes() {
+                    let writer_for_replies = write_queue.clone();
+                    let writer_for_cd = write_queue.clone();
+                    let closed_for_cd = Arc::clone(&closed_for_rt);
+                    if let Some(err) = pump.flush_batch(
+                        &engine_for_rt,
+                        &ui_for_rt,
+                        disconnect_reason.is_some(),
+                        |replies| {
+                            for reply in replies {
+                                if let Err(SshWriteError::Disconnected(reason)) =
+                                    writer_for_replies.enqueue_write(reply)
+                                {
+                                    return Some(reason);
+                                }
+                            }
+                            None
+                        },
+                        || {
+                            if let Some(cd_cmd) = pending_ssh_cd.take() {
+                                // Wait briefly for initial login prompt burst to settle, then
+                                // restore the remembered POSIX working directory cleanly once.
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(220)).await;
+                                    if !closed_for_cd.load(Ordering::Acquire) {
+                                        let _ = writer_for_cd.enqueue_write(cd_cmd.into_bytes());
+                                    }
+                                });
+                            }
+                        },
+                    ) {
+                        disconnect_reason.get_or_insert(err);
+                    }
+                }
+
+                pump.flush_due_timers(&engine_for_rt, &ui_for_rt);
+
+                if let Some(reason) = disconnect_reason {
+                    pump.finalize_before_disconnect(&engine_for_rt, &ui_for_rt);
+                    if !closed_for_rt.load(Ordering::Acquire) {
+                        ui_for_rt.notify_disconnected(reason).await;
+                    }
+                    break;
+                }
+                if hit_batch_cap {
+                    tokio::task::yield_now().await;
                 }
             }
         });
 
         let abort_for_view = connect_handle.abort_handle();
+        let abort_for_reader = connect_handle.abort_handle();
         let abort_for_store = connect_handle.abort_handle();
         self.ssh_connect_abort = Some(abort_for_view);
+        self.reader_abort = Some(abort_for_reader);
         ssh_progress.register_cancel_hook(attempt_id, Arc::new(move || abort_for_store.abort()));
 
-        let engine = Arc::clone(&self.engine);
         let closed = Arc::clone(&self.closed);
         let app_state = self.app_state.clone();
-        let mut pending_ssh_cd = self
-            .pending_ssh_restore_cwd
-            .take()
-            .and_then(|cwd| build_posix_ssh_cd_command(&cwd));
 
         let task = cx.spawn(async move |this, cx| {
-            let mut coalescer = FrameCoalescer::default();
-            let mut active_writer: Option<SshWriteQueue> = None;
-
-            loop {
+            let mut explicit_disconnect = false;
+            while let Some(signal) = ui_rx.recv().await {
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
-
-                let mut disconnect_reason: Option<String> = None;
-
-                if coalescer.is_empty() {
-                    match bridge_rx.recv().await {
-                        Some(SshBridgeEvent::Connected { session, writer }) => {
-                            active_writer = Some(writer.clone());
-                            let ok = this
-                                .update(cx, |view, cx| {
-                                    view.backend = TerminalBackend::Ssh {
-                                        _session: session.clone(),
-                                        writer: writer.clone(),
-                                    };
-                                    view.exited_banner = None;
-                                    view.has_ever_connected = true;
-                                    view.show_ssh_progress = false;
-                                    view.ssh_connect_abort = None;
-                                    app_state.update(cx, |st, _| {
-                                        st.register_ssh_session(host_id, session);
-                                    });
-                                    cx.emit(TerminalViewEvent::Connected);
-                                    cx.notify();
-                                })
-                                .is_ok();
-                            if !ok {
-                                break;
-                            }
-                            // Sync current viewport size immediately after shell attach.
-                            let (c, r) = engine.lock().map(|e| e.size()).unwrap_or((80, 24));
-                            let _ = writer.enqueue_resize(c as u32, r as u32);
-                            continue;
-                        }
-                        Some(SshBridgeEvent::Banner(banner)) => {
-                            let formatted = banner.replace('\n', "\r\n");
-                            let _ = coalescer.push(formatted.as_bytes());
-                        }
-                        Some(SshBridgeEvent::Data(bytes)) => {
-                            let _ = coalescer.push(&bytes);
-                        }
-                        Some(SshBridgeEvent::Disconnected(reason)) => {
-                            disconnect_reason = Some(reason);
-                        }
-                        None => {
-                            let was_cancelled = ssh_progress
-                                .get(attempt_id)
-                                .is_some_and(|a| a.status == SshAttemptStatus::Cancelled);
-                            disconnect_reason = Some(if was_cancelled {
-                                "SSH connection cancelled".to_string()
-                            } else {
-                                "SSH session ended".to_string()
-                            });
-                        }
-                    }
-                }
-
-                if disconnect_reason.is_none() {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(4))
-                        .await;
-                    loop {
-                        match bridge_rx.try_recv() {
-                            Ok(SshBridgeEvent::Data(bytes)) => {
-                                if coalescer.push(&bytes) {
-                                    break;
-                                }
-                            }
-                            Ok(SshBridgeEvent::Banner(banner)) => {
-                                let formatted = banner.replace('\n', "\r\n");
-                                if coalescer.push(formatted.as_bytes()) {
-                                    break;
-                                }
-                            }
-                            Ok(SshBridgeEvent::Connected { session, writer }) => {
-                                active_writer = Some(writer.clone());
-                                let _ = this.update(cx, |view, cx| {
-                                    view.backend = TerminalBackend::Ssh {
-                                        _session: session.clone(),
-                                        writer,
-                                    };
-                                    view.exited_banner = None;
-                                    view.has_ever_connected = true;
-                                    view.show_ssh_progress = false;
-                                    view.ssh_connect_abort = None;
-                                    app_state.update(cx, |st, _| {
-                                        st.register_ssh_session(host_id, session);
-                                    });
-                                    cx.emit(TerminalViewEvent::Connected);
-                                    cx.notify();
+                match signal {
+                    UiStreamSignal::SshConnected { session, writer } => {
+                        let ok = this
+                            .update(cx, |view, cx| {
+                                view.backend = TerminalBackend::Ssh {
+                                    _session: session.clone(),
+                                    writer,
+                                };
+                                view.exited_banner = None;
+                                view.has_ever_connected = true;
+                                view.show_ssh_progress = false;
+                                view.ssh_connect_abort = None;
+                                app_state.update(cx, |st, _| {
+                                    st.register_ssh_session(host_id, session);
                                 });
-                            }
-                            Ok(SshBridgeEvent::Disconnected(reason)) => {
-                                disconnect_reason = Some(reason);
-                                break;
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                let was_cancelled = ssh_progress
-                                    .get(attempt_id)
-                                    .is_some_and(|a| a.status == SshAttemptStatus::Cancelled);
-                                disconnect_reason = Some(if was_cancelled {
-                                    "SSH connection cancelled".to_string()
-                                } else {
-                                    "SSH session ended".to_string()
-                                });
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(batch) = coalescer.take_batch(true) {
-                    let (pty_writes, clipboards) = {
-                        if let Ok(mut eng) = engine.lock() {
-                            eng.feed_bytes(&batch);
-                            (eng.drain_pty_writes(), eng.drain_clipboard_stores())
-                        } else {
-                            (Vec::new(), Vec::new())
-                        }
-                    };
-                    if let Some(ref writer) = active_writer {
-                        for reply in pty_writes {
-                            if let Err(SshWriteError::Disconnected(reason)) =
-                                writer.enqueue_write(reply)
-                            {
-                                disconnect_reason.get_or_insert(reason);
-                                break;
-                            }
-                        }
-                        if disconnect_reason.is_none()
-                            && let Some(cd_cmd) = pending_ssh_cd.take()
-                        {
-                            // Wait briefly for initial login prompt burst to settle, then restore
-                            // the remembered POSIX working directory cleanly once.
-                            let writer_for_cd = writer.clone();
-                            let closed_for_cd = Arc::clone(&closed);
-                            let bg = cx.background_executor().clone();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    bg.timer(Duration::from_millis(220)).await;
-                                    if !closed_for_cd.load(Ordering::Acquire) {
-                                        let _ = writer_for_cd.enqueue_write(cd_cmd.into_bytes());
-                                    }
-                                })
-                                .detach();
-                        }
-                    }
-
-                    let keep_going = this
-                        .update(cx, |view, cx| {
-                            for clip in clipboards {
-                                crate::clipboard::write_text(clip, cx);
-                            }
-                            if view.active {
+                                cx.emit(TerminalViewEvent::Connected);
                                 cx.notify();
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                    }
+                    UiStreamSignal::FrameReady => {
+                        let clipboards = ui_bridge.take_frame_updates();
+                        let keep_going = this
+                            .update(cx, |view, cx| {
+                                for clip in clipboards {
+                                    crate::clipboard::write_text(clip, cx);
+                                }
+                                if view.active {
+                                    cx.notify();
+                                }
+                            })
+                            .is_ok();
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    UiStreamSignal::Disconnected(reason) => {
+                        explicit_disconnect = true;
+                        let _ = this.update(cx, |view, cx| {
+                            view.ssh_connect_abort = None;
+                            view.reader_abort = None;
+                            view.exited_banner = Some(reason.clone());
+                            view.backend = TerminalBackend::Disconnected;
+                            if !view.has_ever_connected {
+                                view.show_ssh_progress = true;
                             }
-                        })
-                        .is_ok();
-                    if !keep_going {
+                            app_state.update(cx, |st, _| {
+                                st.remove_ssh_session_if_disconnected(host_id);
+                            });
+                            cx.emit(TerminalViewEvent::Disconnected);
+                            cx.notify();
+                        });
                         break;
                     }
                 }
+            }
 
-                if let Some(reason) = disconnect_reason {
-                    let _ = this.update(cx, |view, cx| {
-                        view.ssh_connect_abort = None;
-                        view.exited_banner = Some(reason.clone());
-                        view.backend = TerminalBackend::Disconnected;
-                        if !view.has_ever_connected {
-                            view.show_ssh_progress = true;
-                        }
-                        app_state.update(cx, |st, _| {
-                            st.remove_ssh_session_if_disconnected(host_id);
-                        });
-                        cx.emit(TerminalViewEvent::Disconnected);
-                        cx.notify();
+            if !explicit_disconnect && !closed.load(Ordering::Acquire) {
+                let was_cancelled = ssh_progress
+                    .get(attempt_id)
+                    .is_some_and(|a| a.status == SshAttemptStatus::Cancelled);
+                let reason = if was_cancelled {
+                    "SSH connection cancelled".to_string()
+                } else {
+                    "SSH session ended".to_string()
+                };
+                let _ = this.update(cx, |view, cx| {
+                    view.ssh_connect_abort = None;
+                    view.reader_abort = None;
+                    view.exited_banner = Some(reason);
+                    view.backend = TerminalBackend::Disconnected;
+                    if !view.has_ever_connected {
+                        view.show_ssh_progress = true;
+                    }
+                    app_state.update(cx, |st, _| {
+                        st.remove_ssh_session_if_disconnected(host_id);
                     });
-                    break;
-                }
+                    cx.emit(TerminalViewEvent::Disconnected);
+                    cx.notify();
+                });
             }
         });
         self._reader_task = Some(task);
@@ -2062,11 +2552,11 @@ impl TerminalView {
         };
         if changed {
             match &self.backend {
-                TerminalBackend::Local(pty) => {
+                TerminalBackend::Local { pty, .. } => {
                     let _ = pty.resize(cols as u16, rows as u16);
                 }
                 #[cfg(target_os = "windows")]
-                TerminalBackend::ElevatedLocal(pty) => {
+                TerminalBackend::ElevatedLocal { pty, .. } => {
                     let _ = pty.resize(cols as u16, rows as u16);
                 }
                 TerminalBackend::Ssh { writer, .. } => {
@@ -2584,23 +3074,7 @@ impl TerminalView {
 
 impl Drop for TerminalView {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        if let Some(abort) = self.ssh_connect_abort.take() {
-            abort.abort();
-        }
-        match &self.backend {
-            TerminalBackend::Local(pty) => {
-                let _ = pty.kill();
-            }
-            #[cfg(target_os = "windows")]
-            TerminalBackend::ElevatedLocal(pty) => {
-                let _ = pty.kill();
-            }
-            TerminalBackend::Ssh { writer, .. } => {
-                writer.request_close();
-            }
-            TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
-        }
+        self.shutdown_backend();
     }
 }
 
@@ -2637,30 +3111,13 @@ impl BasePanel for TerminalView {
             cx.notify();
         } else {
             self.snapshot_cache.borrow_mut().clear_and_shrink();
+            self.render_cache.borrow_mut().clear_and_shrink();
         }
     }
 
     fn on_removed(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.closed.store(true, Ordering::Release);
-        if let Some(abort) = self.ssh_connect_abort.take() {
-            abort.abort();
-        }
         self._blink_task = None;
-        self._progress_task = None;
-        self._reader_task = None;
-        match &self.backend {
-            TerminalBackend::Local(pty) => {
-                let _ = pty.kill();
-            }
-            #[cfg(target_os = "windows")]
-            TerminalBackend::ElevatedLocal(pty) => {
-                let _ = pty.kill();
-            }
-            TerminalBackend::Ssh { writer, .. } => {
-                writer.request_close();
-            }
-            TerminalBackend::Connecting | TerminalBackend::Disconnected => {}
-        }
+        self.shutdown_backend();
     }
 }
 
@@ -2842,6 +3299,7 @@ impl Render for TerminalView {
             view: view_entity,
             engine: Arc::clone(&self.engine),
             snapshot_cache: Rc::clone(&self.snapshot_cache),
+            render_cache: Rc::clone(&self.render_cache),
             focus_handle: self.focus_handle.clone(),
             active: self.active,
             is_focused,
@@ -3009,10 +3467,68 @@ impl Render for TerminalView {
     }
 }
 
+#[derive(Clone)]
 struct PreparedRow {
     row_index: usize,
-    bg_quads: Vec<(usize, usize, Hsla)>,
-    shaped_runs: Vec<(f32, ShapedLine)>,
+    bg_quads: Rc<[(usize, usize, Hsla)]>,
+    shaped_runs: Rc<[(f32, ShapedLine)]>,
+}
+
+#[derive(Clone)]
+struct CachedRowVisual {
+    bg_quads: Rc<[(usize, usize, Hsla)]>,
+    shaped_runs: Rc<[(f32, ShapedLine)]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct RenderMetricsKey {
+    font_family: SharedString,
+    font_size_bits: u32,
+    scale_bits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct RowCacheStyleKey {
+    font_family: SharedString,
+    font_size_bits: u32,
+    cell_width_bits: u32,
+    scale_bits: u32,
+}
+
+/// Per-pane GPU text shaping & layout cache that eliminates redundant shaping on
+/// unchanged frames (e.g. cursor blink), reuses shaped rows across terminal scrolling
+/// via `RenderRow::content_hash`, and clears cleanly when the pane is hidden.
+#[derive(Default)]
+struct TerminalRenderCache {
+    metrics_key: Option<RenderMetricsKey>,
+    cell_metrics: CellMetrics,
+    last_grid_size: (usize, usize),
+    row_style_key: Option<RowCacheStyleKey>,
+    last_palette: Option<WarmTermPalette>,
+    last_generation: u64,
+    last_cursor: Option<RenderCursor>,
+    last_prepared_rows: Vec<PreparedRow>,
+    prev_rows_by_hash: HashMap<u128, CachedRowVisual>,
+}
+
+impl TerminalRenderCache {
+    fn clear_and_shrink(&mut self) {
+        self.last_generation = 0;
+        self.last_cursor = None;
+        self.last_palette = None;
+        self.row_style_key = None;
+        self.last_prepared_rows.clear();
+        self.last_prepared_rows.shrink_to_fit();
+        self.prev_rows_by_hash.clear();
+        self.prev_rows_by_hash.shrink_to_fit();
+    }
+
+    fn invalidate_rows(&mut self) {
+        self.last_generation = 0;
+        self.last_cursor = None;
+        self.last_prepared_rows.clear();
+        self.prev_rows_by_hash.clear();
+    }
 }
 
 struct TerminalPrepaintState {
@@ -3030,6 +3546,7 @@ struct TerminalElement {
     view: Entity<TerminalView>,
     engine: Arc<Mutex<TerminalEngine>>,
     snapshot_cache: Rc<RefCell<RenderSnapshot>>,
+    render_cache: Rc<RefCell<TerminalRenderCache>>,
     focus_handle: FocusHandle,
     active: bool,
     is_focused: bool,
@@ -3096,197 +3613,229 @@ impl Element for TerminalElement {
         }
 
         let font_px = px(self.font_size);
-        let base_font = resolve_mono_font(
-            &self.font_family,
-            &self.font_fallbacks,
-            FontWeight::NORMAL,
-            FontStyle::Normal,
-        );
-        let sample_str = "0000000000";
-        let sample_run = TextRun {
-            len: sample_str.len(),
-            font: base_font.clone(),
-            color: rgb_hsla(self.term_palette.foreground),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        let scale_bits = window.scale_factor().to_bits();
+        let metrics_key = RenderMetricsKey {
+            font_family: self.font_family.clone(),
+            font_size_bits: self.font_size.to_bits(),
+            scale_bits,
         };
-        let shaped_sample = window.text_system().shape_line(
-            SharedString::from(sample_str),
-            font_px,
-            &[sample_run],
-            None,
-        );
-        let cell_width = (f32::from(shaped_sample.width) / 10.0).max(self.font_size * 0.54);
-        let cell_height = (self.font_size * 1.42).round().max(14.0);
-        self.cell_metrics.set(CellMetrics {
-            width: cell_width,
-            height: cell_height,
-        });
+
+        let mut base_font_opt: Option<Font> = None;
+        let metrics = {
+            let mut cache = self.render_cache.borrow_mut();
+            if cache.metrics_key.as_ref() == Some(&metrics_key) {
+                cache.cell_metrics
+            } else {
+                let base_font = resolve_mono_font(
+                    &self.font_family,
+                    &self.font_fallbacks,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                );
+                let sample_str = "0000000000";
+                let sample_run = TextRun {
+                    len: sample_str.len(),
+                    font: base_font.clone(),
+                    color: rgb_hsla(self.term_palette.foreground),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_sample = window.text_system().shape_line(
+                    SharedString::from(sample_str),
+                    font_px,
+                    &[sample_run],
+                    None,
+                );
+                let measured = CellMetrics {
+                    width: (f32::from(shaped_sample.width) / 10.0).max(self.font_size * 0.54),
+                    height: (self.font_size * 1.42).round().max(14.0),
+                };
+                cache.metrics_key = Some(metrics_key);
+                cache.cell_metrics = measured;
+                base_font_opt = Some(base_font);
+                measured
+            }
+        };
+        let cell_width = metrics.width;
+        let cell_height = metrics.height;
+        self.cell_metrics.set(metrics);
 
         let inner_w = (f32::from(bounds.size.width) - PADDING_X * 2.0).max(cell_width * 2.0);
         let inner_h = (f32::from(bounds.size.height) - PADDING_Y * 2.0).max(cell_height);
         let cols = ((inner_w / cell_width).floor() as usize).max(terratty_term::MIN_COLS);
         let rows = ((inner_h / cell_height).floor() as usize).max(terratty_term::MIN_ROWS);
 
-        self.view.update(cx, |view, cx| {
-            view.sync_resize(cols, rows, cx);
-        });
+        let needs_resize = self.render_cache.borrow().last_grid_size != (cols, rows);
+        if needs_resize {
+            self.view.update(cx, |view, cx| {
+                view.sync_resize(cols, rows, cx);
+            });
+            self.render_cache.borrow_mut().last_grid_size = (cols, rows);
+        }
 
-        let mut snap = self.snapshot_cache.borrow_mut();
-        let has_snapshot = if let Ok(eng) = self.engine.lock() {
-            eng.render_snapshot_into(&self.term_palette, &mut snap);
-            true
-        } else {
-            false
+        let style_key = RowCacheStyleKey {
+            font_family: self.font_family.clone(),
+            font_size_bits: self.font_size.to_bits(),
+            cell_width_bits: cell_width.to_bits(),
+            scale_bits,
         };
 
-        let mut prepared_rows = Vec::new();
-        let cursor = if has_snapshot {
-            prepared_rows.reserve(snap.lines.len());
-            for row in &snap.lines {
-                let mut bg_quads = Vec::new();
-                let mut shaped_runs = Vec::new();
+        let mut cache = self.render_cache.borrow_mut();
+        let style_or_palette_changed = cache.row_style_key.as_ref() != Some(&style_key)
+            || cache.last_palette.as_ref() != Some(&self.term_palette);
+        if style_or_palette_changed {
+            cache.invalidate_rows();
+            cache.row_style_key = Some(style_key);
+            cache.last_palette = Some(self.term_palette.clone());
+        }
 
-                for run in &row.runs {
-                    let effective_bg = if run.selected {
-                        Some(rgba_hsla(self.term_palette.selection_bg))
-                    } else {
-                        match run.search_highlight {
-                            SearchHighlight::ActiveMatch => {
-                                Some(rgba_hsla(self.term_palette.search_active_bg))
-                            }
-                            SearchHighlight::Match => {
-                                Some(rgba_hsla(self.term_palette.search_match_bg))
-                            }
-                            SearchHighlight::None => {
-                                if run.bg != self.term_palette.background {
-                                    Some(rgb_hsla(run.bg))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    };
+        let mut snap = self.snapshot_cache.borrow_mut();
+        enum FrameFetch {
+            ReuseCached,
+            SnapshotUpdated(u64),
+            Unavailable,
+        }
 
-                    if let Some(bg_hsla) = effective_bg {
-                        bg_quads.push((run.start_col, run.col_span, bg_hsla));
-                    }
+        let fetch = if let Ok(eng) = self.engine.lock() {
+            let generation = eng.content_generation();
+            if !style_or_palette_changed
+                && generation == cache.last_generation
+                && !cache.last_prepared_rows.is_empty()
+            {
+                FrameFetch::ReuseCached
+            } else {
+                eng.render_snapshot_into(&self.term_palette, &mut snap);
+                FrameFetch::SnapshotUpdated(generation)
+            }
+        } else {
+            FrameFetch::Unavailable
+        };
 
-                    // Skip shaping pure whitespace runs that have no text decorations.
-                    if run.text.bytes().all(|b| b == b' ')
-                        && !run.flags.is_underline()
-                        && !run.flags.is_strikeout()
+        let (prepared_rows, cursor) = match fetch {
+            FrameFetch::ReuseCached => (cache.last_prepared_rows.clone(), cache.last_cursor),
+            FrameFetch::Unavailable => (Vec::new(), None),
+            FrameFetch::SnapshotUpdated(generation) => {
+                // Build all 4 weight/style variants once per updated frame instead of per run/cell.
+                let normal_font = base_font_opt.take().unwrap_or_else(|| {
+                    resolve_mono_font(
+                        &self.font_family,
+                        &self.font_fallbacks,
+                        FontWeight::NORMAL,
+                        FontStyle::Normal,
+                    )
+                });
+                let font_variants: [Font; 4] = [
+                    normal_font,
+                    resolve_mono_font(
+                        &self.font_family,
+                        &self.font_fallbacks,
+                        FontWeight::SEMIBOLD,
+                        FontStyle::Normal,
+                    ),
+                    resolve_mono_font(
+                        &self.font_family,
+                        &self.font_fallbacks,
+                        FontWeight::NORMAL,
+                        FontStyle::Italic,
+                    ),
+                    resolve_mono_font(
+                        &self.font_family,
+                        &self.font_fallbacks,
+                        FontWeight::SEMIBOLD,
+                        FontStyle::Italic,
+                    ),
+                ];
+
+                let mut prepared_rows = Vec::with_capacity(snap.lines.len());
+                let mut next_rows_by_hash: HashMap<u128, CachedRowVisual> =
+                    HashMap::with_capacity(snap.lines.len());
+                // Deduplicate repeated single-char non-ASCII glyphs (box drawing, CJK, symbols)
+                // within the same frame to slash per-cell CoreText/DirectWrite shaping calls.
+                let mut non_ascii_glyph_cache: HashMap<(char, u8, u32, bool), (f32, ShapedLine)> =
+                    HashMap::new();
+
+                for row in &snap.lines {
+                    if let Some(reused) = next_rows_by_hash
+                        .get(&row.content_hash)
+                        .or_else(|| cache.prev_rows_by_hash.get(&row.content_hash))
+                        .cloned()
                     {
+                        prepared_rows.push(PreparedRow {
+                            row_index: row.row,
+                            bg_quads: Rc::clone(&reused.bg_quads),
+                            shaped_runs: Rc::clone(&reused.shaped_runs),
+                        });
+                        next_rows_by_hash.entry(row.content_hash).or_insert(reused);
                         continue;
                     }
 
-                    let weight = if run.flags.is_bold() {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    };
-                    let style = if run.flags.is_italic() {
-                        FontStyle::Italic
-                    } else {
-                        FontStyle::Normal
-                    };
-                    let fg_hsla = rgb_hsla(run.fg);
-                    let underline = if run.flags.is_underline() || run.flags.has_hyperlink() {
-                        Some(UnderlineStyle {
-                            thickness: px(1.0),
-                            color: Some(fg_hsla),
-                            wavy: (run.flags.bits() & terratty_term::CellStyleFlags::UNDERCURL)
-                                != 0,
-                        })
-                    } else {
-                        None
-                    };
-                    let strikethrough = if run.flags.is_strikeout() {
-                        Some(StrikethroughStyle {
-                            thickness: px(1.0),
-                            color: Some(fg_hsla),
-                        })
-                    } else {
-                        None
-                    };
+                    let mut bg_quads = Vec::new();
+                    let mut shaped_runs = Vec::new();
 
-                    let run_font =
-                        resolve_mono_font(&self.font_family, &self.font_fallbacks, weight, style);
-                    if run.text.is_ascii() {
-                        let text_run = TextRun {
-                            len: run.text.len(),
-                            font: run_font,
-                            color: fg_hsla,
-                            background_color: None,
-                            underline,
-                            strikethrough,
+                    for run in &row.runs {
+                        let effective_bg = if run.selected {
+                            Some(rgba_hsla(self.term_palette.selection_bg))
+                        } else {
+                            match run.search_highlight {
+                                SearchHighlight::ActiveMatch => {
+                                    Some(rgba_hsla(self.term_palette.search_active_bg))
+                                }
+                                SearchHighlight::Match => {
+                                    Some(rgba_hsla(self.term_palette.search_match_bg))
+                                }
+                                SearchHighlight::None => {
+                                    if run.bg != self.term_palette.background {
+                                        Some(rgb_hsla(run.bg))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
                         };
-                        let shaped = window.text_system().shape_line(
-                            SharedString::from(run.text.clone()),
-                            font_px,
-                            &[text_run],
-                            None,
-                        );
-                        shaped_runs.push(((run.start_col as f32) * cell_width, shaped));
-                    } else {
-                        // Lock non-ASCII and double-width CJK glyphs onto exact terminal grid
-                        // columns so fallback font advance deltas never drift subsequent runs
-                        // or desync cursor/selection coordinates.
-                        let end_col = (run.start_col + run.col_span).min(row.cells.len());
-                        let mut ascii_buf = String::new();
-                        let mut ascii_start_col: Option<usize> = None;
 
-                        for cell in &row.cells[run.start_col..end_col] {
-                            if cell.flags.is_wide_spacer() {
-                                continue;
-                            }
-                            let is_plain_ascii = cell.c.is_ascii()
-                                && cell.zerowidth.is_none()
-                                && !cell.flags.is_wide();
-                            if is_plain_ascii {
-                                if ascii_start_col.is_none() {
-                                    ascii_start_col = Some(cell.col);
-                                }
-                                ascii_buf.push(cell.c);
-                                continue;
-                            }
+                        if let Some(bg_hsla) = effective_bg {
+                            bg_quads.push((run.start_col, run.col_span, bg_hsla));
+                        }
 
-                            if let Some(start_c) = ascii_start_col.take() {
-                                if !ascii_buf.bytes().all(|b| b == b' ')
-                                    || underline.is_some()
-                                    || strikethrough.is_some()
-                                {
-                                    let seg = std::mem::take(&mut ascii_buf);
-                                    let text_run = TextRun {
-                                        len: seg.len(),
-                                        font: run_font.clone(),
-                                        color: fg_hsla,
-                                        background_color: None,
-                                        underline,
-                                        strikethrough,
-                                    };
-                                    let shaped = window.text_system().shape_line(
-                                        SharedString::from(seg),
-                                        font_px,
-                                        &[text_run],
-                                        None,
-                                    );
-                                    shaped_runs.push(((start_c as f32) * cell_width, shaped));
-                                } else {
-                                    ascii_buf.clear();
-                                }
-                            }
+                        // Skip shaping pure whitespace runs that have no text decorations.
+                        if run.text.bytes().all(|b| b == b' ')
+                            && !run.flags.is_underline()
+                            && !run.flags.is_strikeout()
+                        {
+                            continue;
+                        }
 
-                            let mut grapheme = String::new();
-                            grapheme.push(cell.c);
-                            if let Some(ref extra) = cell.zerowidth {
-                                for &zw in extra {
-                                    grapheme.push(zw);
-                                }
-                            }
+                        let font_variant_idx = usize::from(run.flags.is_bold())
+                            | (usize::from(run.flags.is_italic()) << 1);
+                        let run_font = &font_variants[font_variant_idx];
+                        let fg_u32 = run.fg.to_u32();
+                        let fg_hsla = rgb_hsla(run.fg);
+                        let has_underline = run.flags.is_underline() || run.flags.has_hyperlink();
+                        let is_undercurl =
+                            (run.flags.bits() & terratty_term::CellStyleFlags::UNDERCURL) != 0;
+                        let has_strikeout = run.flags.is_strikeout();
+                        let underline = if has_underline {
+                            Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(fg_hsla),
+                                wavy: is_undercurl,
+                            })
+                        } else {
+                            None
+                        };
+                        let strikethrough = if has_strikeout {
+                            Some(StrikethroughStyle {
+                                thickness: px(1.0),
+                                color: Some(fg_hsla),
+                            })
+                        } else {
+                            None
+                        };
+
+                        if run.text.is_ascii() {
                             let text_run = TextRun {
-                                len: grapheme.len(),
+                                len: run.text.len(),
                                 font: run_font.clone(),
                                 color: fg_hsla,
                                 background_color: None,
@@ -3294,58 +3843,186 @@ impl Element for TerminalElement {
                                 strikethrough,
                             };
                             let shaped = window.text_system().shape_line(
-                                SharedString::from(grapheme),
+                                SharedString::from(run.text.clone()),
                                 font_px,
                                 &[text_run],
                                 None,
                             );
-                            let slot_w = if cell.flags.is_wide() {
-                                cell_width * 2.0
-                            } else {
-                                cell_width
-                            };
-                            let pad_x = ((slot_w - f32::from(shaped.width)) * 0.5).max(0.0);
-                            let x_off = (cell.col as f32) * cell_width + pad_x;
-                            shaped_runs.push((x_off, shaped));
-                        }
+                            shaped_runs.push(((run.start_col as f32) * cell_width, shaped));
+                        } else {
+                            // Lock non-ASCII and double-width CJK glyphs onto exact terminal grid
+                            // columns so fallback font advance deltas never drift subsequent runs
+                            // or desync cursor/selection coordinates.
+                            let style_bits: u8 = (font_variant_idx as u8)
+                                | (u8::from(has_underline) << 2)
+                                | (u8::from(is_undercurl) << 3)
+                                | (u8::from(has_strikeout) << 4);
+                            let end_col = (run.start_col + run.col_span).min(row.cells.len());
+                            let mut ascii_buf = String::new();
+                            let mut ascii_start_col: Option<usize> = None;
 
-                        if let Some(start_c) = ascii_start_col
-                            && (!ascii_buf.bytes().all(|b| b == b' ')
-                                || underline.is_some()
-                                || strikethrough.is_some())
-                        {
-                            let text_run = TextRun {
-                                len: ascii_buf.len(),
-                                font: run_font,
-                                color: fg_hsla,
-                                background_color: None,
-                                underline,
-                                strikethrough,
-                            };
-                            let shaped = window.text_system().shape_line(
-                                SharedString::from(ascii_buf),
-                                font_px,
-                                &[text_run],
-                                None,
-                            );
-                            shaped_runs.push(((start_c as f32) * cell_width, shaped));
+                            for cell in &row.cells[run.start_col..end_col] {
+                                if cell.flags.is_wide_spacer() {
+                                    continue;
+                                }
+                                let is_plain_ascii = cell.c.is_ascii()
+                                    && cell.zerowidth.is_none()
+                                    && !cell.flags.is_wide();
+                                if is_plain_ascii {
+                                    if ascii_start_col.is_none() {
+                                        ascii_start_col = Some(cell.col);
+                                    }
+                                    ascii_buf.push(cell.c);
+                                    continue;
+                                }
+
+                                if let Some(start_c) = ascii_start_col.take() {
+                                    if !ascii_buf.bytes().all(|b| b == b' ')
+                                        || underline.is_some()
+                                        || strikethrough.is_some()
+                                    {
+                                        let seg = std::mem::take(&mut ascii_buf);
+                                        let text_run = TextRun {
+                                            len: seg.len(),
+                                            font: run_font.clone(),
+                                            color: fg_hsla,
+                                            background_color: None,
+                                            underline,
+                                            strikethrough,
+                                        };
+                                        let shaped = window.text_system().shape_line(
+                                            SharedString::from(seg),
+                                            font_px,
+                                            &[text_run],
+                                            None,
+                                        );
+                                        shaped_runs.push(((start_c as f32) * cell_width, shaped));
+                                    } else {
+                                        ascii_buf.clear();
+                                    }
+                                }
+
+                                let is_wide = cell.flags.is_wide();
+                                let slot_w = if is_wide {
+                                    cell_width * 2.0
+                                } else {
+                                    cell_width
+                                };
+                                if cell.zerowidth.is_none() {
+                                    let glyph_key = (cell.c, style_bits, fg_u32, is_wide);
+                                    let (pad_x, shaped) =
+                                        if let Some(hit) = non_ascii_glyph_cache.get(&glyph_key) {
+                                            hit.clone()
+                                        } else {
+                                            let mut utf8_buf = [0u8; 4];
+                                            let ch_str = cell.c.encode_utf8(&mut utf8_buf);
+                                            let text_run = TextRun {
+                                                len: ch_str.len(),
+                                                font: run_font.clone(),
+                                                color: fg_hsla,
+                                                background_color: None,
+                                                underline,
+                                                strikethrough,
+                                            };
+                                            let shaped = window.text_system().shape_line(
+                                                SharedString::from(ch_str.to_string()),
+                                                font_px,
+                                                &[text_run],
+                                                None,
+                                            );
+                                            let pad_x =
+                                                ((slot_w - f32::from(shaped.width)) * 0.5).max(0.0);
+                                            non_ascii_glyph_cache
+                                                .insert(glyph_key, (pad_x, shaped.clone()));
+                                            (pad_x, shaped)
+                                        };
+                                    let x_off = (cell.col as f32) * cell_width + pad_x;
+                                    shaped_runs.push((x_off, shaped));
+                                } else {
+                                    let mut grapheme = String::new();
+                                    grapheme.push(cell.c);
+                                    if let Some(ref extra) = cell.zerowidth {
+                                        for &zw in extra {
+                                            grapheme.push(zw);
+                                        }
+                                    }
+                                    let text_run = TextRun {
+                                        len: grapheme.len(),
+                                        font: run_font.clone(),
+                                        color: fg_hsla,
+                                        background_color: None,
+                                        underline,
+                                        strikethrough,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        SharedString::from(grapheme),
+                                        font_px,
+                                        &[text_run],
+                                        None,
+                                    );
+                                    let pad_x = ((slot_w - f32::from(shaped.width)) * 0.5).max(0.0);
+                                    let x_off = (cell.col as f32) * cell_width + pad_x;
+                                    shaped_runs.push((x_off, shaped));
+                                }
+                            }
+
+                            if let Some(start_c) = ascii_start_col
+                                && (!ascii_buf.bytes().all(|b| b == b' ')
+                                    || underline.is_some()
+                                    || strikethrough.is_some())
+                            {
+                                let text_run = TextRun {
+                                    len: ascii_buf.len(),
+                                    font: run_font.clone(),
+                                    color: fg_hsla,
+                                    background_color: None,
+                                    underline,
+                                    strikethrough,
+                                };
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(ascii_buf),
+                                    font_px,
+                                    &[text_run],
+                                    None,
+                                );
+                                shaped_runs.push(((start_c as f32) * cell_width, shaped));
+                            }
                         }
                     }
+
+                    let cached_row = CachedRowVisual {
+                        bg_quads: Rc::from(bg_quads),
+                        shaped_runs: Rc::from(shaped_runs),
+                    };
+                    prepared_rows.push(PreparedRow {
+                        row_index: row.row,
+                        bg_quads: Rc::clone(&cached_row.bg_quads),
+                        shaped_runs: Rc::clone(&cached_row.shaped_runs),
+                    });
+                    next_rows_by_hash.insert(row.content_hash, cached_row);
                 }
 
-                prepared_rows.push(PreparedRow {
-                    row_index: row.row,
-                    bg_quads,
-                    shaped_runs,
-                });
+                let cursor = Some(snap.cursor);
+                cache.prev_rows_by_hash = next_rows_by_hash;
+                cache.last_generation = generation;
+                cache.last_cursor = cursor;
+                cache.last_prepared_rows = prepared_rows.clone();
+                base_font_opt = Some(font_variants[0].clone());
+                (prepared_rows, cursor)
             }
-            Some(snap.cursor)
-        } else {
-            None
         };
         drop(snap);
+        drop(cache);
 
         let marked_line = if !self.marked_text.is_empty() {
+            let base_font = base_font_opt.unwrap_or_else(|| {
+                resolve_mono_font(
+                    &self.font_family,
+                    &self.font_fallbacks,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                )
+            });
             let fg_hsla = rgb_hsla(self.term_palette.foreground);
             let run = TextRun {
                 len: self.marked_text.len(),
@@ -3411,7 +4088,7 @@ impl Element for TerminalElement {
         // 1. Paint per-run background, selection, and search highlight quads.
         for row in &prepaint.prepared_rows {
             let y = origin_y + (row.row_index as f32) * cell_h;
-            for &(start_col, col_span, bg) in &row.bg_quads {
+            for &(start_col, col_span, bg) in row.bg_quads.iter() {
                 let x = origin_x + (start_col as f32) * cell_w;
                 let w = (col_span as f32) * cell_w;
                 window.paint_quad(fill(
@@ -3469,7 +4146,7 @@ impl Element for TerminalElement {
         let line_height_px = px(cell_h);
         for row in &prepaint.prepared_rows {
             let y = origin_y + (row.row_index as f32) * cell_h;
-            for (x_offset, shaped) in &row.shaped_runs {
+            for (x_offset, shaped) in row.shaped_runs.iter() {
                 let x = origin_x + *x_offset;
                 let _ = shaped.paint(
                     point(px(x), px(y)),
@@ -4384,6 +5061,139 @@ mod tests {
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case("Menlo")),
             "expected Menlo in macOS available font families"
+        );
+    }
+
+    #[test]
+    fn local_write_queue_chunks_large_payload_in_order_without_blocking_caller() {
+        let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let chunk_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let rec_clone = Arc::clone(&received);
+        let sizes_clone = Arc::clone(&chunk_sizes);
+
+        let queue = LocalWriteQueue::spawn_for_sink(move |chunk| {
+            std::thread::sleep(Duration::from_millis(2));
+            sizes_clone.lock().unwrap().push(chunk.len());
+            rec_clone.lock().unwrap().extend_from_slice(chunk);
+            Ok(())
+        });
+
+        let payload: Vec<u8> = (0..(LOCAL_WRITE_CHUNK_BYTES * 8 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let enqueue_start = std::time::Instant::now();
+        assert!(queue.enqueue_write(&payload));
+        assert!(
+            enqueue_start.elapsed() < Duration::from_millis(50),
+            "enqueue_write must return immediately without blocking on slow PTY writes"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while received.lock().unwrap().len() < payload.len() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(*received.lock().unwrap(), payload);
+        let sizes = chunk_sizes.lock().unwrap().clone();
+        assert_eq!(sizes.len(), 9);
+        assert!(sizes.iter().all(|&sz| sz <= LOCAL_WRITE_CHUNK_BYTES));
+
+        queue.close();
+        assert!(!queue.enqueue_write(b"after-close"));
+    }
+
+    #[tokio::test]
+    async fn output_pump_drains_thousands_of_tiny_chunks_quickly_while_throttling_ui_frames() {
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(80, 24, 5_000)));
+        engine.lock().unwrap().search("chunk-3999");
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let (pty_tx, pty_rx) = mpsc::channel::<PtyEvent>(256);
+        let (ui_tx, mut ui_rx) = mpsc::channel::<UiStreamSignal>(16);
+        let ui_bridge = UiWakeBridge::new(ui_tx);
+
+        let pump_engine = Arc::clone(&engine);
+        let pump_closed = Arc::clone(&closed);
+        let pump_ui = Arc::clone(&ui_bridge);
+        let pump_handle = tokio::spawn(async move {
+            run_terminal_output_pump(
+                pty_rx,
+                |ev| map_pty_event(ev, "Process exited"),
+                pump_engine,
+                pump_closed,
+                pump_ui,
+                OutputPumpConfig {
+                    default_eof_reason: "Shell session ended",
+                    frame_interval: UI_FRAME_INTERVAL,
+                    search_interval: Duration::from_millis(40),
+                },
+                |_| None,
+            )
+            .await;
+        });
+
+        let ui_consumer = tokio::spawn(async move {
+            let mut frames = 0usize;
+            let mut disconnected = false;
+            while let Some(sig) = ui_rx.recv().await {
+                match sig {
+                    UiStreamSignal::FrameReady => {
+                        let _ = ui_bridge.take_frame_updates();
+                        frames += 1;
+                    }
+                    UiStreamSignal::SshConnected { .. } => {}
+                    UiStreamSignal::Disconnected(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            (frames, disconnected)
+        });
+
+        // Simulate a heavy paste echo storm: 4,000 tiny 16-byte chunks.
+        // Under the legacy 2-chunks-per-4ms bug this took >= 8,000ms (and >= 30s on Windows).
+        let started = std::time::Instant::now();
+        for i in 0..4_000usize {
+            let line = format!("chunk-{i:04}-payload\r\n").into_bytes();
+            pty_tx.send(PtyEvent::Output(line)).await.unwrap();
+        }
+        pty_tx.send(PtyEvent::Exit(Some(0))).await.unwrap();
+        drop(pty_tx);
+
+        pump_handle.await.unwrap();
+        let (frames, disconnected) = tokio::time::timeout(Duration::from_secs(5), ui_consumer)
+            .await
+            .expect("ui consumer finished promptly")
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(disconnected);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "4,000 tiny chunks took {elapsed:?}; pump must drain full batches instead of stalling"
+        );
+        assert!(
+            (1..=64).contains(&frames),
+            "expected UI notifications to coalesce tightly during burst, got {frames} frames"
+        );
+
+        let eng = engine.lock().unwrap();
+        let snap = eng.render_snapshot(&WarmTermPalette::dark());
+        let visible_text: String = snap
+            .lines
+            .iter()
+            .flat_map(|r| r.runs.iter().map(|run| run.text.as_str()))
+            .collect();
+        assert!(
+            visible_text.contains("chunk-3999-payload"),
+            "final pasted echo line must be rendered in terminal grid"
+        );
+        assert_eq!(
+            eng.search_matches().len(),
+            1,
+            "deferred search must sync cleanly before stream completion"
         );
     }
 }

@@ -20,10 +20,13 @@ pub use wsl::{
 };
 
 /// Default bounded output channel capacity (in read chunks) for backpressure.
-pub const DEFAULT_OUTPUT_CHANNEL_CAPACITY: usize = 64;
+pub const DEFAULT_OUTPUT_CHANNEL_CAPACITY: usize = 256;
 
 /// Default per-read chunk size in bytes.
 pub const DEFAULT_READ_CHUNK_SIZE: usize = 8192;
+
+/// Maximum bytes written per PTY `write_all` slice so large pastes check teardown promptly.
+const PTY_WRITE_SLICE_BYTES: usize = 4096;
 
 /// Unified error type for `terratty-pty`.
 #[derive(Debug, Error)]
@@ -234,7 +237,7 @@ impl LocalPty {
                             Err(mpsc::error::TrySendError::Closed(_)) => return false,
                             Err(mpsc::error::TrySendError::Full(unsent)) => {
                                 event = unsent;
-                                thread::sleep(std::time::Duration::from_millis(5));
+                                thread::sleep(std::time::Duration::from_millis(1));
                             }
                         }
                     }
@@ -296,8 +299,24 @@ impl LocalPty {
         }
         let mut guard = self.writer.lock().map_err(|_| PtyError::LockPoisoned)?;
         let writer = guard.as_mut().ok_or(PtyError::Closed)?;
-        writer.write_all(data)?;
+        for chunk in data.chunks(PTY_WRITE_SLICE_BYTES) {
+            if self.closed.load(Ordering::Acquire) {
+                guard.take();
+                return Err(PtyError::Closed);
+            }
+            if let Err(err) = writer.write_all(chunk) {
+                if self.closed.load(Ordering::Acquire) {
+                    guard.take();
+                    return Err(PtyError::Closed);
+                }
+                return Err(PtyError::Io(err));
+            }
+        }
         writer.flush()?;
+        if self.closed.load(Ordering::Acquire) {
+            guard.take();
+            return Err(PtyError::Closed);
+        }
         Ok(())
     }
 
@@ -414,8 +433,12 @@ impl LocalPty {
         self.closed.store(true, Ordering::Release);
 
         // Drop writer and master first to signal EOF/hangup on the PTY side immediately.
-        if let Ok(mut guard) = self.writer.lock() {
+        // Use `try_lock` on writer so a background writer currently blocked in kernel `write()`
+        // never stalls shutdown; terminating the child below closes the slave end and unblocks it.
+        let mut writer_dropped = false;
+        if let Ok(mut guard) = self.writer.try_lock() {
             guard.take();
+            writer_dropped = true;
         }
         if let Ok(mut master) = self.master.lock() {
             master.take();
@@ -443,6 +466,10 @@ impl LocalPty {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+        }
+
+        if !writer_dropped && let Ok(mut guard) = self.writer.try_lock() {
+            guard.take();
         }
     }
 }
@@ -576,6 +603,95 @@ mod tests {
                 || strip_ansi_csi(&after).contains("TT_PTY_AFTER_RESIZE_54321"),
             "expected post-resize marker, got: {after:?}"
         );
+
+        pty.kill().expect("kill pty");
+        assert!(!pty.is_alive());
+    }
+
+    #[test]
+    fn large_paste_write_and_echo_does_not_deadlock_or_drop_bytes() {
+        #[cfg(unix)]
+        let config = PtyConfig {
+            shell: Some("/bin/sh".to_string()),
+            cols: 120,
+            rows: 30,
+            ..PtyConfig::default()
+        };
+
+        #[cfg(windows)]
+        let config = PtyConfig {
+            shell: Some("cmd.exe".to_string()),
+            cols: 120,
+            rows: 30,
+            ..PtyConfig::default()
+        };
+
+        let (pty, mut rx) = LocalPty::spawn(config).expect("spawn shell for paste test");
+        let pty = Arc::new(pty);
+        let _ = collect_until_contains(&pty, &mut rx, "TT_INIT_WAIT", Duration::from_millis(200));
+
+        // Build a >24 KiB multi-line paste payload (exceeding macOS TTYHOG / Linux 4 KiB /
+        // Windows ConPTY pipe buffers) and write from a separate thread while draining output.
+        let mut payload = String::new();
+        #[cfg(unix)]
+        let mut expected_body_bytes = 0usize;
+        #[cfg(unix)]
+        {
+            payload.push_str("cat <<'TT_PASTE_EOF' | wc -c\n");
+            for i in 0..500 {
+                let line = format!("paste-line-{i:04}-0123456789abcdef0123456789abcdef\n");
+                expected_body_bytes += line.len();
+                payload.push_str(&line);
+            }
+            payload.push_str("TT_PASTE_EOF\n");
+            payload.push_str("echo TT_LARGE_PASTE_DONE\n");
+        }
+        #[cfg(windows)]
+        {
+            for i in 0..360 {
+                payload.push_str(&format!(
+                    "rem paste-line-{i:04}-0123456789abcdef0123456789abcdef0123456789abcdef\r\n"
+                ));
+            }
+            payload.push_str("echo TT_LARGE_PASTE_DONE\r\n");
+        }
+        assert!(payload.len() > 24_000);
+
+        let writer_pty = Arc::clone(&pty);
+        let writer_bytes = payload.into_bytes();
+        let writer_thread = thread::spawn(move || writer_pty.write(&writer_bytes));
+
+        let output = collect_until_contains(
+            &pty,
+            &mut rx,
+            "TT_LARGE_PASTE_DONE",
+            Duration::from_secs(15),
+        );
+        writer_thread
+            .join()
+            .expect("writer thread panicked")
+            .expect("large paste write succeeded");
+        let clean = strip_ansi_csi(&output);
+        assert!(
+            output.contains("TT_LARGE_PASTE_DONE") || clean.contains("TT_LARGE_PASTE_DONE"),
+            "expected completion marker after large paste"
+        );
+        #[cfg(unix)]
+        {
+            let expected_str = expected_body_bytes.to_string();
+            assert!(
+                clean.contains(&expected_str),
+                "expected exact pasted byte count {expected_str} from wc -c, got tail: {:?}",
+                clean
+                    .chars()
+                    .rev()
+                    .take(200)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            );
+        }
 
         pty.kill().expect("kill pty");
         assert!(!pty.is_alive());

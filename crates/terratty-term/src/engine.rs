@@ -279,6 +279,7 @@ pub struct StyledRun {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderRow {
     pub row: usize,
+    pub content_hash: u128,
     pub cells: Vec<RenderCell>,
     pub runs: Vec<StyledRun>,
 }
@@ -387,6 +388,8 @@ pub struct TerminalEngine {
     search_query: Option<String>,
     search_matches: Vec<SearchMatch>,
     active_search_index: Option<usize>,
+    search_dirty: bool,
+    content_generation: u64,
 }
 
 impl TerminalEngine {
@@ -409,12 +412,23 @@ impl TerminalEngine {
             search_query: None,
             search_matches: Vec::new(),
             active_search_index: None,
+            search_dirty: false,
+            content_generation: 1,
         }
     }
 
     /// Create a terminal engine with the standard `DEFAULT_SCROLLBACK_LINES` (`5,000`) cap.
     pub fn with_default_scrollback(cols: usize, rows: usize) -> Self {
         Self::new(cols, rows, DEFAULT_SCROLLBACK_LINES)
+    }
+
+    /// Monotonic counter incremented whenever visible grid, cursor, selection, or search state changes.
+    pub fn content_generation(&self) -> u64 {
+        self.content_generation
+    }
+
+    fn bump_generation(&mut self) {
+        self.content_generation = self.content_generation.wrapping_add(1);
     }
 
     /// Feed raw PTY / SSH output bytes into the VT/ANSI state machine.
@@ -425,7 +439,45 @@ impl TerminalEngine {
         self.cwd_tracker.advance(bytes);
         self.processor.advance(&mut self.term, bytes);
         if self.search_query.is_some() {
+            self.search_dirty = false;
             self.recompute_search_matches(false);
+        }
+        self.bump_generation();
+    }
+
+    /// Feed raw PTY / SSH output bytes while deferring expensive scrollback search rescanning.
+    ///
+    /// Returns `true` when an active search query now requires a debounced
+    /// [`Self::sync_search_if_dirty`] pass.
+    pub fn feed_bytes_deferred_search(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return self.search_dirty;
+        }
+        self.cwd_tracker.advance(bytes);
+        self.processor.advance(&mut self.term, bytes);
+        self.bump_generation();
+        if self.search_query.is_some() {
+            self.search_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Recompute search matches if prior [`Self::feed_bytes_deferred_search`] calls dirtied them.
+    ///
+    /// Returns `true` if a rescan actually ran.
+    pub fn sync_search_if_dirty(&mut self) -> bool {
+        if !self.search_dirty {
+            return false;
+        }
+        self.search_dirty = false;
+        if self.search_query.is_some() {
+            self.recompute_search_matches(false);
+            self.bump_generation();
+            true
+        } else {
+            false
         }
     }
 
@@ -435,8 +487,10 @@ impl TerminalEngine {
         tracing::trace!(cols = dims.cols, rows = dims.rows, "resizing terminal grid");
         self.term.resize(dims);
         if self.search_query.is_some() {
+            self.search_dirty = false;
             self.recompute_search_matches(false);
         }
+        self.bump_generation();
     }
 
     /// Current `(cols, rows)` viewport size.
@@ -457,11 +511,15 @@ impl TerminalEngine {
             ..Config::default()
         };
         self.term.set_options(config);
+        self.bump_generation();
     }
 
     /// Update terminal focus state (controls hollow vs solid block cursor).
     pub fn set_focused(&mut self, focused: bool) {
-        self.term.is_focused = focused;
+        if self.term.is_focused != focused {
+            self.term.is_focused = focused;
+            self.bump_generation();
+        }
     }
 
     /// Read active keyboard/paste/mouse modes.
@@ -523,22 +581,29 @@ impl TerminalEngine {
     /// Scroll the viewport by `delta` lines (positive scrolls up into history, negative down).
     pub fn scroll_lines(&mut self, delta: i32) {
         self.term.scroll_display(Scroll::Delta(delta));
+        self.bump_generation();
     }
 
     pub fn scroll_page_up(&mut self) {
         self.term.scroll_display(Scroll::PageUp);
+        self.bump_generation();
     }
 
     pub fn scroll_page_down(&mut self) {
         self.term.scroll_display(Scroll::PageDown);
+        self.bump_generation();
     }
 
     pub fn scroll_to_top(&mut self) {
         self.term.scroll_display(Scroll::Top);
+        self.bump_generation();
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.term.scroll_display(Scroll::Bottom);
+        if self.term.grid().display_offset() != 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            self.bump_generation();
+        }
     }
 
     /// Drop all scrollback history immediately to reclaim memory.
@@ -546,8 +611,10 @@ impl TerminalEngine {
         self.term.grid_mut().clear_history();
         self.term.scroll_display(Scroll::Bottom);
         if self.search_query.is_some() {
+            self.search_dirty = false;
             self.recompute_search_matches(false);
         }
+        self.bump_generation();
     }
 
     // -------------------------------------------------------------------------
@@ -559,6 +626,7 @@ impl TerminalEngine {
         let point = self.viewport_coords_to_point(col, row);
         let selection = Selection::new(mode.into(), point, Side::Left);
         self.term.selection = Some(selection);
+        self.bump_generation();
     }
 
     /// Extend the active selection to viewport coordinates `(col, row)`.
@@ -566,12 +634,15 @@ impl TerminalEngine {
         let point = self.viewport_coords_to_point(col, row);
         if let Some(selection) = self.term.selection.as_mut() {
             selection.update(point, Side::Right);
+            self.bump_generation();
         }
     }
 
     /// Clear any active selection.
     pub fn clear_selection(&mut self) {
-        self.term.selection = None;
+        if self.term.selection.take().is_some() {
+            self.bump_generation();
+        }
     }
 
     /// Extract the currently selected text, if any.
@@ -602,7 +673,9 @@ impl TerminalEngine {
             return 0;
         }
         self.search_query = Some(query.to_string());
+        self.search_dirty = false;
         self.recompute_search_matches(true);
+        self.bump_generation();
         self.search_matches.len()
     }
 
@@ -610,6 +683,8 @@ impl TerminalEngine {
         self.search_query = None;
         self.search_matches.clear();
         self.active_search_index = None;
+        self.search_dirty = false;
+        self.bump_generation();
     }
 
     pub fn search_query(&self) -> Option<&str> {
@@ -627,6 +702,7 @@ impl TerminalEngine {
 
     /// Jump to the next search match (wrapping around) and scroll it into view.
     pub fn next_match(&mut self) -> Option<SearchMatch> {
+        self.sync_search_if_dirty();
         if self.search_matches.is_empty() {
             return None;
         }
@@ -637,11 +713,13 @@ impl TerminalEngine {
         self.active_search_index = Some(next);
         let matched = self.search_matches[next];
         self.scroll_grid_line_into_view(matched.line);
+        self.bump_generation();
         Some(matched)
     }
 
     /// Jump to the previous search match (wrapping around) and scroll it into view.
     pub fn prev_match(&mut self) -> Option<SearchMatch> {
+        self.sync_search_if_dirty();
         if self.search_matches.is_empty() {
             return None;
         }
@@ -652,6 +730,7 @@ impl TerminalEngine {
         self.active_search_index = Some(prev);
         let matched = self.search_matches[prev];
         self.scroll_grid_line_into_view(matched.line);
+        self.bump_generation();
         Some(matched)
     }
 
@@ -892,6 +971,7 @@ impl TerminalEngine {
             for row_idx in out.lines.len()..rows {
                 out.lines.push(RenderRow {
                     row: row_idx,
+                    content_hash: 0,
                     cells: Vec::with_capacity(cols),
                     runs: Vec::new(),
                 });
@@ -938,6 +1018,7 @@ impl TerminalEngine {
             }
 
             build_styled_runs_into(&out_row.cells, &mut out_row.runs);
+            out_row.content_hash = compute_row_content_hash(&out_row.runs, &out_row.cells);
         }
 
         let cursor_vp = point_to_viewport(display_offset, content.cursor.point);
@@ -1051,6 +1132,66 @@ fn build_styled_runs_into(cells: &[RenderCell], runs: &mut Vec<StyledRun>) {
         }
     }
     runs.truncate(active_len);
+}
+
+#[inline]
+fn mix_hash_u64(h1: &mut u64, h2: &mut u64, value: u64) {
+    *h1 ^= value;
+    *h1 = h1.wrapping_mul(0x1000_0000_01b3);
+    *h2 = h2.wrapping_add(value.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    *h2 = h2.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+}
+
+#[inline]
+fn mix_hash_bytes(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        mix_hash_u64(h1, h2, word);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        mix_hash_u64(h1, h2, u64::from_le_bytes(tail));
+    }
+    mix_hash_u64(h1, h2, bytes.len() as u64);
+}
+
+/// Compute a collision-resistant 128-bit visual fingerprint for a viewport row so the GPU
+/// renderer can reuse shaped lines across frames and scrolling without re-shaping unchanged rows.
+fn compute_row_content_hash(runs: &[StyledRun], cells: &[RenderCell]) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    mix_hash_u64(&mut h1, &mut h2, runs.len() as u64);
+    for run in runs {
+        let highlight_tag: u64 = match run.search_highlight {
+            SearchHighlight::None => 0,
+            SearchHighlight::Match => 1,
+            SearchHighlight::ActiveMatch => 2,
+        };
+        let meta = ((run.start_col as u64) << 32) | (run.col_span as u64);
+        let style = ((run.fg.to_u32() as u64) << 40)
+            | ((run.bg.to_u32() as u64) << 16)
+            | (run.flags.visual_style_key() as u64);
+        let state = (u64::from(run.selected) << 2) | highlight_tag;
+        mix_hash_u64(&mut h1, &mut h2, meta);
+        mix_hash_u64(&mut h1, &mut h2, style);
+        mix_hash_u64(&mut h1, &mut h2, state);
+        mix_hash_bytes(&mut h1, &mut h2, run.text.as_bytes());
+        if !run.text.is_ascii() {
+            // Non-ASCII runs align individual cells onto grid slots based on each cell's
+            // column and wide-char flag; fold those exact slot attributes into the hash.
+            let end_col = (run.start_col + run.col_span).min(cells.len());
+            for cell in &cells[run.start_col..end_col] {
+                if cell.flags.is_wide_spacer() {
+                    continue;
+                }
+                let cell_meta = ((cell.col as u64) << 16) | u64::from(cell.flags.bits());
+                mix_hash_u64(&mut h1, &mut h2, cell_meta);
+            }
+        }
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
 }
 
 fn find_url_spanning_byte(text: &str, target_byte: usize) -> Option<String> {
@@ -1754,5 +1895,58 @@ mod tests {
         assert!(reused.lines.is_empty());
         assert_eq!(reused.cols, 0);
         assert_eq!(reused.rows, 0);
+    }
+
+    #[test]
+    fn row_content_hash_is_stable_across_scrolling_and_tracks_changes() {
+        let mut engine = TerminalEngine::new(40, 4, 100);
+        let palette = WarmTermPalette::dark();
+
+        let gen0 = engine.content_generation();
+        engine.feed_bytes(b"row-a\r\nrow-b \xe4\xb8\xad\xe6\x96\x87\r\nrow-c\r\nrow-d");
+        let gen1 = engine.content_generation();
+        assert!(gen1 > gen0);
+
+        let snap1 = engine.render_snapshot(&palette);
+        assert_eq!(engine.content_generation(), gen1);
+        let hash_b = snap1.lines[1].content_hash;
+        let hash_c = snap1.lines[2].content_hash;
+        assert_ne!(hash_b, hash_c);
+
+        // Scroll up by one line: old row 1 ("row-b ...") moves to row 0 and old row 2 ("row-c")
+        // moves to row 1; their content hashes must remain identical for zero-reshape reuse.
+        engine.feed_bytes(b"\r\nrow-e");
+        let snap2 = engine.render_snapshot(&palette);
+        assert_eq!(snap2.lines[0].content_hash, hash_b);
+        assert_eq!(snap2.lines[1].content_hash, hash_c);
+        assert_ne!(snap2.lines[3].content_hash, hash_c);
+
+        // Selecting text on row 0 must change its visual hash.
+        engine.start_selection(0, 0, SelectionMode::Char);
+        engine.update_selection(4, 0);
+        let snap3 = engine.render_snapshot(&palette);
+        assert_ne!(snap3.lines[0].content_hash, hash_b);
+    }
+
+    #[test]
+    fn deferred_search_skips_rescan_until_explicit_sync_or_navigation() {
+        let mut engine = TerminalEngine::new(40, 5, 200);
+        engine.feed_bytes(b"alpha match\r\n");
+        assert_eq!(engine.search("match"), 1);
+
+        // Streaming batches with deferred search must not rescan scrollback on every chunk.
+        assert!(engine.feed_bytes_deferred_search(b"second match\r\n"));
+        assert!(engine.feed_bytes_deferred_search(b"third match\r\n"));
+        assert_eq!(engine.search_matches().len(), 1);
+
+        // Explicit debounced sync brings matches up to date.
+        assert!(engine.sync_search_if_dirty());
+        assert_eq!(engine.search_matches().len(), 3);
+        assert!(!engine.sync_search_if_dirty());
+
+        // Navigation also flushes any pending dirty search automatically.
+        assert!(engine.feed_bytes_deferred_search(b"fourth match\r\n"));
+        assert!(engine.next_match().is_some());
+        assert_eq!(engine.search_matches().len(), 4);
     }
 }
