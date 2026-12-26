@@ -54,7 +54,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -150,7 +150,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent dist/TerraTTY.app release-artifacts/TerraTTY-macos-arm64.zip
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: terratty-macos-arm64
           path: release-artifacts/TerraTTY-macos-arm64.zip
@@ -162,7 +162,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Speed up Windows runner (Defender exclusion and lld-link)
         shell: pwsh
@@ -283,7 +283,7 @@ jobs:
           Compress-Archive -Force -Path target\release\terratty.exe,LICENSE-MIT,LICENSE-APACHE,THIRD_PARTY_NOTICES.md -DestinationPath release-artifacts\TerraTTY-windows-x64-portable.zip
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: terratty-windows-x64
           path: |
@@ -297,12 +297,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
