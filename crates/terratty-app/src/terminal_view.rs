@@ -7,19 +7,19 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, BorderStyle, Bounds, Context, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures,
-    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Keystroke, LayoutId,
-    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    App, AppContext, BorderStyle, Bounds, Context, DispatchPhase, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
+    LayoutId, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
@@ -54,22 +54,34 @@ const PADDING_Y: f32 = 10.0;
 /// and `Ctrl+C` / `Cmd+C` text-selection copy bindings.
 pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
 
-gpui_kit::actions!(terratty_terminal, [TerminalTab, TerminalBackTab]);
+gpui_kit::actions!(
+    terratty_terminal,
+    [TerminalTab, TerminalBackTab, TerminalSelectAll]
+);
 #[cfg(not(target_os = "macos"))]
 gpui_kit::actions!(terratty_terminal, [TerminalInterrupt]);
 #[cfg(target_os = "macos")]
 gpui_kit::actions!(terratty_terminal, [TerminalCopy]);
 
 /// Register terminal-scoped keybindings after `gpui_kit::init(cx)` so `Tab`, `Shift+Tab`,
-/// and `Ctrl+C` (Windows/Linux) / `Cmd+C` (macOS) route cleanly to the active terminal pane.
+/// `Cmd+A` / `Ctrl+Shift+A` (Select All), and `Ctrl+C` (Windows/Linux) / `Cmd+C` (macOS)
+/// route cleanly to the active terminal pane.
 pub fn bind_terminal_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", TerminalTab, Some(TERMINAL_KEY_CONTEXT)),
         KeyBinding::new("shift-tab", TerminalBackTab, Some(TERMINAL_KEY_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", TerminalInterrupt, Some(TERMINAL_KEY_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-shift-a",
+            TerminalSelectAll,
+            Some(TERMINAL_KEY_CONTEXT),
+        ),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", TerminalCopy, Some(TERMINAL_KEY_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", TerminalSelectAll, Some(TERMINAL_KEY_CONTEXT)),
     ]);
 }
 
@@ -904,6 +916,10 @@ pub struct TerminalView {
     snapshot_cache: Rc<RefCell<RenderSnapshot>>,
     render_cache: Rc<RefCell<TerminalRenderCache>>,
     selection_dragging: bool,
+    drag_pointer_pos: Option<Point<Pixels>>,
+    drag_scroll_lines_per_tick: i32,
+    scroll_pixel_remainder: f32,
+    last_scroll_at: Option<Instant>,
     closed: Arc<AtomicBool>,
     exited_banner: Option<String>,
     initial_cwd: Option<String>,
@@ -919,6 +935,7 @@ pub struct TerminalView {
     _reader_task: Option<Task<()>>,
     _progress_task: Option<Task<()>>,
     _blink_task: Option<Task<()>>,
+    _drag_scroll_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1203,6 +1220,10 @@ impl TerminalView {
             )),
             render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
+            drag_pointer_pos: None,
+            drag_scroll_lines_per_tick: 0,
+            scroll_pixel_remainder: 0.0,
+            last_scroll_at: None,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
             initial_cwd,
@@ -1218,6 +1239,7 @@ impl TerminalView {
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
+            _drag_scroll_task: None,
             _subscriptions: vec![search_sub],
         };
 
@@ -1303,6 +1325,10 @@ impl TerminalView {
             )),
             render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
+            drag_pointer_pos: None,
+            drag_scroll_lines_per_tick: 0,
+            scroll_pixel_remainder: 0.0,
+            last_scroll_at: None,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
             initial_cwd,
@@ -1318,6 +1344,7 @@ impl TerminalView {
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
+            _drag_scroll_task: None,
             _subscriptions: vec![search_sub],
         };
 
@@ -1410,6 +1437,10 @@ impl TerminalView {
             )),
             render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
+            drag_pointer_pos: None,
+            drag_scroll_lines_per_tick: 0,
+            scroll_pixel_remainder: 0.0,
+            last_scroll_at: None,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
             initial_cwd: initial_cwd.clone(),
@@ -1425,6 +1456,7 @@ impl TerminalView {
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
+            _drag_scroll_task: None,
             _subscriptions: vec![search_sub],
         };
 
@@ -1482,6 +1514,10 @@ impl TerminalView {
             )),
             render_cache: Rc::new(RefCell::new(TerminalRenderCache::default())),
             selection_dragging: false,
+            drag_pointer_pos: None,
+            drag_scroll_lines_per_tick: 0,
+            scroll_pixel_remainder: 0.0,
+            last_scroll_at: None,
             closed: Arc::new(AtomicBool::new(false)),
             exited_banner: None,
             initial_cwd: None,
@@ -1497,6 +1533,7 @@ impl TerminalView {
             _reader_task: None,
             _progress_task: None,
             _blink_task: None,
+            _drag_scroll_task: None,
             _subscriptions: Vec::new(),
         };
         view.attach_focus_observers(window, cx);
@@ -1515,6 +1552,7 @@ impl TerminalView {
         });
         let blur_sub = cx.on_blur(&focus_handle, window, |this, window, cx| {
             this.cursor_blink_on = true;
+            this.finish_selection_drag(cx);
             this.sync_cursor_blink(window, cx);
             cx.notify();
         });
@@ -2674,6 +2712,30 @@ impl TerminalView {
         }
     }
 
+    fn select_all_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.show_ssh_progress {
+            return;
+        }
+        self.finish_selection_drag(cx);
+        if let Ok(mut eng) = self.engine.lock() {
+            let _ = eng.select_all();
+        }
+        cx.notify();
+    }
+
+    fn handle_select_all_action(
+        &mut self,
+        _: &TerminalSelectAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.select_all_terminal(cx);
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2688,6 +2750,11 @@ impl TerminalView {
         };
 
         // App shortcuts handled before PTY encoding.
+        if primary_cmd && ks.key.eq_ignore_ascii_case("a") && self.focus_handle.is_focused(window) {
+            self.select_all_terminal(cx);
+            cx.stop_propagation();
+            return;
+        }
         if primary_cmd && ks.key.eq_ignore_ascii_case("f") {
             self.toggle_search(window, cx);
             cx.stop_propagation();
@@ -2789,6 +2856,99 @@ impl TerminalView {
         }
     }
 
+    fn selection_cell_for_drag(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let bounds = self.canvas_bounds.get();
+        let content_top = f32::from(bounds.origin.y) + PADDING_Y;
+        let content_bottom = f32::from(bounds.origin.y + bounds.size.height) - PADDING_Y;
+        let y = f32::from(pos.y);
+        if y < content_top {
+            return (0, 0);
+        }
+        if y > content_bottom {
+            return (usize::MAX, usize::MAX);
+        }
+        self.pixel_to_cell(pos)
+    }
+
+    fn finish_selection_drag(&mut self, cx: &mut Context<Self>) {
+        let was_dragging = self.selection_dragging || self._drag_scroll_task.is_some();
+        self.selection_dragging = false;
+        self.drag_pointer_pos = None;
+        self.drag_scroll_lines_per_tick = 0;
+        self._drag_scroll_task = None;
+        if was_dragging {
+            cx.notify();
+        }
+    }
+
+    fn sync_drag_scroll_task(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.selection_dragging || self.drag_scroll_lines_per_tick == 0 || !self.active {
+            self._drag_scroll_task = None;
+            return;
+        }
+        if self._drag_scroll_task.is_some() {
+            return;
+        }
+
+        let closed = Arc::clone(&self.closed);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                if closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let keep = this
+                    .update_in(cx, |view, _window, cx| {
+                        let delta = view.drag_scroll_lines_per_tick;
+                        let Some(pos) = view.drag_pointer_pos else {
+                            view._drag_scroll_task = None;
+                            return false;
+                        };
+                        if !view.active || !view.selection_dragging || delta == 0 {
+                            view._drag_scroll_task = None;
+                            return false;
+                        }
+                        let (col, row) = view.selection_cell_for_drag(pos);
+                        if let Ok(mut eng) = view.engine.lock() {
+                            eng.scroll_lines(delta);
+                            eng.update_selection(col, row);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        });
+        self._drag_scroll_task = Some(task);
+    }
+
+    fn handle_selection_drag_move(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selection_dragging {
+            return;
+        }
+        self.drag_pointer_pos = Some(pos);
+        let (col, row) = self.selection_cell_for_drag(pos);
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.update_selection(col, row);
+        }
+        let metrics = self.cell_metrics.get();
+        let scroll_delta =
+            compute_drag_scroll_lines(f32::from(pos.y), self.canvas_bounds.get(), metrics.height);
+        self.drag_scroll_lines_per_tick = scroll_delta;
+        self.sync_drag_scroll_task(window, cx);
+        cx.notify();
+    }
+
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2843,9 +3003,16 @@ impl TerminalView {
                 _ => SelectionMode::Char,
             };
             if let Ok(mut eng) = self.engine.lock() {
-                eng.start_selection(col, row, mode);
+                if event.click_count == 1 && event.modifiers.shift && eng.has_selection() {
+                    eng.update_selection(col, row);
+                } else {
+                    eng.start_selection(col, row, mode);
+                }
             }
             self.selection_dragging = true;
+            self.drag_pointer_pos = Some(event.position);
+            self.drag_scroll_lines_per_tick = 0;
+            self._drag_scroll_task = None;
             cx.notify();
         }
     }
@@ -2856,6 +3023,12 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selection_dragging {
+            // Selection drag moves (including outside canvas bounds) are handled by the
+            // window-level mouse listener registered in `TerminalElement::paint`.
+            return;
+        }
+
         let (col, row) = self.pixel_to_cell(event.position);
         let modes = self
             .engine
@@ -2887,15 +3060,7 @@ impl TerminalView {
             };
             if let Some(bytes) = encode_mouse(input, modes) {
                 self.write_bytes(&bytes, cx);
-                return;
             }
-        }
-
-        if self.selection_dragging && event.pressed_button == Some(GpuiMouseButton::Left) {
-            if let Ok(mut eng) = self.engine.lock() {
-                eng.update_selection(col, row);
-            }
-            cx.notify();
         }
     }
 
@@ -2931,8 +3096,7 @@ impl TerminalView {
         }
 
         if self.selection_dragging {
-            self.selection_dragging = false;
-            cx.notify();
+            self.finish_selection_drag(cx);
         }
     }
 
@@ -2943,10 +3107,13 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let metrics = self.cell_metrics.get();
-        let line_delta: i32 = match event.delta {
-            ScrollDelta::Lines(pt) => pt.y.round() as i32,
-            ScrollDelta::Pixels(pt) => (f32::from(pt.y) / metrics.height.max(1.0)).round() as i32,
-        };
+        let line_delta = accumulate_scroll_lines(
+            event.delta,
+            metrics.height,
+            &mut self.scroll_pixel_remainder,
+            &mut self.last_scroll_at,
+            Instant::now(),
+        );
         if line_delta == 0 {
             return;
         }
@@ -2980,8 +3147,17 @@ impl TerminalView {
             return;
         }
 
+        let drag_pos = if self.selection_dragging {
+            self.drag_pointer_pos = Some(event.position);
+            Some(self.selection_cell_for_drag(event.position))
+        } else {
+            None
+        };
         if let Ok(mut eng) = self.engine.lock() {
             eng.scroll_lines(line_delta);
+            if let Some((drag_col, drag_row)) = drag_pos {
+                eng.update_selection(drag_col, drag_row);
+            }
         }
         cx.notify();
     }
@@ -3110,6 +3286,7 @@ impl BasePanel for TerminalView {
             }
             cx.notify();
         } else {
+            self.finish_selection_drag(cx);
             self.snapshot_cache.borrow_mut().clear_and_shrink();
             self.render_cache.borrow_mut().clear_and_shrink();
         }
@@ -3117,6 +3294,10 @@ impl BasePanel for TerminalView {
 
     fn on_removed(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         self._blink_task = None;
+        self._drag_scroll_task = None;
+        self.selection_dragging = false;
+        self.drag_pointer_pos = None;
+        self.drag_scroll_lines_per_tick = 0;
         self.shutdown_backend();
     }
 }
@@ -3325,6 +3506,7 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_tab_action))
             .on_action(cx.listener(Self::handle_back_tab_action))
+            .on_action(cx.listener(Self::handle_select_all_action))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(GpuiMouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(GpuiMouseButton::Right, cx.listener(Self::handle_mouse_down))
@@ -4073,6 +4255,37 @@ impl Element for TerminalElement {
             cx,
         );
 
+        // Register window-wide drag listeners while active so selection dragging continues
+        // smoothly (and auto-scrolls) even when the pointer moves beyond the terminal bounds,
+        // and always finalizes cleanly on mouse-up outside the pane.
+        if self.active {
+            let view_for_move = self.view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    view_for_move.update(cx, |view, cx| {
+                        if !view.selection_dragging {
+                            return;
+                        }
+                        if event.pressed_button == Some(GpuiMouseButton::Left) {
+                            view.handle_selection_drag_move(event.position, window, cx);
+                        } else {
+                            view.finish_selection_drag(cx);
+                        }
+                    });
+                }
+            });
+            let view_for_up = self.view.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Capture && event.button == GpuiMouseButton::Left {
+                    view_for_up.update(cx, |view, cx| {
+                        if view.selection_dragging {
+                            view.finish_selection_drag(cx);
+                        }
+                    });
+                }
+            });
+        }
+
         // Paint warm canvas background.
         window.paint_quad(fill(bounds, rgb_hsla(self.term_palette.background)));
 
@@ -4592,6 +4805,83 @@ fn map_gpui_mouse_button(btn: GpuiMouseButton) -> TermMouseButton {
         GpuiMouseButton::Right => TermMouseButton::Right,
         _ => TermMouseButton::None,
     }
+}
+
+/// Compute auto-scroll lines per tick while drag-selecting near or outside vertical canvas edges.
+///
+/// Positive values scroll up into scrollback history; negative values scroll down toward the
+/// live bottom. Returns `0` inside the interior text area so idle drag produces zero timer work.
+fn compute_drag_scroll_lines(pointer_y: f32, bounds: Bounds<Pixels>, cell_height: f32) -> i32 {
+    let cell_h = cell_height.max(1.0);
+    let content_top = f32::from(bounds.origin.y) + PADDING_Y;
+    let content_bottom = f32::from(bounds.origin.y + bounds.size.height) - PADDING_Y;
+    if content_bottom <= content_top {
+        return 0;
+    }
+    let edge_zone = (cell_h * 0.6).max(8.0);
+    let top_trigger = content_top + edge_zone;
+    let bottom_trigger = content_bottom - edge_zone;
+
+    if pointer_y < top_trigger {
+        let overflow = (top_trigger - pointer_y).max(0.0);
+        let speed = 1 + (overflow / (cell_h * 1.5)).floor() as i32;
+        speed.min(6)
+    } else if pointer_y > bottom_trigger {
+        let overflow = (pointer_y - bottom_trigger).max(0.0);
+        let speed = 1 + (overflow / (cell_h * 1.5)).floor() as i32;
+        -speed.min(6)
+    } else {
+        0
+    }
+}
+
+/// Accumulate fractional trackpad pixel scroll deltas across events so smooth macOS/Windows
+/// touchpad gestures never drop small per-frame deltas below half a cell height.
+fn accumulate_scroll_lines(
+    delta: ScrollDelta,
+    cell_height: f32,
+    pixel_remainder: &mut f32,
+    last_scroll_at: &mut Option<Instant>,
+    now: Instant,
+) -> i32 {
+    let cell_h = cell_height.max(1.0);
+    let result = match delta {
+        ScrollDelta::Lines(pt) => {
+            *pixel_remainder = 0.0;
+            let raw = pt.y;
+            if raw == 0.0 {
+                0
+            } else {
+                let rounded = raw.round() as i32;
+                if rounded != 0 {
+                    rounded
+                } else if raw > 0.0 {
+                    1
+                } else {
+                    -1
+                }
+            }
+        }
+        ScrollDelta::Pixels(pt) => {
+            let dy = f32::from(pt.y);
+            if dy == 0.0 {
+                return 0;
+            }
+            let stale = last_scroll_at.is_some_and(|prev| {
+                now.saturating_duration_since(prev) > Duration::from_millis(250)
+            });
+            let reversed = (*pixel_remainder != 0.0) && ((*pixel_remainder > 0.0) != (dy > 0.0));
+            if stale || reversed {
+                *pixel_remainder = 0.0;
+            }
+            let total = *pixel_remainder + dy;
+            let lines = (total / cell_h).trunc() as i32;
+            *pixel_remainder = total - (lines as f32) * cell_h;
+            lines
+        }
+    };
+    *last_scroll_at = Some(now);
+    result
 }
 
 fn resolve_local_cwd_candidate(raw: &str) -> Option<std::path::PathBuf> {
@@ -5194,6 +5484,180 @@ mod tests {
             eng.search_matches().len(),
             1,
             "deferred search must sync cleanly before stream completion"
+        );
+    }
+
+    #[test]
+    fn drag_scroll_lines_accelerates_near_top_and_bottom_edges_and_stops_inside() {
+        let bounds = Bounds::new(point(px(0.0), px(40.0)), size(px(800.0), px(600.0)));
+        let cell_h = 20.0;
+
+        // Interior of the terminal canvas must not auto-scroll.
+        assert_eq!(compute_drag_scroll_lines(340.0, bounds, cell_h), 0);
+        assert_eq!(compute_drag_scroll_lines(100.0, bounds, cell_h), 0);
+        assert_eq!(compute_drag_scroll_lines(580.0, bounds, cell_h), 0);
+
+        // Near/above top edge scrolls UP into history (positive lines) and accelerates smoothly.
+        let top_near = compute_drag_scroll_lines(55.0, bounds, cell_h);
+        let top_far = compute_drag_scroll_lines(-120.0, bounds, cell_h);
+        assert!(top_near >= 1);
+        assert_eq!(top_far, 6);
+
+        // Near/below bottom edge scrolls DOWN toward live output (negative lines) and accelerates.
+        let bottom_near = compute_drag_scroll_lines(625.0, bounds, cell_h);
+        let bottom_far = compute_drag_scroll_lines(820.0, bounds, cell_h);
+        assert!(bottom_near <= -1);
+        assert_eq!(bottom_far, -6);
+    }
+
+    #[test]
+    fn pixel_scroll_accumulator_preserves_small_trackpad_deltas_and_resets_on_reverse_or_pause() {
+        let mut rem = 0.0f32;
+        let mut last: Option<Instant> = None;
+        let t0 = Instant::now();
+        let cell_h = 20.0;
+
+        // Four gentle -6px downward swipes accumulate past one row instead of being dropped.
+        assert_eq!(
+            accumulate_scroll_lines(
+                ScrollDelta::Pixels(point(px(0.0), px(-6.0))),
+                cell_h,
+                &mut rem,
+                &mut last,
+                t0,
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_scroll_lines(
+                ScrollDelta::Pixels(point(px(0.0), px(-6.0))),
+                cell_h,
+                &mut rem,
+                &mut last,
+                t0 + Duration::from_millis(16),
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_scroll_lines(
+                ScrollDelta::Pixels(point(px(0.0), px(-6.0))),
+                cell_h,
+                &mut rem,
+                &mut last,
+                t0 + Duration::from_millis(32),
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_scroll_lines(
+                ScrollDelta::Pixels(point(px(0.0), px(-6.0))),
+                cell_h,
+                &mut rem,
+                &mut last,
+                t0 + Duration::from_millis(48),
+            ),
+            -1
+        );
+        assert!((rem - (-4.0)).abs() < 0.01);
+
+        // Reversing scroll direction resets leftover opposite-sign pixels immediately.
+        assert_eq!(
+            accumulate_scroll_lines(
+                ScrollDelta::Pixels(point(px(0.0), px(20.0))),
+                cell_h,
+                &mut rem,
+                &mut last,
+                t0 + Duration::from_millis(64),
+            ),
+            1
+        );
+        assert!(rem.abs() < 0.01);
+
+        // Stale pause (>250ms) resets leftover remainder.
+        let _ = accumulate_scroll_lines(
+            ScrollDelta::Pixels(point(px(0.0), px(-15.0))),
+            cell_h,
+            &mut rem,
+            &mut last,
+            t0 + Duration::from_millis(80),
+        );
+        assert_eq!(
+            accumulate_scroll_lines(
+                ScrollDelta::Pixels(point(px(0.0), px(-10.0))),
+                cell_h,
+                &mut rem,
+                &mut last,
+                t0 + Duration::from_millis(500),
+            ),
+            0
+        );
+
+        // Discrete wheel line events clear pixel remainder and never drop tiny non-zero steps.
+        assert_eq!(
+            accumulate_scroll_lines(
+                ScrollDelta::Lines(point(0.0, -0.4)),
+                cell_h,
+                &mut rem,
+                &mut last,
+                t0 + Duration::from_millis(520),
+            ),
+            -1
+        );
+        assert_eq!(rem, 0.0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_pty_clear_command_leaves_zero_scrollback_in_terminal_engine() {
+        let config = PtyConfig {
+            shell: Some("/bin/sh".to_string()),
+            cols: 80,
+            rows: 10,
+            ..PtyConfig::default()
+        };
+        let (pty, mut rx) = LocalPty::spawn(config).expect("spawn sh for clear e2e test");
+        let mut engine = TerminalEngine::new(80, 10, 500);
+
+        pty.write(b"i=1; while [ $i -le 40 ]; do echo \"hist-row-$i\"; i=$((i+1)); done; clear; echo TT_AFTER_CLEAR_OK\n")
+            .expect("write clear pipeline");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(PtyEvent::Output(bytes))) => {
+                    engine.feed_bytes(&bytes);
+                    let snap = engine.render_snapshot(&WarmTermPalette::light());
+                    let text: String = snap
+                        .lines
+                        .iter()
+                        .flat_map(|r| r.runs.iter().map(|run| run.text.as_str()))
+                        .collect();
+                    if text.contains("TT_AFTER_CLEAR_OK") {
+                        saw_marker = true;
+                        break;
+                    }
+                }
+                Ok(Some(PtyEvent::Exit(_)) | Some(PtyEvent::Error(_)) | None) => break,
+                Err(_) => {}
+            }
+        }
+
+        let _ = pty.kill();
+        assert!(
+            saw_marker,
+            "expected marker output after real clear command"
+        );
+        assert_eq!(
+            engine.history_size(),
+            0,
+            "real `clear` command must leave zero scrollback history"
+        );
+        engine.scroll_lines(20);
+        assert_eq!(
+            engine.display_offset(),
+            0,
+            "scrolling up after `clear` must stay at offset 0"
         );
     }
 }

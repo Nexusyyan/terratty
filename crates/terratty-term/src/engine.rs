@@ -5,7 +5,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Term, point_to_viewport, viewport_to_point};
+use alacritty_terminal::term::{Config, Term, TermMode, point_to_viewport, viewport_to_point};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vte::ansi::{CursorShape, Processor};
@@ -384,6 +384,7 @@ pub struct TerminalEngine {
     processor: Processor,
     proxy: TermEventProxy,
     cwd_tracker: OscCwdTracker,
+    clear_tracker: ClearScrollbackTracker,
     scrollback_limit: usize,
     search_query: Option<String>,
     search_matches: Vec<SearchMatch>,
@@ -408,6 +409,7 @@ impl TerminalEngine {
             processor: Processor::new(),
             proxy,
             cwd_tracker: OscCwdTracker::default(),
+            clear_tracker: ClearScrollbackTracker::default(),
             scrollback_limit: scrollback_lines,
             search_query: None,
             search_matches: Vec::new(),
@@ -431,13 +433,31 @@ impl TerminalEngine {
         self.content_generation = self.content_generation.wrapping_add(1);
     }
 
+    fn advance_terminal_bytes(&mut self, bytes: &[u8]) {
+        let mut seg_start = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if self.clear_tracker.feed_byte(b) {
+                self.processor
+                    .advance(&mut self.term, &bytes[seg_start..=idx]);
+                if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                    self.term.grid_mut().clear_history();
+                    self.term.scroll_display(Scroll::Bottom);
+                }
+                seg_start = idx + 1;
+            }
+        }
+        if seg_start < bytes.len() {
+            self.processor.advance(&mut self.term, &bytes[seg_start..]);
+        }
+    }
+
     /// Feed raw PTY / SSH output bytes into the VT/ANSI state machine.
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.cwd_tracker.advance(bytes);
-        self.processor.advance(&mut self.term, bytes);
+        self.advance_terminal_bytes(bytes);
         if self.search_query.is_some() {
             self.search_dirty = false;
             self.recompute_search_matches(false);
@@ -454,7 +474,7 @@ impl TerminalEngine {
             return self.search_dirty;
         }
         self.cwd_tracker.advance(bytes);
-        self.processor.advance(&mut self.term, bytes);
+        self.advance_terminal_bytes(bytes);
         self.bump_generation();
         if self.search_query.is_some() {
             self.search_dirty = true;
@@ -580,23 +600,35 @@ impl TerminalEngine {
 
     /// Scroll the viewport by `delta` lines (positive scrolls up into history, negative down).
     pub fn scroll_lines(&mut self, delta: i32) {
+        let before = self.term.grid().display_offset();
         self.term.scroll_display(Scroll::Delta(delta));
-        self.bump_generation();
+        if self.term.grid().display_offset() != before {
+            self.bump_generation();
+        }
     }
 
     pub fn scroll_page_up(&mut self) {
+        let before = self.term.grid().display_offset();
         self.term.scroll_display(Scroll::PageUp);
-        self.bump_generation();
+        if self.term.grid().display_offset() != before {
+            self.bump_generation();
+        }
     }
 
     pub fn scroll_page_down(&mut self) {
+        let before = self.term.grid().display_offset();
         self.term.scroll_display(Scroll::PageDown);
-        self.bump_generation();
+        if self.term.grid().display_offset() != before {
+            self.bump_generation();
+        }
     }
 
     pub fn scroll_to_top(&mut self) {
+        let before = self.term.grid().display_offset();
         self.term.scroll_display(Scroll::Top);
-        self.bump_generation();
+        if self.term.grid().display_offset() != before {
+            self.bump_generation();
+        }
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -643,6 +675,51 @@ impl TerminalEngine {
         if self.term.selection.take().is_some() {
             self.bump_generation();
         }
+    }
+
+    /// Returns `true` when a terminal text selection is active.
+    pub fn has_selection(&self) -> bool {
+        self.term.selection.is_some()
+    }
+
+    /// Select all non-empty lines across scrollback history and the live viewport.
+    ///
+    /// Trims trailing blank rows below the last line with content so copying does not include
+    /// empty trailing viewport lines. Returns `true` if at least one line was selected.
+    pub fn select_all(&mut self) -> bool {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        if cols == 0 {
+            return false;
+        }
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+
+        let mut last_non_empty: Option<i32> = None;
+        for line_idx in (top..=bottom).rev() {
+            let row = &grid[Line(line_idx)];
+            let has_content = (0..cols).any(|col| {
+                let cell = &row[Column(col)];
+                cell.c != ' ' || cell.zerowidth().is_some()
+            });
+            if has_content {
+                last_non_empty = Some(line_idx);
+                break;
+            }
+        }
+
+        let Some(end_line) = last_non_empty else {
+            self.clear_selection();
+            return false;
+        };
+
+        let start = Point::new(Line(top), Column(0));
+        let end = Point::new(Line(end_line), Column(cols.saturating_sub(1)));
+        let mut selection = Selection::new(SelectionType::Lines, start, Side::Left);
+        selection.update(end, Side::Right);
+        self.term.selection = Some(selection);
+        self.bump_generation();
+        true
     }
 
     /// Extract the currently selected text, if any.
@@ -1259,6 +1336,101 @@ fn trim_url_trailing_punctuation(mut url: &str) -> &str {
 }
 
 const MAX_OSC_CWD_BYTES: usize = 4096;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ClearScanState {
+    #[default]
+    Idle,
+    SawEsc,
+    InCsi,
+}
+
+/// Detects the ncurses/macOS `clear` sequence ordering (`CSI 3 J` followed by `CSI 2 J`,
+/// e.g. `\x1b[3J\x1b[H\x1b[2J`). `alacritty_terminal` scrolls the pre-clear viewport into
+/// scrollback on `CSI 2 J`; clearing scrollback right after that paired `CSI 2 J` prevents
+/// stale pre-clear lines (such as the `clear` command itself) from re-entering history,
+/// while preserving scrollback on plain `Ctrl+L` (`CSI H` + `CSI 2 J` without `CSI 3 J`).
+#[derive(Debug, Default)]
+struct ClearScrollbackTracker {
+    state: ClearScanState,
+    pending_clear_saved: bool,
+    param_buf: [u8; 24],
+    param_len: usize,
+    param_overflow: bool,
+}
+
+impl ClearScrollbackTracker {
+    #[inline]
+    fn feed_byte(&mut self, b: u8) -> bool {
+        match self.state {
+            ClearScanState::Idle => {
+                if b == 0x1b {
+                    self.state = ClearScanState::SawEsc;
+                } else {
+                    self.pending_clear_saved = false;
+                }
+                false
+            }
+            ClearScanState::SawEsc => {
+                if b == b'[' {
+                    self.state = ClearScanState::InCsi;
+                    self.param_len = 0;
+                    self.param_overflow = false;
+                } else if b == 0x1b {
+                    self.pending_clear_saved = false;
+                } else {
+                    self.pending_clear_saved = false;
+                    self.state = ClearScanState::Idle;
+                }
+                false
+            }
+            ClearScanState::InCsi => {
+                if (0x20..=0x3f).contains(&b) {
+                    if self.param_len < self.param_buf.len() {
+                        self.param_buf[self.param_len] = b;
+                        self.param_len += 1;
+                    } else {
+                        self.param_overflow = true;
+                    }
+                    return false;
+                }
+                if (0x40..=0x7e).contains(&b) {
+                    self.state = ClearScanState::Idle;
+                    let params = &self.param_buf[..self.param_len];
+                    if !self.param_overflow && b == b'J' && params == b"3" {
+                        self.pending_clear_saved = true;
+                        return false;
+                    }
+                    if self.pending_clear_saved
+                        && !self.param_overflow
+                        && b == b'J'
+                        && params == b"2"
+                    {
+                        self.pending_clear_saved = false;
+                        return true;
+                    }
+                    if self.pending_clear_saved {
+                        let benign_intermediate = !self.param_overflow
+                            && (matches!(b, b'H' | b'f' | b'm' | b'K')
+                                || (matches!(b, b'h' | b'l')
+                                    && matches!(params, b"?25" | b"?2026")));
+                        if !benign_intermediate {
+                            self.pending_clear_saved = false;
+                        }
+                    }
+                    return false;
+                }
+                self.pending_clear_saved = false;
+                self.state = if b == 0x1b {
+                    ClearScanState::SawEsc
+                } else {
+                    ClearScanState::Idle
+                };
+                false
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum OscScanState {
@@ -1948,5 +2120,73 @@ mod tests {
         assert!(engine.feed_bytes_deferred_search(b"fourth match\r\n"));
         assert!(engine.next_match().is_some());
         assert_eq!(engine.search_matches().len(), 4);
+    }
+
+    #[test]
+    fn clear_sequence_with_csi3j_before_csi2j_leaves_zero_scrollback() {
+        let mut engine = TerminalEngine::new(40, 5, 200);
+        for i in 0..15 {
+            engine.feed_bytes(format!("old-line-{i:02}\r\n").as_bytes());
+        }
+        engine.feed_bytes(b"> clear\r\n");
+        assert!(engine.history_size() > 0);
+
+        // macOS / ncurses `clear` emits CSI 3 J before CSI H + CSI 2 J.
+        // Neither pre-clear history nor the `> clear` command may remain in scrollback.
+        engine.feed_bytes(b"\x1b[3J\x1b[H\x1b[2Jfresh-prompt> ");
+        assert_eq!(engine.history_size(), 0);
+        assert_eq!(engine.display_offset(), 0);
+        engine.scroll_lines(10);
+        assert_eq!(engine.display_offset(), 0);
+        let snap = engine.render_snapshot(&WarmTermPalette::light());
+        assert_eq!(row_text(&snap, 0), "fresh-prompt>");
+
+        // Chunk-split CSI 3 J ... CSI H ... CSI 2 J must behave identically.
+        for i in 0..8 {
+            engine.feed_bytes(format!("round2-{i:02}\r\n").as_bytes());
+        }
+        assert!(engine.history_size() > 0);
+        for &b in b"\x1b[3J\x1b[1;1H\x1b[2J" {
+            engine.feed_bytes(&[b]);
+        }
+        assert_eq!(engine.history_size(), 0);
+
+        // Plain Ctrl+L (CSI H + CSI 2 J without CSI 3 J) must still preserve scrollback.
+        for i in 0..8 {
+            engine.feed_bytes(format!("keep-{i:02}\r\n").as_bytes());
+        }
+        let history_before_ctrl_l = engine.history_size();
+        assert!(history_before_ctrl_l > 0);
+        engine.feed_bytes(b"\x1b[H\x1b[2J");
+        assert!(engine.history_size() >= history_before_ctrl_l);
+
+        // CSI 3 J + CSI 2 J inside alt-screen must never wipe primary scrollback history.
+        let primary_history = engine.history_size();
+        engine.feed_bytes(b"\x1b[?1049h\x1b[3J\x1b[H\x1b[2JALT\x1b[?1049l");
+        assert_eq!(engine.history_size(), primary_history);
+    }
+
+    #[test]
+    fn select_all_covers_scrollback_and_live_lines_without_trailing_blanks() {
+        let mut empty = TerminalEngine::new(40, 5, 100);
+        assert!(!empty.select_all());
+        assert!(!empty.has_selection());
+
+        let mut engine = TerminalEngine::new(40, 6, 100);
+        for i in 0..12 {
+            engine.feed_bytes(format!("line-{i:02}\r\n").as_bytes());
+        }
+        engine.feed_bytes(b"final-prompt>");
+        assert!(engine.history_size() > 0);
+
+        assert!(engine.select_all());
+        assert!(engine.has_selection());
+        let selected = engine
+            .selected_text()
+            .expect("expected full selection text");
+        let lines: Vec<&str> = selected.lines().collect();
+        assert_eq!(lines.first().copied(), Some("line-00"));
+        assert_eq!(lines.last().copied(), Some("final-prompt>"));
+        assert_eq!(lines.len(), 13);
     }
 }
