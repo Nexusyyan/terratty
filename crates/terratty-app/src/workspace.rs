@@ -2042,7 +2042,7 @@ impl WorkspaceView {
         self._updater_task = Some(task);
     }
 
-    /// Check GitHub Releases (`latest.json` + Ed25519 signature) for a newer build.
+    /// Check GitHub Releases (`releases/latest` + `SHA256SUMS.txt`) for a newer build.
     pub fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
         if matches!(
             self.app_state.read(cx).update_status,
@@ -2096,7 +2096,7 @@ impl WorkspaceView {
         self._updater_task = Some(task);
     }
 
-    /// Stream-download the detected release asset and verify its Ed25519-signed SHA-256 digest.
+    /// Stream-download the detected release asset and verify its `SHA256SUMS.txt` digest.
     pub fn download_available_update(&mut self, cx: &mut Context<Self>) {
         let available = match &self.app_state.read(cx).update_status {
             UpdateStatus::Available(avail) => avail.clone(),

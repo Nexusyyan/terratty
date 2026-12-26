@@ -7,8 +7,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,8 +20,7 @@ use crate::model::{
     TagColor,
 };
 use crate::updater::{
-    DEFAULT_MANIFEST_URL, UPDATER_PUBLIC_KEY_B64, current_exe_translocated, current_platform_key,
-    validate_download_url,
+    DEFAULT_RELEASES_API_URL, current_exe_translocated, current_platform_key, validate_download_url,
 };
 use crate::vault::{SQLITE_CACHE_SIZE_KIB, VAULT_SCHEMA_VERSION, Vault};
 
@@ -491,21 +488,16 @@ impl AiCore {
             "hint": "Reset corrupted settings in vault.db or re-import an encrypted backup.",
         }));
 
-        // 4. Updater signing key & channel sanity + macOS App Translocation check
-        let key_ok = BASE64
-            .decode(UPDATER_PUBLIC_KEY_B64)
-            .map(|b| b.len() == 32)
-            .unwrap_or(false);
-        let url_ok = validate_download_url(DEFAULT_MANIFEST_URL, false).is_ok();
+        // 4. Updater HTTPS channel sanity + macOS App Translocation check
+        let url_ok = validate_download_url(DEFAULT_RELEASES_API_URL, false).is_ok();
         let translocated = current_exe_translocated();
-        let updater_ok = key_ok && url_ok && !translocated;
+        let updater_ok = url_ok && !translocated;
         let updater_detail = if translocated {
             "running inside macOS AppTranslocation".to_string()
         } else {
             format!(
-                "platform={}, signed_ed25519={}, manifest_https={}",
+                "platform={}, sha256sums_https={}",
                 current_platform_key(),
-                key_ok,
                 url_ok
             )
         };
@@ -516,7 +508,7 @@ impl AiCore {
             "hint": if translocated {
                 "Move TerraTTY.app to /Applications to enable in-app updates."
             } else {
-                "Verify updater manifest URL and embedded Ed25519 public key."
+                "Verify GitHub Releases API HTTPS channel and SHA256SUMS.txt."
             },
         }));
 

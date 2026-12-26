@@ -7801,7 +7801,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "clap",
@@ -7828,7 +7828,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7839,7 +7839,6 @@ dependencies = [
  "keyring",
  "libc",
  "reqwest",
- "ring",
  "rmcp",
  "rusqlite",
  "schemars",
@@ -7862,7 +7861,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-forward"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "terratty-core",
@@ -7875,7 +7874,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-monitor"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7888,7 +7887,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-pty"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "portable-pty",
@@ -7904,7 +7903,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-sftp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "russh-sftp",
  "serde",
@@ -7919,7 +7918,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-ssh"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "russh",
@@ -7932,7 +7931,7 @@ dependencies = [
 
 [[package]]
 name = "terratty-term"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "alacritty_terminal",
  "serde",

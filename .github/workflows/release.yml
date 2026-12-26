@@ -291,7 +291,7 @@ jobs:
             release-artifacts/terratty.exe
 
   publish:
-    name: Sign & Publish GitHub Release
+    name: Publish GitHub Release
     needs: [build-macos, build-windows]
     if: ${{ always() && !cancelled() && inputs.dry_run != true && needs.build-windows.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
@@ -307,14 +307,12 @@ jobs:
           path: release-files
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt and Ed25519-signed latest.json
+      - name: Generate SHA256SUMS.txt and release notes
         working-directory: release-files
         env:
           RELEASE_TAG: ${{ needs.build-macos.outputs.tag || needs.build-windows.outputs.tag }}
           GH_REPOSITORY: ${{ github.repository }}
           SKIP_MACOS: ${{ inputs.skip_macos == true }}
-          TERRATTY_UPDATER_PRIVATE_KEY: ${{ secrets.TERRATTY_UPDATER_PRIVATE_KEY }}
-          EXPECTED_PUBLIC_KEY_B64: "bW5CncQHtWhSfYzsIfUW58E1QqkEf4BRpipy97dzh10="
         run: |
           set -euo pipefail
           if [[ "${SKIP_MACOS}" == "true" ]]; then
@@ -325,18 +323,13 @@ jobs:
           cat SHA256SUMS.txt
 
           python3 - <<'PY'
-          import datetime
-          import hashlib
-          import json
           import os
           import re
           import subprocess
           from pathlib import Path
 
           tag = os.environ["RELEASE_TAG"].strip()
-          version = tag.lstrip("v")
           repo = os.environ["GH_REPOSITORY"].strip()
-          base = f"https://github.com/{repo}/releases/download/{tag}"
 
           def git_cmd(*args: str) -> str:
               return subprocess.check_output(
@@ -410,38 +403,12 @@ jobs:
           if not has_bullets:
               in_app_lines.extend([f"- Maintenance release ({tag}).", ""])
 
-          in_app_notes = "\n".join(in_app_lines).strip()
           release_changelog_lines = list(in_app_lines)
           if prev_tag and repo:
               release_changelog_lines.extend([
                   f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}",
                   "",
               ])
-
-          def asset_entry(filename: str, kind: str) -> dict:
-              path = Path(filename)
-              digest = hashlib.sha256(path.read_bytes()).hexdigest()
-              return {
-                  "url": f"{base}/{filename}",
-                  "sha256": digest,
-                  "size": path.stat().st_size,
-                  "kind": kind,
-              }
-
-          platforms = {}
-          if Path("TerraTTY-macos-arm64.zip").is_file():
-              platforms["macos-aarch64"] = asset_entry("TerraTTY-macos-arm64.zip", "mac_os_app_zip")
-          platforms["windows-x86_64"] = asset_entry("terratty.exe", "windows_exe")
-
-          manifest = {
-              "version": version,
-              "tag": tag,
-              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": in_app_notes,
-              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "platforms": platforms,
-          }
-          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
           rows = []
           for line in Path("SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
@@ -454,7 +421,7 @@ jobs:
               "### Downloads",
               "- **macOS (Apple Silicon)**: `TerraTTY-macos-arm64.zip` (signed `TerraTTY.app` bundle)",
               "- **Windows (x64 Portable)**: `TerraTTY-windows-x64-portable.zip` or standalone `terratty.exe`",
-              "- **In-App Auto-Update**: Signed `latest.json` + `latest.json.sig` (Ed25519 + SHA-256 verified)",
+              "- **In-App Auto-Update**: Verified against `SHA256SUMS.txt` over GitHub HTTPS",
               "",
               "### SHA-256 Checksums",
               "| File | SHA-256 |",
@@ -466,30 +433,6 @@ jobs:
           ])
           Path("../release-notes.md").write_text(notes_md, encoding="utf-8")
           PY
-
-          if [[ -z "${TERRATTY_UPDATER_PRIVATE_KEY}" ]]; then
-            echo "ERROR: TERRATTY_UPDATER_PRIVATE_KEY secret is not configured" >&2
-            exit 1
-          fi
-
-          KEY_FILE="$(mktemp)"
-          PUB_FILE="$(mktemp)"
-          SIG_BIN="$(mktemp)"
-          trap 'rm -f "$KEY_FILE" "$PUB_FILE" "$SIG_BIN"' EXIT
-          chmod 600 "$KEY_FILE"
-          printf '%s\n' "$TERRATTY_UPDATER_PRIVATE_KEY" > "$KEY_FILE"
-
-          DERIVED_PUB_B64="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER | tail -c 32 | base64 -w 0)"
-          if [[ "$DERIVED_PUB_B64" != "$EXPECTED_PUBLIC_KEY_B64" ]]; then
-            echo "ERROR: signing key does not match embedded updater public key" >&2
-            exit 1
-          fi
-
-          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in latest.json -out "$SIG_BIN"
-          openssl pkey -in "$KEY_FILE" -pubout -out "$PUB_FILE"
-          openssl pkeyutl -verify -pubin -inkey "$PUB_FILE" -rawin -in latest.json -sigfile "$SIG_BIN"
-          base64 -w 0 "$SIG_BIN" > latest.json.sig
-          echo "Verified Ed25519 signature for latest.json."
 
       - name: Create or update GitHub Release (idempotent)
         env:

@@ -38,13 +38,13 @@ pub use ssh_config::{
     parse_ssh_config_file, parse_ssh_config_str,
 };
 pub use updater::{
-    AvailableUpdate, DEFAULT_MANIFEST_URL, DEFAULT_RELEASES_PAGE_URL, DEFAULT_SIGNATURE_URL,
-    DownloadProgress, StagedUpdate, UPDATER_PUBLIC_KEY_B64, UpdateAssetKind, UpdateCheckOutcome,
-    UpdateManifest, UpdatePlatformAsset, UpdaterConfig, UpdaterError, UpdaterResult,
+    AvailableUpdate, DEFAULT_RELEASES_API_URL, DEFAULT_RELEASES_DOWNLOAD_BASE_URL,
+    DEFAULT_RELEASES_PAGE_URL, DownloadProgress, StagedUpdate, UpdateAssetKind, UpdateCheckOutcome,
+    UpdatePlatformAsset, UpdaterConfig, UpdaterError, UpdaterResult,
     apply_staged_update_and_relaunch, atomic_swap_path_with_rollback, check_for_update,
     check_in_app_update_preflight, cleanup_stale_updater_files, current_exe_translocated,
     current_platform_key, download_and_stage_update, download_and_stage_update_cancellable,
-    extract_zip_safely, is_macos_translocated_path, open_url_in_browser, validate_release_page_url,
-    verify_windows_pe_header,
+    extract_zip_safely, is_macos_translocated_path, open_url_in_browser, parse_sha256sums,
+    platform_asset_spec, validate_release_page_url, verify_windows_pe_header,
 };
 pub use vault::{SQLITE_CACHE_SIZE_KIB, VAULT_SCHEMA_VERSION, Vault, default_vault_data_dir};

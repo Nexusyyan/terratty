@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -7,10 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::Client;
-use ring::signature::{ED25519, UnparsedPublicKey};
+use reqwest::redirect::Policy as RedirectPolicy;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,22 +17,27 @@ use url::Url;
 use uuid::Uuid;
 use zip::ZipArchive;
 
-/// Canonical GitHub repository slug publishing signed TerraTTY releases.
+/// Canonical GitHub repository slug publishing TerraTTY releases.
 pub const DEFAULT_RELEASE_REPO: &str = "Nexusyyan/terratty";
 
-/// Direct CDN-backed signed release manifest URL (avoids GitHub API rate limits).
-pub const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/Nexusyyan/terratty/releases/latest/download/latest.json";
+/// Canonical public GitHub Releases API endpoint for latest release discovery.
+pub const DEFAULT_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/Nexusyyan/terratty/releases/latest";
 
-/// Detached Base64 Ed25519 signature over the exact raw bytes of `latest.json`.
-pub const DEFAULT_SIGNATURE_URL: &str =
-    "https://github.com/Nexusyyan/terratty/releases/latest/download/latest.json.sig";
+/// Canonical GitHub Release asset download prefix for `SHA256SUMS.txt` and platform binaries.
+pub const DEFAULT_RELEASES_DOWNLOAD_BASE_URL: &str =
+    "https://github.com/Nexusyyan/terratty/releases/download";
 
 /// Human-readable GitHub Releases page fallback.
 pub const DEFAULT_RELEASES_PAGE_URL: &str = "https://github.com/Nexusyyan/terratty/releases";
 
-/// Raw 32-byte Ed25519 public key (Base64) matching the CI release signing key.
-pub const UPDATER_PUBLIC_KEY_B64: &str = "bW5CncQHtWhSfYzsIfUW58E1QqkEf4BRpipy97dzh10=";
+const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "uploads.github.com",
+];
 
 /// Maximum allowed update payload size (128 MiB) to bound disk and network usage.
 pub const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
@@ -87,10 +89,7 @@ pub enum UpdaterError {
     #[error("invalid update URL: {0}")]
     InvalidUrl(String),
 
-    #[error("ed25519 manifest signature verification failed: {0}")]
-    InvalidSignature(String),
-
-    #[error("invalid update manifest: {0}")]
+    #[error("invalid update metadata: {0}")]
     InvalidManifest(String),
 
     #[error("invalid semantic version '{0}'")]
@@ -135,7 +134,7 @@ pub enum UpdateAssetKind {
     WindowsPortableZip,
 }
 
-/// Platform-specific binary artifact entry inside `latest.json`.
+/// Platform-specific binary artifact entry verified against `SHA256SUMS.txt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatePlatformAsset {
     pub url: String,
@@ -144,18 +143,27 @@ pub struct UpdatePlatformAsset {
     pub kind: UpdateAssetKind,
 }
 
-/// Signed release manifest published alongside GitHub Release assets as `latest.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateManifest {
-    pub version: String,
-    pub tag: String,
+#[derive(Debug, Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
     #[serde(default)]
-    pub pub_date: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubLatestRelease {
+    tag_name: String,
     #[serde(default)]
-    pub notes: String,
+    published_at: Option<String>,
     #[serde(default)]
-    pub release_url: String,
-    pub platforms: BTreeMap<String, UpdatePlatformAsset>,
+    body: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GithubReleaseAsset>,
 }
 
 /// Verified newer release ready for user-confirmed download and installation.
@@ -367,9 +375,8 @@ pub struct StagedUpdate {
 /// Runtime configuration for update checks and downloads.
 #[derive(Debug, Clone)]
 pub struct UpdaterConfig {
-    pub manifest_url: String,
-    pub signature_url: String,
-    pub public_key_b64: String,
+    pub releases_api_url: String,
+    pub download_base_url: String,
     pub current_version: String,
     pub platform_key: String,
     /// Strictly `false` in production; enabled only in loopback unit tests.
@@ -379,14 +386,43 @@ pub struct UpdaterConfig {
 impl Default for UpdaterConfig {
     fn default() -> Self {
         Self {
-            manifest_url: DEFAULT_MANIFEST_URL.to_string(),
-            signature_url: DEFAULT_SIGNATURE_URL.to_string(),
-            public_key_b64: UPDATER_PUBLIC_KEY_B64.to_string(),
+            releases_api_url: DEFAULT_RELEASES_API_URL.to_string(),
+            download_base_url: DEFAULT_RELEASES_DOWNLOAD_BASE_URL.to_string(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             platform_key: current_platform_key().to_string(),
             allow_http_loopback: false,
         }
     }
+}
+
+/// Resolve the expected release asset filename and packaging kind for `platform_key`.
+pub fn platform_asset_spec(platform_key: &str) -> Option<(&'static str, UpdateAssetKind)> {
+    match platform_key {
+        "macos-aarch64" => Some(("TerraTTY-macos-arm64.zip", UpdateAssetKind::MacOsAppZip)),
+        "windows-x86_64" => Some(("terratty.exe", UpdateAssetKind::WindowsExe)),
+        _ => None,
+    }
+}
+
+/// Parse `SHA256SUMS.txt` and return the lowercase 64-hex SHA-256 digest for `filename`.
+pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let rest = parts.next()?;
+        let candidate_name = rest.trim_start_matches('*').trim_start_matches("./");
+        if candidate_name == filename
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Canonical manifest platform key for the current OS and CPU architecture.
@@ -418,55 +454,6 @@ pub const fn current_platform_key() -> &'static str {
     }
 }
 
-/// Verify an Ed25519 signature (Base64, 64 bytes) over `payload` using `public_key_b64` (32 bytes).
-pub fn verify_ed25519_signature(
-    payload: &[u8],
-    signature_b64: &str,
-    public_key_b64: &str,
-) -> UpdaterResult<()> {
-    let pubkey_bytes = BASE64
-        .decode(public_key_b64.trim())
-        .map_err(|e| UpdaterError::InvalidSignature(format!("bad public key base64: {e}")))?;
-    if pubkey_bytes.len() != 32 {
-        return Err(UpdaterError::InvalidSignature(format!(
-            "expected 32-byte ed25519 public key, got {}",
-            pubkey_bytes.len()
-        )));
-    }
-
-    let sig_bytes = BASE64
-        .decode(signature_b64.trim())
-        .map_err(|e| UpdaterError::InvalidSignature(format!("bad signature base64: {e}")))?;
-    if sig_bytes.len() != 64 {
-        return Err(UpdaterError::InvalidSignature(format!(
-            "expected 64-byte ed25519 signature, got {}",
-            sig_bytes.len()
-        )));
-    }
-
-    let public_key = UnparsedPublicKey::new(&ED25519, &pubkey_bytes);
-    public_key
-        .verify(payload, &sig_bytes)
-        .map_err(|_| UpdaterError::InvalidSignature("signature mismatch".to_string()))
-}
-
-/// Cryptographically verify `raw_manifest` using `signature_b64` BEFORE parsing JSON.
-pub fn parse_and_verify_manifest(
-    raw_manifest: &[u8],
-    signature_b64: &str,
-    public_key_b64: &str,
-) -> UpdaterResult<UpdateManifest> {
-    verify_ed25519_signature(raw_manifest, signature_b64, public_key_b64)?;
-    let manifest: UpdateManifest = serde_json::from_slice(raw_manifest)
-        .map_err(|e| UpdaterError::InvalidManifest(e.to_string()))?;
-    if manifest.version.trim().is_empty() {
-        return Err(UpdaterError::InvalidManifest(
-            "manifest version is empty".to_string(),
-        ));
-    }
-    Ok(manifest)
-}
-
 /// Compare two semver version strings (optional leading `v`), returning `true` iff `latest > current`.
 pub fn is_newer_version(current: &str, latest: &str) -> UpdaterResult<bool> {
     let cur = Version::parse(current.trim().trim_start_matches('v'))
@@ -476,7 +463,8 @@ pub fn is_newer_version(current: &str, latest: &str) -> UpdaterResult<bool> {
     Ok(lat > cur)
 }
 
-/// Validate that an update URL uses HTTPS (allowing loopback HTTP only when explicitly enabled in tests).
+/// Validate that an update URL uses HTTPS on an allowlisted GitHub host
+/// (allowing loopback HTTP only when explicitly enabled in tests).
 pub fn validate_download_url(url: &str, allow_http_loopback: bool) -> UpdaterResult<()> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
@@ -484,19 +472,32 @@ pub fn validate_download_url(url: &str, allow_http_loopback: bool) -> UpdaterRes
             "URL must be non-empty and contain no whitespace".to_string(),
         ));
     }
-    if trimmed.starts_with("https://") {
-        return Ok(());
-    }
+    let parsed =
+        Url::parse(trimmed).map_err(|e| UpdaterError::InvalidUrl(format!("malformed URL: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| UpdaterError::InvalidUrl("URL is missing host".to_string()))?
+        .to_ascii_lowercase();
+
     if allow_http_loopback
-        && (trimmed.starts_with("http://127.0.0.1:")
-            || trimmed.starts_with("http://localhost:")
-            || trimmed.starts_with("http://[::1]:"))
+        && matches!(parsed.scheme(), "http" | "https")
+        && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
     {
         return Ok(());
     }
-    Err(UpdaterError::InvalidUrl(format!(
-        "refusing non-HTTPS URL: {trimmed}"
-    )))
+    if parsed.scheme() != "https" {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "refusing non-HTTPS URL: {trimmed}"
+        )));
+    }
+    let allowed =
+        ALLOWED_GITHUB_HOSTS.contains(&host.as_str()) || host.ends_with(".githubusercontent.com");
+    if !allowed {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "update URL host '{host}' is not allowlisted"
+        )));
+    }
+    Ok(())
 }
 
 /// Compute lowercase hex SHA-256 digest of a file on disk using bounded streaming reads.
@@ -524,19 +525,41 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn build_http_client_chain(timeout: Duration) -> UpdaterResult<Vec<(&'static str, Client)>> {
+fn build_http_client_chain(
+    timeout: Duration,
+    allow_http_loopback: bool,
+) -> UpdaterResult<Vec<(&'static str, Client)>> {
     let user_agent = format!("TerraTTY/{}", env!("CARGO_PKG_VERSION"));
-    let proxy_client = Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .user_agent(user_agent.clone())
-        .build()
-        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+    let make_redirect = || {
+        RedirectPolicy::custom(move |attempt| {
+            if attempt.previous().len() >= 8 {
+                return attempt.error("too many update redirects");
+            }
+            match validate_download_url(attempt.url().as_str(), allow_http_loopback) {
+                Ok(()) => attempt.follow(),
+                Err(err) => attempt.error(err.to_string()),
+            }
+        })
+    };
+
     let direct_client = Client::builder()
         .no_proxy()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(timeout)
+        .user_agent(user_agent.clone())
+        .redirect(make_redirect())
+        .build()
+        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+
+    if allow_http_loopback {
+        return Ok(vec![("direct", direct_client)]);
+    }
+
+    let proxy_client = Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(timeout)
         .user_agent(user_agent)
+        .redirect(make_redirect())
         .build()
         .map_err(|e| UpdaterError::Network(e.to_string()))?;
     Ok(vec![
@@ -548,11 +571,17 @@ fn build_http_client_chain(timeout: Duration) -> UpdaterResult<Vec<(&'static str
 async fn send_get_with_proxy_fallback(
     url: &str,
     timeout: Duration,
+    allow_http_loopback: bool,
+    accept_header: Option<&str>,
 ) -> UpdaterResult<reqwest::Response> {
-    let clients = build_http_client_chain(timeout)?;
+    let clients = build_http_client_chain(timeout, allow_http_loopback)?;
     let mut last_err: Option<String> = None;
     for (idx, (channel, client)) in clients.iter().enumerate() {
-        match client.get(url).send().await {
+        let mut req = client.get(url);
+        if let Some(accept) = accept_header {
+            req = req.header("Accept", accept);
+        }
+        match req.send().await {
             Ok(resp) => {
                 if idx > 0 {
                     info!(channel, "update request succeeded via direct fallback");
@@ -574,81 +603,133 @@ async fn send_get_with_proxy_fallback(
     })))
 }
 
-/// Fetch and cryptographically verify the latest signed release manifest.
+/// Query GitHub Releases (`releases/latest`) and verify the platform asset checksum
+/// against `SHA256SUMS.txt` published on the same release tag.
 pub async fn check_for_update(config: &UpdaterConfig) -> UpdaterResult<UpdateCheckOutcome> {
-    validate_download_url(&config.manifest_url, config.allow_http_loopback)?;
-    validate_download_url(&config.signature_url, config.allow_http_loopback)?;
+    validate_download_url(&config.releases_api_url, config.allow_http_loopback)?;
+    validate_download_url(&config.download_base_url, config.allow_http_loopback)?;
 
-    let manifest_resp =
-        send_get_with_proxy_fallback(&config.manifest_url, MANIFEST_REQUEST_TIMEOUT).await?;
-    let manifest_status = manifest_resp.status();
-    if manifest_status.as_u16() == 404 {
+    let api_resp = send_get_with_proxy_fallback(
+        &config.releases_api_url,
+        MANIFEST_REQUEST_TIMEOUT,
+        config.allow_http_loopback,
+        Some("application/vnd.github+json"),
+    )
+    .await?;
+    let api_status = api_resp.status();
+    if api_status.as_u16() == 404 {
         return Err(UpdaterError::NotPublished(404));
     }
-    if !manifest_status.is_success() {
+    if !api_status.is_success() {
         return Err(UpdaterError::Network(format!(
-            "manifest HTTP status {}",
-            manifest_status.as_u16()
+            "GitHub Releases API HTTP status {}",
+            api_status.as_u16()
         )));
     }
-    let raw_manifest = manifest_resp
+    let raw_api = api_resp
         .bytes()
         .await
         .map_err(|e| UpdaterError::Network(e.to_string()))?;
-    if raw_manifest.len() > MAX_MANIFEST_BYTES {
+    if raw_api.len() > MAX_MANIFEST_BYTES * 4 {
         return Err(UpdaterError::InvalidManifest(
-            "manifest exceeds 256 KiB limit".to_string(),
+            "GitHub Releases API payload exceeded size limit".to_string(),
+        ));
+    }
+    let release: GithubLatestRelease = serde_json::from_slice(&raw_api)
+        .map_err(|e| UpdaterError::InvalidManifest(e.to_string()))?;
+    if release.draft {
+        return Err(UpdaterError::NotPublished(404));
+    }
+
+    let tag = release.tag_name.trim().to_string();
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    if latest_version.is_empty() {
+        return Err(UpdaterError::InvalidManifest(
+            "release tag_name is empty".to_string(),
         ));
     }
 
-    let sig_resp =
-        send_get_with_proxy_fallback(&config.signature_url, MANIFEST_REQUEST_TIMEOUT).await?;
-    let sig_status = sig_resp.status();
-    if sig_status.as_u16() == 404 {
-        return Err(UpdaterError::NotPublished(404));
-    }
-    if !sig_status.is_success() {
-        return Err(UpdaterError::Network(format!(
-            "signature HTTP status {}",
-            sig_status.as_u16()
-        )));
-    }
-    let sig_text = sig_resp
-        .text()
-        .await
-        .map_err(|e| UpdaterError::Network(e.to_string()))?;
-
-    let manifest = parse_and_verify_manifest(&raw_manifest, &sig_text, &config.public_key_b64)?;
-    let newer = is_newer_version(&config.current_version, &manifest.version)?;
+    let newer = is_newer_version(&config.current_version, &latest_version)?;
     if !newer {
         return Ok(UpdateCheckOutcome::UpToDate {
             current_version: config.current_version.clone(),
-            latest_version: manifest.version,
+            latest_version,
         });
     }
 
-    let asset = manifest
-        .platforms
-        .get(&config.platform_key)
-        .cloned()
+    let (asset_name, asset_kind) = platform_asset_spec(&config.platform_key)
         .ok_or_else(|| UpdaterError::UnsupportedPlatform(config.platform_key.clone()))?;
-    validate_download_url(&asset.url, config.allow_http_loopback)?;
 
-    let release_url = if manifest.release_url.trim().is_empty() {
-        DEFAULT_RELEASES_PAGE_URL.to_string()
-    } else {
-        manifest.release_url
-    };
+    let base = config.download_base_url.trim_end_matches('/');
+    let checksums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .map(|a| a.browser_download_url.clone())
+        .unwrap_or_else(|| format!("{base}/{tag}/SHA256SUMS.txt"));
+    validate_download_url(&checksums_url, config.allow_http_loopback)?;
+
+    let matched_asset = release.assets.iter().find(|a| a.name == asset_name);
+    let asset_url = matched_asset
+        .map(|a| a.browser_download_url.clone())
+        .unwrap_or_else(|| format!("{base}/{tag}/{asset_name}"));
+    let asset_size = matched_asset.map(|a| a.size).unwrap_or(0);
+    validate_download_url(&asset_url, config.allow_http_loopback)?;
+
+    let sums_resp = send_get_with_proxy_fallback(
+        &checksums_url,
+        MANIFEST_REQUEST_TIMEOUT,
+        config.allow_http_loopback,
+        None,
+    )
+    .await?;
+    let sums_status = sums_resp.status();
+    if sums_status.as_u16() == 404 {
+        return Err(UpdaterError::InvalidManifest(
+            "SHA256SUMS.txt not found on latest release".to_string(),
+        ));
+    }
+    if !sums_status.is_success() {
+        return Err(UpdaterError::Network(format!(
+            "SHA256SUMS.txt HTTP status {}",
+            sums_status.as_u16()
+        )));
+    }
+    let sums_bytes = sums_resp
+        .bytes()
+        .await
+        .map_err(|e| UpdaterError::Network(e.to_string()))?;
+    if sums_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(UpdaterError::InvalidManifest(
+            "SHA256SUMS.txt exceeds 256 KiB limit".to_string(),
+        ));
+    }
+    let sums_text = String::from_utf8(sums_bytes.to_vec()).map_err(|_| {
+        UpdaterError::InvalidManifest("SHA256SUMS.txt is not valid UTF-8".to_string())
+    })?;
+    let sha256 = parse_sha256sums(&sums_text, asset_name).ok_or_else(|| {
+        UpdaterError::InvalidManifest(format!("SHA256SUMS.txt is missing digest for {asset_name}"))
+    })?;
+
+    let release_url = release
+        .html_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASES_PAGE_URL.to_string());
 
     Ok(UpdateCheckOutcome::UpdateAvailable(AvailableUpdate {
         current_version: config.current_version.clone(),
-        latest_version: manifest.version,
-        tag: manifest.tag,
-        pub_date: manifest.pub_date,
-        notes: manifest.notes,
+        latest_version,
+        tag,
+        pub_date: release.published_at.unwrap_or_default(),
+        notes: release.body.unwrap_or_default(),
         release_url,
         platform_key: config.platform_key.clone(),
-        asset,
+        asset: UpdatePlatformAsset {
+            url: asset_url,
+            sha256,
+            size: asset_size,
+            kind: asset_kind,
+        },
     }))
 }
 
@@ -715,6 +796,7 @@ where
         } else {
             None
         },
+        config.allow_http_loopback,
         &cancel,
         &mut on_progress,
     )
@@ -776,6 +858,7 @@ async fn stream_download_and_hash<F>(
     url: &str,
     dest_path: &Path,
     expected_size: Option<u64>,
+    allow_http_loopback: bool,
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> UpdaterResult<String>
@@ -785,7 +868,9 @@ where
     if cancel.load(Ordering::Acquire) {
         return Err(UpdaterError::Cancelled);
     }
-    let mut response = send_get_with_proxy_fallback(url, DOWNLOAD_REQUEST_TIMEOUT).await?;
+    let mut response =
+        send_get_with_proxy_fallback(url, DOWNLOAD_REQUEST_TIMEOUT, allow_http_loopback, None)
+            .await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -1676,8 +1761,7 @@ fn sanitize_version_segment(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::collections::BTreeMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1727,59 +1811,43 @@ mod tests {
     }
 
     #[test]
-    fn embedded_public_key_decodes_to_32_bytes() {
-        let bytes = BASE64.decode(UPDATER_PUBLIC_KEY_B64).unwrap();
-        assert_eq!(bytes.len(), 32);
-    }
-
-    #[test]
-    fn manifest_parses_both_macos_kind_variants_and_matches_release_workflow() {
-        for mac_kind in ["mac_os_app_zip", "macos_app_zip"] {
-            let raw = format!(
-                r#"{{
-                  "version": "0.2.4",
-                  "tag": "v0.2.4",
-                  "pub_date": "2026-12-02T04:05:42Z",
-                  "notes": "Release",
-                  "release_url": "https://github.com/Nexusyyan/terratty/releases/tag/v0.2.4",
-                  "platforms": {{
-                    "macos-aarch64": {{
-                      "url": "https://github.com/Nexusyyan/terratty/releases/download/v0.2.4/TerraTTY-macos-arm64.zip",
-                      "sha256": "{}",
-                      "size": 9379594,
-                      "kind": "{mac_kind}"
-                    }},
-                    "windows-x86_64": {{
-                      "url": "https://github.com/Nexusyyan/terratty/releases/download/v0.2.4/terratty.exe",
-                      "sha256": "{}",
-                      "size": 21810688,
-                      "kind": "windows_exe"
-                    }}
-                  }}
-                }}"#,
-                "a".repeat(64),
-                "b".repeat(64),
-            );
-            let parsed: UpdateManifest = serde_json::from_str(&raw).expect("parse manifest");
-            assert_eq!(
-                parsed.platforms["macos-aarch64"].kind,
-                UpdateAssetKind::MacOsAppZip
-            );
-            assert_eq!(
-                parsed.platforms["windows-x86_64"].kind,
-                UpdateAssetKind::WindowsExe
-            );
-        }
-
-        // Guard against future drift between release.yml and Rust UpdateAssetKind serde names.
-        let workflow = include_str!("../../../.github/workflows/release.yml");
-        assert!(
-            workflow.contains(r#"asset_entry("TerraTTY-macos-arm64.zip", "mac_os_app_zip")"#),
-            "release.yml must emit canonical mac_os_app_zip for backwards compatibility"
+    fn sha256sums_parser_and_workflow_asset_contract() {
+        let hash_mac = "a".repeat(64);
+        let hash_win = "ABCDEF01".repeat(8);
+        let sums = format!(
+            "# TerraTTY checksums\n\
+             {hash_mac}  *./TerraTTY-macos-arm64.zip\n\
+             {hash_win}  terratty.exe\n\
+             deadbeef  invalid.bin\n"
         );
+        assert_eq!(
+            parse_sha256sums(&sums, "TerraTTY-macos-arm64.zip"),
+            Some(hash_mac)
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "terratty.exe"),
+            Some(hash_win.to_ascii_lowercase())
+        );
+        assert_eq!(parse_sha256sums(&sums, "invalid.bin"), None);
+        assert_eq!(parse_sha256sums(&sums, "missing.zip"), None);
+
+        assert_eq!(
+            platform_asset_spec("macos-aarch64"),
+            Some(("TerraTTY-macos-arm64.zip", UpdateAssetKind::MacOsAppZip))
+        );
+        assert_eq!(
+            platform_asset_spec("windows-x86_64"),
+            Some(("terratty.exe", UpdateAssetKind::WindowsExe))
+        );
+
+        // Guard against drift between release.yml and SHA256SUMS.txt asset names.
+        let workflow = include_str!("../../../.github/workflows/release.yml");
+        assert!(workflow.contains("TerraTTY-macos-arm64.zip"));
+        assert!(workflow.contains("terratty.exe"));
+        assert!(workflow.contains("SHA256SUMS.txt"));
         assert!(
-            workflow.contains(r#"asset_entry("terratty.exe", "windows_exe")"#),
-            "release.yml must emit canonical windows_exe"
+            !workflow.contains("TERRATTY_UPDATER_PRIVATE_KEY"),
+            "release.yml must not require an offline updater private key"
         );
     }
 
@@ -1791,70 +1859,90 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "0.1.9").unwrap());
 
         assert!(validate_download_url("https://github.com/Nexusyyan/terratty", false).is_ok());
+        assert!(validate_download_url(DEFAULT_RELEASES_API_URL, false).is_ok());
+        assert!(
+            validate_download_url(
+                "https://release-assets.githubusercontent.com/assets/terratty.exe",
+                false
+            )
+            .is_ok()
+        );
+        assert!(validate_download_url("https://evil.example.com/terratty.exe", false).is_err());
         assert!(validate_download_url("http://github.com/Nexusyyan/terratty", false).is_err());
-        assert!(validate_download_url("http://127.0.0.1:8080/latest.json", false).is_err());
-        assert!(validate_download_url("http://127.0.0.1:8080/latest.json", true).is_ok());
+        assert!(validate_download_url("http://127.0.0.1:8080/releases/latest", false).is_err());
+        assert!(validate_download_url("http://127.0.0.1:8080/releases/latest", true).is_ok());
     }
 
     #[tokio::test]
-    async fn signed_manifest_check_download_and_tamper_rejection() {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_b64 = BASE64.encode(keypair.public_key().as_ref());
-
-        // Synthetic valid Windows x86_64 PE payload (MZ + e_lfanew + PE\0\0 + AMD64 + >=64 KiB).
+    async fn github_release_sha256sums_check_download_and_tamper_rejection() {
         let payload = build_synthetic_pe(PE_MACHINE_AMD64, MIN_WINDOWS_PE_BYTES as usize + 1024);
         let payload_sha = encode_hex_lower(&Sha256::digest(&payload));
+        let good_sums = format!("{payload_sha}  terratty.exe\n");
+        let missing_sums = format!("{}  TerraTTY-macos-arm64.zip\n", "a".repeat(64));
 
-        let mut routes = BTreeMap::new();
-        routes.insert("/terratty.exe".to_string(), payload.clone());
-
-        // Start listener first to get bound port, then sign manifest with real URL.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let _ = addr;
-
-        // Use two-step server so URLs match the listening address cleanly.
-        let (base_url, server_handle) = start_mock_release_server(routes).await;
-        let payload_url = format!("{base_url}/terratty.exe");
-
-        let mut platforms = BTreeMap::new();
-        platforms.insert(
-            "windows-x86_64".to_string(),
-            UpdatePlatformAsset {
-                url: payload_url.clone(),
-                sha256: payload_sha.clone(),
-                size: payload.len() as u64,
-                kind: UpdateAssetKind::WindowsExe,
-            },
+        let mut payload_routes = BTreeMap::new();
+        payload_routes.insert("/v0.2.0/terratty.exe".to_string(), payload.clone());
+        payload_routes.insert("/v0.2.0/SHA256SUMS.txt".to_string(), good_sums.into_bytes());
+        payload_routes.insert(
+            "/missing/v0.2.0/SHA256SUMS.txt".to_string(),
+            missing_sums.into_bytes(),
         );
-        let manifest = UpdateManifest {
-            version: "0.2.0".to_string(),
-            tag: "v0.2.0".to_string(),
-            pub_date: "2026-11-30T00:00:00Z".to_string(),
-            notes: "Windows monitor and auto-update".to_string(),
-            release_url: "https://github.com/Nexusyyan/terratty/releases/tag/v0.2.0".to_string(),
-            platforms,
-        };
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
-        let sig_b64 = BASE64.encode(keypair.sign(&manifest_bytes).as_ref());
+        let (dl_base, dl_handle) = start_mock_release_server(payload_routes).await;
 
-        // Serve manifest + sig + payload on a fresh server.
-        let mut full_routes = BTreeMap::new();
-        full_routes.insert("/latest.json".to_string(), manifest_bytes.clone());
-        full_routes.insert("/latest.json.sig".to_string(), sig_b64.as_bytes().to_vec());
-        let mut tampered_manifest = manifest_bytes.clone();
-        tampered_manifest[0] = b' ';
-        full_routes.insert("/tampered.json".to_string(), tampered_manifest);
+        let release_json = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "published_at": "2026-12-27T00:00:00Z",
+            "body": "### What's Changed\n- **updater**: unified SHA256SUMS flow",
+            "html_url": "https://github.com/Nexusyyan/terratty/releases/tag/v0.2.0",
+            "draft": false,
+            "assets": [
+                {
+                    "name": "terratty.exe",
+                    "browser_download_url": format!("{dl_base}/v0.2.0/terratty.exe"),
+                    "size": payload.len()
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{dl_base}/v0.2.0/SHA256SUMS.txt"),
+                    "size": 80
+                }
+            ]
+        });
+        let missing_entry_json = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "draft": false,
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{dl_base}/missing/v0.2.0/SHA256SUMS.txt"),
+                    "size": 80
+                }
+            ]
+        });
+        let draft_json = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "draft": true,
+            "assets": []
+        });
 
-        let (meta_base, meta_handle) = start_mock_release_server(full_routes).await;
+        let mut api_routes = BTreeMap::new();
+        api_routes.insert(
+            "/releases/latest".to_string(),
+            serde_json::to_vec(&release_json).unwrap(),
+        );
+        api_routes.insert(
+            "/releases/missing-sum".to_string(),
+            serde_json::to_vec(&missing_entry_json).unwrap(),
+        );
+        api_routes.insert(
+            "/releases/draft".to_string(),
+            serde_json::to_vec(&draft_json).unwrap(),
+        );
+        let (api_base, api_handle) = start_mock_release_server(api_routes).await;
 
         let cfg = UpdaterConfig {
-            manifest_url: format!("{meta_base}/latest.json"),
-            signature_url: format!("{meta_base}/latest.json.sig"),
-            public_key_b64: pub_b64.clone(),
+            releases_api_url: format!("{api_base}/releases/latest"),
+            download_base_url: dl_base.clone(),
             current_version: "0.1.0".to_string(),
             platform_key: "windows-x86_64".to_string(),
             allow_http_loopback: true,
@@ -1867,6 +1955,7 @@ mod tests {
             other => panic!("expected UpdateAvailable, got {other:?}"),
         };
         assert_eq!(available.latest_version, "0.2.0");
+        assert_eq!(available.asset.sha256, payload_sha);
 
         // 2. Streaming download + SHA-256 verification + progress callbacks
         let mut last_progress = 0u64;
@@ -1888,15 +1977,23 @@ mod tests {
             UpdateCheckOutcome::UpToDate { .. }
         ));
 
-        // 4. Tampered manifest MUST be rejected by Ed25519 signature check
-        let mut tampered_cfg = cfg.clone();
-        tampered_cfg.manifest_url = format!("{meta_base}/tampered.json");
+        // 4. Missing checksum entry MUST fail closed
+        let mut missing_cfg = cfg.clone();
+        missing_cfg.releases_api_url = format!("{api_base}/releases/missing-sum");
         assert!(matches!(
-            check_for_update(&tampered_cfg).await,
-            Err(UpdaterError::InvalidSignature(_))
+            check_for_update(&missing_cfg).await,
+            Err(UpdaterError::InvalidManifest(_))
         ));
 
-        // 5. Checksum mismatch MUST be rejected and staging dir cleaned up
+        // 5. Draft release treated as NotPublished
+        let mut draft_cfg = cfg.clone();
+        draft_cfg.releases_api_url = format!("{api_base}/releases/draft");
+        assert!(matches!(
+            check_for_update(&draft_cfg).await,
+            Err(UpdaterError::NotPublished(404))
+        ));
+
+        // 6. Checksum mismatch MUST be rejected and staging dir cleaned up
         let mut bad_update = available.clone();
         bad_update.asset.sha256 = "0".repeat(64);
         assert!(matches!(
@@ -1904,8 +2001,8 @@ mod tests {
             Err(UpdaterError::ChecksumMismatch { .. })
         ));
 
-        meta_handle.abort();
-        server_handle.abort();
+        api_handle.abort();
+        dl_handle.abort();
     }
 
     fn build_synthetic_pe(machine: u16, total_len: usize) -> Vec<u8> {
@@ -1930,76 +2027,6 @@ mod tests {
             writer.write_all(data).unwrap();
         }
         writer.finish().unwrap();
-    }
-
-    #[cfg(target_os = "macos")]
-    fn locate_openssl3() -> Option<PathBuf> {
-        let candidates = [
-            PathBuf::from("openssl"),
-            PathBuf::from("/opt/homebrew/opt/openssl@3/bin/openssl"),
-            PathBuf::from("/usr/local/opt/openssl@3/bin/openssl"),
-        ];
-        for candidate in candidates {
-            if let Ok(out) = Command::new(&candidate).arg("version").output()
-                && out.status.success()
-                && String::from_utf8_lossy(&out.stdout).starts_with("OpenSSL 3.")
-            {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn openssl3_ed25519_signature_matches_ring_verifier() {
-        let Some(openssl) = locate_openssl3() else {
-            return;
-        };
-        let tmp = std::env::temp_dir().join(format!("terratty-ed25519-test-{}", Uuid::new_v4()));
-        fs::create_dir_all(&tmp).unwrap();
-        let key_path = tmp.join("priv.pem");
-        let msg_path = tmp.join("latest.json");
-        let sig_path = tmp.join("latest.json.sig");
-
-        let msg = b"{\"version\":\"0.2.0\",\"tag\":\"v0.2.0\",\"platforms\":{}}";
-        fs::write(&msg_path, msg).unwrap();
-
-        assert!(
-            Command::new(&openssl)
-                .args(["genpkey", "-algorithm", "ED25519", "-out"])
-                .arg(&key_path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let pub_der = Command::new(&openssl)
-            .args(["pkey", "-in"])
-            .arg(&key_path)
-            .args(["-pubout", "-outform", "DER"])
-            .output()
-            .unwrap();
-        assert!(pub_der.status.success());
-        let raw_pub = &pub_der.stdout[pub_der.stdout.len() - 32..];
-        let pub_b64 = BASE64.encode(raw_pub);
-
-        assert!(
-            Command::new(&openssl)
-                .args(["pkeyutl", "-sign", "-inkey"])
-                .arg(&key_path)
-                .args(["-rawin", "-in"])
-                .arg(&msg_path)
-                .args(["-out"])
-                .arg(&sig_path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let raw_sig = fs::read(&sig_path).unwrap();
-        let sig_b64 = BASE64.encode(&raw_sig);
-
-        verify_ed25519_signature(msg, &sig_b64, &pub_b64).unwrap();
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
