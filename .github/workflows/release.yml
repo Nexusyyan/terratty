@@ -20,6 +20,16 @@ on:
         required: false
         type: boolean
         default: false
+      skip_macos:
+        description: "Skip hosted macOS build (Plan B hybrid: build & upload macOS locally)"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Publish GitHub Release as Draft (forced true when skip_macos=true)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,6 +48,7 @@ env:
 jobs:
   build-macos:
     name: Build macOS (arm64)
+    if: ${{ inputs.skip_macos != true }}
     runs-on: macos-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -147,6 +158,8 @@ jobs:
   build-windows:
     name: Build Windows (x64)
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -194,6 +207,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run fast pre-release checks
+        id: meta
         shell: pwsh
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -246,6 +260,7 @@ jobs:
             throw ("Non-ASCII bytes found in: " + ($nonAscii -join ", "))
           }
           Write-Host "OK: tag $tag aligned with Cargo.toml ($cargoVersion); tracked source files are pure 7-bit ASCII."
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run Rust verification (single-round release gate)
         if: ${{ inputs.skip_rust_checks != true }}
@@ -278,7 +293,7 @@ jobs:
   publish:
     name: Sign & Publish GitHub Release
     needs: [build-macos, build-windows]
-    if: ${{ inputs.dry_run != true }}
+    if: ${{ always() && !cancelled() && inputs.dry_run != true && needs.build-windows.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -295,13 +310,18 @@ jobs:
       - name: Generate SHA256SUMS.txt and Ed25519-signed latest.json
         working-directory: release-files
         env:
-          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag || needs.build-windows.outputs.tag }}
           GH_REPOSITORY: ${{ github.repository }}
+          SKIP_MACOS: ${{ inputs.skip_macos == true }}
           TERRATTY_UPDATER_PRIVATE_KEY: ${{ secrets.TERRATTY_UPDATER_PRIVATE_KEY }}
           EXPECTED_PUBLIC_KEY_B64: "bW5CncQHtWhSfYzsIfUW58E1QqkEf4BRpipy97dzh10="
         run: |
           set -euo pipefail
-          sha256sum TerraTTY-macos-arm64.zip TerraTTY-windows-x64-portable.zip terratty.exe > SHA256SUMS.txt
+          if [[ "${SKIP_MACOS}" == "true" ]]; then
+            sha256sum TerraTTY-windows-x64-portable.zip terratty.exe > SHA256SUMS.txt
+          else
+            sha256sum TerraTTY-macos-arm64.zip TerraTTY-windows-x64-portable.zip terratty.exe > SHA256SUMS.txt
+          fi
           cat SHA256SUMS.txt
 
           python3 - <<'PY'
@@ -408,16 +428,18 @@ jobs:
                   "kind": kind,
               }
 
+          platforms = {}
+          if Path("TerraTTY-macos-arm64.zip").is_file():
+              platforms["macos-aarch64"] = asset_entry("TerraTTY-macos-arm64.zip", "mac_os_app_zip")
+          platforms["windows-x86_64"] = asset_entry("terratty.exe", "windows_exe")
+
           manifest = {
               "version": version,
               "tag": tag,
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "notes": in_app_notes,
               "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "platforms": {
-                  "macos-aarch64": asset_entry("TerraTTY-macos-arm64.zip", "mac_os_app_zip"),
-                  "windows-x86_64": asset_entry("terratty.exe", "windows_exe"),
-              },
+              "platforms": platforms,
           }
           Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
@@ -437,7 +459,9 @@ jobs:
               "### SHA-256 Checksums",
               "| File | SHA-256 |",
               "| :--- | :--- |",
+              "<!-- HYBRID_SHA256_TABLE_START -->",
               *rows,
+              "<!-- HYBRID_SHA256_TABLE_END -->",
               "",
           ])
           Path("../release-notes.md").write_text(notes_md, encoding="utf-8")
@@ -471,12 +495,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag || needs.build-windows.outputs.tag }}
+          IS_DRAFT: ${{ inputs.draft == true || inputs.skip_macos == true }}
         run: |
           set -euo pipefail
-          PRERELEASE_ARGS=()
+          EXTRA_ARGS=()
+          if [[ "${IS_DRAFT}" == "true" ]]; then
+            EXTRA_ARGS+=(--draft)
+          fi
           if [[ "${RELEASE_TAG}" == *-* ]]; then
-            PRERELEASE_ARGS+=(--prerelease)
+            EXTRA_ARGS+=(--prerelease)
           fi
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
@@ -489,5 +517,5 @@ jobs:
               --title "TerraTTY ${RELEASE_TAG}" \
               --notes-file release-notes.md \
               --target "${GITHUB_SHA}" \
-              "${PRERELEASE_ARGS[@]}"
+              "${EXTRA_ARGS[@]}"
           fi
