@@ -23,7 +23,7 @@ use gpui_kit::{
     StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, outline, point, px, size,
 };
-use terratty_core::{HostProfile, SharedRuntime};
+use terratty_core::{HostProfile, SharedRuntime, ShortcutAction, ShortcutBinding, ShortcutScope};
 #[cfg(target_os = "windows")]
 use terratty_pty::ElevatedPty;
 use terratty_pty::{
@@ -43,7 +43,7 @@ use uuid::Uuid;
 use crate::session::{SavedTerminalPane, build_posix_ssh_cd_command};
 use crate::ssh_progress::{SshAttemptOrigin, SshAttemptStatus};
 use crate::ssh_progress_view::{InTabProgressCallbacks, render_terminal_ssh_progress_overlay};
-use crate::state::AppState;
+use crate::state::{AppState, keystroke_to_shortcut_binding};
 use crate::theme::{RADIUS_MD, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla};
 
 const PADDING_X: f32 = 14.0;
@@ -95,6 +95,15 @@ pub enum TerminalViewEvent {
     OpenProgressWindow(Option<Uuid>),
     EditHost(Uuid),
     Toast(String),
+    TriggerShortcut(ShortcutAction),
+}
+
+/// Outcome of evaluating a configured shortcut inside `TerminalView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalShortcutOutcome {
+    Handled,
+    BubbleToWorkspace,
+    PassThroughToPty,
 }
 
 /// Session origin descriptor for display, icons, and reconnect logic.
@@ -2683,6 +2692,15 @@ impl TerminalView {
             cx.propagate();
             return;
         }
+        if let Ok(binding) = ShortcutBinding::from_parts(true, false, false, false, "c")
+            && let Some(action) = self.app_state.read(cx).settings.match_shortcut(&binding)
+            && !matches!(
+                self.dispatch_configured_shortcut(action, &binding, true, window, cx),
+                TerminalShortcutOutcome::PassThroughToPty
+            )
+        {
+            return;
+        }
         self.dispatch_terminal_key(
             KeyInput::Char('c'),
             TermModifiers {
@@ -2704,11 +2722,10 @@ impl TerminalView {
             cx.propagate();
             return;
         }
-        let selected = self.engine.lock().ok().and_then(|e| e.selected_text());
-        if let Some(text) = selected
-            && !text.is_empty()
+        if let Ok(binding) = ShortcutBinding::from_parts(false, false, false, true, "c")
+            && let Some(action) = self.app_state.read(cx).settings.match_shortcut(&binding)
         {
-            crate::clipboard::write_text(text, cx);
+            let _ = self.dispatch_configured_shortcut(action, &binding, true, window, cx);
         }
     }
 
@@ -2723,6 +2740,22 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Clear scrollback history and visible screen above the active prompt line.
+    pub fn clear_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.show_ssh_progress {
+            return;
+        }
+        self.finish_selection_drag(cx);
+        let cleared = self
+            .engine
+            .lock()
+            .map(|mut eng| eng.clear_screen_and_scrollback())
+            .unwrap_or(false);
+        if cleared {
+            cx.notify();
+        }
+    }
+
     fn handle_select_all_action(
         &mut self,
         _: &TerminalSelectAll,
@@ -2733,7 +2766,112 @@ impl TerminalView {
             cx.propagate();
             return;
         }
-        self.select_all_terminal(cx);
+        let binding = if cfg!(target_os = "macos") {
+            ShortcutBinding::from_parts(false, false, false, true, "a")
+        } else {
+            ShortcutBinding::from_parts(true, false, true, false, "a")
+        };
+        if let Ok(binding) = binding
+            && let Some(action) = self.app_state.read(cx).settings.match_shortcut(&binding)
+        {
+            let _ = self.dispatch_configured_shortcut(action, &binding, true, window, cx);
+        }
+    }
+
+    fn paste_clipboard_into_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let modes = self
+                .engine
+                .lock()
+                .map(|e| e.input_modes())
+                .unwrap_or_default();
+            let bytes = encode_paste(&text, modes);
+            self.write_bytes(&bytes, cx);
+            if let Ok(mut eng) = self.engine.lock() {
+                eng.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+    }
+
+    fn dispatch_configured_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        binding: &ShortcutBinding,
+        from_gpui_action: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TerminalShortcutOutcome {
+        match action {
+            ShortcutAction::TerminalSelectAll => {
+                if self.focus_handle.is_focused(window) {
+                    self.select_all_terminal(cx);
+                    TerminalShortcutOutcome::Handled
+                } else {
+                    TerminalShortcutOutcome::PassThroughToPty
+                }
+            }
+            ShortcutAction::TerminalFind => {
+                self.toggle_search(window, cx);
+                TerminalShortcutOutcome::Handled
+            }
+            ShortcutAction::TerminalPaste => {
+                self.paste_clipboard_into_terminal(cx);
+                TerminalShortcutOutcome::Handled
+            }
+            ShortcutAction::TerminalCopy => {
+                let selected = self.engine.lock().ok().and_then(|e| e.selected_text());
+                if let Some(text) = selected
+                    && !text.is_empty()
+                {
+                    crate::clipboard::write_text(text, cx);
+                    TerminalShortcutOutcome::Handled
+                } else if binding.is_bare_ctrl_letter() {
+                    // Allow Ctrl+C to send SIGINT when no text is selected.
+                    TerminalShortcutOutcome::PassThroughToPty
+                } else {
+                    TerminalShortcutOutcome::Handled
+                }
+            }
+            ShortcutAction::TerminalClear => {
+                self.clear_terminal(cx);
+                TerminalShortcutOutcome::Handled
+            }
+            ShortcutAction::TerminalScrollPageUp => {
+                if let Ok(mut eng) = self.engine.lock() {
+                    eng.scroll_page_up();
+                }
+                cx.notify();
+                TerminalShortcutOutcome::Handled
+            }
+            ShortcutAction::TerminalScrollPageDown => {
+                if let Ok(mut eng) = self.engine.lock() {
+                    eng.scroll_page_down();
+                }
+                cx.notify();
+                TerminalShortcutOutcome::Handled
+            }
+            _ if action.scope() == ShortcutScope::Global => {
+                let should_yield = self
+                    .app_state
+                    .read(cx)
+                    .settings
+                    .should_yield_terminal_shortcut(action, binding);
+                if should_yield {
+                    if from_gpui_action {
+                        cx.emit(TerminalViewEvent::TriggerShortcut(action));
+                        TerminalShortcutOutcome::Handled
+                    } else {
+                        TerminalShortcutOutcome::BubbleToWorkspace
+                    }
+                } else {
+                    TerminalShortcutOutcome::PassThroughToPty
+                }
+            }
+            _ => TerminalShortcutOutcome::PassThroughToPty,
+        }
     }
 
     fn handle_key_down(
@@ -2743,83 +2881,25 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        let primary_cmd = if cfg!(target_os = "macos") {
-            ks.modifiers.platform
-        } else {
-            ks.modifiers.control && ks.modifiers.shift
-        };
 
-        // App shortcuts handled before PTY encoding.
-        if primary_cmd && ks.key.eq_ignore_ascii_case("a") && self.focus_handle.is_focused(window) {
-            self.select_all_terminal(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if primary_cmd && ks.key.eq_ignore_ascii_case("f") {
-            self.toggle_search(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if primary_cmd && ks.key.eq_ignore_ascii_case("v") {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                let modes = self
-                    .engine
-                    .lock()
-                    .map(|e| e.input_modes())
-                    .unwrap_or_default();
-                let bytes = encode_paste(&text, modes);
-                self.write_bytes(&bytes, cx);
-                if let Ok(mut eng) = self.engine.lock() {
-                    eng.scroll_to_bottom();
-                }
-                cx.notify();
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if primary_cmd && ks.key.eq_ignore_ascii_case("c") {
-            let selected = self.engine.lock().ok().and_then(|e| e.selected_text());
-            if let Some(text) = selected
-                && !text.is_empty()
-            {
-                crate::clipboard::write_text(text, cx);
-                cx.stop_propagation();
-                return;
-            }
-        }
-        if primary_cmd
-            && (ks.key.eq_ignore_ascii_case("k")
-                || ks.key.eq_ignore_ascii_case("s")
-                || (cfg!(target_os = "windows")
-                    && (ks.key.eq_ignore_ascii_case("t") || ks.key.eq_ignore_ascii_case("l"))))
+        // App and terminal shortcuts resolved from user-customizable keybindings before PTY encoding.
+        if let Ok(binding) = keystroke_to_shortcut_binding(ks)
+            && let Some(action) = self.app_state.read(cx).settings.match_shortcut(&binding)
         {
-            // Let WorkspaceView handle Command Palette (Cmd/Ctrl+Shift+K),
-            // Quick Scripts drawer (Cmd/Ctrl+Shift+S), Windows Admin Terminal (Ctrl+Shift+T),
-            // and Windows WSL Terminal (Ctrl+Shift+L).
-            return;
-        }
-        if ks.modifiers.platform {
-            // Preserve macOS window/app shortcuts (Cmd+T, Cmd+B, Cmd+,, Cmd+Q).
-            return;
+            match self.dispatch_configured_shortcut(action, &binding, false, window, cx) {
+                TerminalShortcutOutcome::Handled => {
+                    cx.stop_propagation();
+                    return;
+                }
+                TerminalShortcutOutcome::BubbleToWorkspace => {
+                    return;
+                }
+                TerminalShortcutOutcome::PassThroughToPty => {}
+            }
         }
 
-        // Shift+PageUp / Shift+PageDown for scrollback navigation.
-        if ks.modifiers.shift && ks.key == "pageup" {
-            if let Ok(mut eng) = self.engine.lock() {
-                eng.scroll_page_up();
-            }
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-        if ks.modifiers.shift && ks.key == "pagedown" {
-            if let Ok(mut eng) = self.engine.lock() {
-                eng.scroll_page_down();
-            }
-            cx.notify();
-            cx.stop_propagation();
+        if ks.modifiers.platform {
+            // Preserve macOS window/app shortcuts (e.g. Cmd+Q) and never send raw Cmd+key to PTY.
             return;
         }
 

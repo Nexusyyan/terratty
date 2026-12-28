@@ -398,12 +398,30 @@ impl SshProgressWindowView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        let cmd = if cfg!(target_os = "macos") {
-            ks.modifiers.platform
-        } else {
-            ks.modifiers.control
-        };
-        if cmd && ks.key.eq_ignore_ascii_case("w") {
+        let matched_close = crate::state::keystroke_to_shortcut_binding(ks)
+            .ok()
+            .is_some_and(|binding| {
+                let settings = &self.app_state.read(cx).settings;
+                if settings.match_shortcut(&binding)
+                    == Some(terratty_core::ShortcutAction::CloseTab)
+                {
+                    return true;
+                }
+                if settings
+                    .resolve_shortcut(terratty_core::ShortcutAction::CloseTab)
+                    .binding
+                    .is_none()
+                {
+                    let cmd = if cfg!(target_os = "macos") {
+                        ks.modifiers.platform
+                    } else {
+                        ks.modifiers.control
+                    };
+                    return cmd && ks.key.eq_ignore_ascii_case("w");
+                }
+                false
+            });
+        if matched_close {
             window.remove_window();
             cx.stop_propagation();
         }

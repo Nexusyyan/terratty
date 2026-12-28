@@ -10,7 +10,8 @@ use terratty_core::{
     AppSettings, AuthMethod, AvailableUpdate, CoreResult, ForwardRule, HostGroup, HostOs,
     HostProfile, I18n, KeyringSecretStore, KnownHostEntry, Locale, MemorySecretStore,
     MemorySnapshot, QuickScript, ScriptParam, SecretStore, SecretString, SharedRuntime,
-    StagedUpdate, TagColor, ThemeMode, Vault, current_memory_snapshot,
+    ShortcutBinding, ShortcutValidationError, StagedUpdate, TagColor, ThemeMode, Vault,
+    current_memory_snapshot,
 };
 use terratty_forward::{
     ForwardError, ForwardHandle, ForwardManager, ForwardResult, SshSessionConnectedCallback,
@@ -61,10 +62,25 @@ pub enum StartupPanel {
     SshProgress,
     Settings,
     SettingsTerminal,
+    SettingsShortcuts,
     SettingsVault,
     SettingsAutomation,
     SettingsUpdates,
     Palette,
+}
+
+/// Convert a GPUI [`gpui_kit::Keystroke`] into a canonical [`ShortcutBinding`] for matching
+/// or recording custom shortcuts.
+pub fn keystroke_to_shortcut_binding(
+    ks: &gpui_kit::Keystroke,
+) -> Result<ShortcutBinding, ShortcutValidationError> {
+    ShortcutBinding::from_parts(
+        ks.modifiers.control,
+        ks.modifiers.alt,
+        ks.modifiers.shift,
+        ks.modifiers.platform,
+        &ks.key,
+    )
 }
 
 impl StartupPanel {
@@ -83,6 +99,7 @@ impl StartupPanel {
             "ssh-progress" | "ssh_progress" | "progress" => Some(Self::SshProgress),
             "settings" | "settings-appearance" => Some(Self::Settings),
             "settings-terminal" => Some(Self::SettingsTerminal),
+            "settings-shortcuts" | "shortcuts" | "keybindings" => Some(Self::SettingsShortcuts),
             "settings-vault" => Some(Self::SettingsVault),
             "settings-ai" | "settings-mcp" | "settings-automation" => {
                 Some(Self::SettingsAutomation)
@@ -1166,6 +1183,14 @@ impl AppState {
         Ok(())
     }
 
+    /// Reload persisted settings and locale from SQLite (used for external CLI/MCP hot-reload
+    /// and encrypted vault imports without clobbering startup CLI overrides).
+    pub fn reload_settings_from_vault(&mut self) -> CoreResult<()> {
+        self.settings = self.vault.load_settings()?;
+        self.i18n = I18n::new(self.settings.locale);
+        Ok(())
+    }
+
     /// Detect commits written by external `terratty cli` / `terratty mcp` processes
     /// via SQLite `PRAGMA data_version` and hot-reload vault collections into memory.
     pub fn sync_external_vault_changes(&mut self) -> bool {
@@ -1179,6 +1204,7 @@ impl AppState {
         if self.reload_all().is_err() {
             return false;
         }
+        let _ = self.reload_settings_from_vault();
         // Stop any running forwards whose host or rule was deleted externally via CLI/MCP.
         let live_host_ids: HashSet<Uuid> = self.hosts.iter().map(|h| h.id).collect();
         let live_rule_ids: HashSet<Uuid> = self.forwards.iter().map(|f| f.id).collect();

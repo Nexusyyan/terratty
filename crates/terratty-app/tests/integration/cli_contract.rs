@@ -163,6 +163,51 @@ fn cli_json_envelopes_exit_codes_audit_logs_and_debug_bundle() {
     let del_v: Value = serde_json::from_slice(&del_ok.stdout).unwrap();
     assert_eq!(del_v["data"]["deleted"], true);
 
+    // 9b. Shortcuts CLI list, conflict, swap, and reset
+    let sc_list = run(&["shortcuts", "list"]);
+    assert_eq!(sc_list.status.code(), Some(0));
+    let sc_list_v: Value = serde_json::from_slice(&sc_list.stdout).unwrap();
+    assert_eq!(sc_list_v["ok"], true);
+    assert_eq!(sc_list_v["data"]["customized_count"], 0);
+
+    let palette_key = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-shift-k"
+    };
+    let sc_conflict = run(&[
+        "shortcuts",
+        "set",
+        "--action",
+        "terminal.clear",
+        "--key",
+        palette_key,
+    ]);
+    assert_eq!(sc_conflict.status.code(), Some(1));
+    let sc_conflict_v: Value = serde_json::from_slice(&sc_conflict.stdout).unwrap();
+    assert_eq!(sc_conflict_v["error"]["code"], "CONFLICT");
+
+    let sc_swap = run(&[
+        "shortcuts",
+        "set",
+        "--action",
+        "terminal.clear",
+        "--key",
+        palette_key,
+        "--swap",
+    ]);
+    assert_eq!(sc_swap.status.code(), Some(0));
+    let sc_swap_v: Value = serde_json::from_slice(&sc_swap.stdout).unwrap();
+    assert_eq!(sc_swap_v["ok"], true);
+    assert_eq!(sc_swap_v["data"]["conflict_resolution"], "swapped");
+    assert_eq!(sc_swap_v["data"]["customized_count"], 2);
+
+    let sc_reset = run(&["shortcuts", "reset"]);
+    assert_eq!(sc_reset.status.code(), Some(0));
+    let sc_reset_v: Value = serde_json::from_slice(&sc_reset.stdout).unwrap();
+    assert_eq!(sc_reset_v["ok"], true);
+    assert_eq!(sc_reset_v["data"]["customized_count"], 0);
+
     // 10. debug-bundle --out <zip> produces a valid ZIP containing diagnostics & logs
     let bundle_path = profile.path.join("diag.zip");
     let bundle = run(&[

@@ -649,6 +649,70 @@ impl TerminalEngine {
         self.bump_generation();
     }
 
+    /// Clear scrollback history and visible screen content outside the active logical
+    /// prompt/command line (similar to macOS Terminal.app `Cmd+K` / `clear`), lifting the
+    /// active line to row 0 without sending control bytes into the PTY/SSH stream.
+    ///
+    /// Returns `false` as a safe no-op while in alternate-screen mode (`vim`, `htop`, `less`).
+    pub fn clear_screen_and_scrollback(&mut self) -> bool {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+
+        let grid = self.term.grid_mut();
+        let screen_lines = grid.screen_lines();
+        let cols = grid.columns();
+        if screen_lines == 0 || cols == 0 {
+            return false;
+        }
+
+        let max_line = (screen_lines as i32) - 1;
+        let cursor_line = grid.cursor.point.line.0.clamp(0, max_line);
+
+        let mut start_line = cursor_line;
+        while start_line > 0
+            && grid[Line(start_line - 1)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            start_line -= 1;
+        }
+
+        let mut end_line = cursor_line;
+        while end_line < max_line
+            && grid[Line(end_line)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            end_line += 1;
+        }
+
+        let shift = start_line as usize;
+        if shift > 0 {
+            let region = Line(0)..Line(screen_lines as i32);
+            grid.scroll_up(&region, shift);
+            grid.cursor.point.line = Line(cursor_line - start_line);
+            grid.saved_cursor.point.line =
+                Line((grid.saved_cursor.point.line.0 - start_line).max(0));
+            end_line -= start_line;
+        }
+
+        let clear_from = end_line + 1;
+        if (clear_from as usize) < screen_lines {
+            grid.reset_region(Line(clear_from)..Line(screen_lines as i32));
+        }
+
+        grid.clear_history();
+        self.term.selection = None;
+        self.term.scroll_display(Scroll::Bottom);
+        if self.search_query.is_some() {
+            self.search_dirty = false;
+            self.recompute_search_matches(false);
+        }
+        self.bump_generation();
+        true
+    }
+
     // -------------------------------------------------------------------------
     // Selection
     // -------------------------------------------------------------------------
@@ -2188,5 +2252,53 @@ mod tests {
         assert_eq!(lines.first().copied(), Some("line-00"));
         assert_eq!(lines.last().copied(), Some("final-prompt>"));
         assert_eq!(lines.len(), 13);
+    }
+
+    #[test]
+    fn clear_screen_and_scrollback_preserves_prompt_and_protects_alt_screen() {
+        let mut engine = TerminalEngine::new(20, 6, 200);
+        for i in 0..12 {
+            engine.feed_bytes(format!("history-{i:02}\r\n").as_bytes());
+        }
+        engine.feed_bytes(b"user@host ~ % ls");
+        assert!(engine.history_size() > 0);
+        engine.search("history");
+        assert!(!engine.search_matches().is_empty());
+
+        assert!(engine.clear_screen_and_scrollback());
+        assert_eq!(engine.history_size(), 0);
+        assert_eq!(engine.display_offset(), 0);
+        assert!(engine.search_matches().is_empty());
+
+        let snap = engine.render_snapshot(&WarmTermPalette::light());
+        assert_eq!(row_text(&snap, 0), "user@host ~ % ls");
+        assert_eq!(snap.cursor.row, 0);
+        assert_eq!(snap.cursor.col, 16);
+        for r in 1..6 {
+            assert_eq!(row_text(&snap, r), "");
+        }
+
+        // Wrapped multi-row command stays intact at the top after clearing.
+        engine.feed_bytes(b"\r\nold-a\r\nold-b\r\n");
+        engine.feed_bytes(b"prompt> 1234567890abcdefghij");
+        assert!(engine.clear_screen_and_scrollback());
+        assert_eq!(engine.history_size(), 0);
+        let snap_wrapped = engine.render_snapshot(&WarmTermPalette::light());
+        assert_eq!(row_text(&snap_wrapped, 0), "prompt> 1234567890ab");
+        assert_eq!(row_text(&snap_wrapped, 1), "cdefghij");
+        assert_eq!(snap_wrapped.cursor.row, 1);
+        assert_eq!(snap_wrapped.cursor.col, 8);
+        assert_eq!(row_text(&snap_wrapped, 2), "");
+
+        // Alt-screen apps (vim/htop) must not be wiped or lose primary scrollback.
+        engine.feed_bytes(b"\r\nkeep-a\r\nkeep-b\r\nkeep-c\r\nkeep-d\r\nkeep-e\r\nkeep-f\r\n");
+        let saved_history = engine.history_size();
+        assert!(saved_history > 0);
+        engine.feed_bytes(b"\x1b[?1049h\x1b[HVIM_CONTENT");
+        assert!(!engine.clear_screen_and_scrollback());
+        let snap_alt = engine.render_snapshot(&WarmTermPalette::light());
+        assert_eq!(row_text(&snap_alt, 0), "VIM_CONTENT");
+        engine.feed_bytes(b"\x1b[?1049l");
+        assert_eq!(engine.history_size(), saved_history);
     }
 }

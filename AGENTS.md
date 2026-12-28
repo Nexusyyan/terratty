@@ -22,7 +22,7 @@ Cross-platform (macOS + Windows), pure-Rust, GPU-accelerated SSH, SFTP, and Loca
 ## Agent Interfaces
 
 - **CLI**: `terratty <command> --json` -> `{"ok":true,"data":...}` / `{"ok":false,"error":{"code","message","hint"}}`; exit `0` ok, `1` domain error, `2` usage. Legacy `terratty cli ...` remains supported for backward compatibility.
-- **MCP**: `terratty mcp` (stdio, official `rmcp` 3.x; 16 annotated tools covering diagnostics and vault management, `dry_run` on mutations, `confirm: true` on destructive deletes). Print client config: `terratty mcp --print-config`.
+- **MCP**: `terratty mcp` (stdio, official `rmcp` 3.x; 19 annotated tools covering diagnostics, keyboard shortcuts, and vault management, `dry_run` on mutations, `confirm: true` on destructive deletes). Print client config: `terratty mcp --print-config`.
 - **Diagnostics**: `terratty doctor --json`, `terratty status --json`, `terratty logs --lines 100 --json`, `terratty debug-bundle --out <zip> --json`.
 - **Logs**: `<profile>/logs/app.jsonl.YYYY-MM-DD` (daily rolling JSONL, `TERRATTY_LOG` env filter; human WARN+ on stderr; never stdout; `audit` target events with `source = cli|mcp|gui`).
 - **Isolation**: always pass `--profile <TEMP_DIR>` (or `TERRATTY_PROFILE`) when testing; never touch the real profile (`--data-dir` and `--audit-data-dir` remain aliases).

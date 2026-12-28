@@ -149,10 +149,10 @@ args = ["mcp"]
 
 Windows 用户将 `"command"`（或命令行路径）替换为本机 `terratty.exe` 路径即可。
 
-内置 MCP 工具共 16 项（均标注 `readOnlyHint` / `destructiveHint` / `idempotentHint`）：
+内置 MCP 工具共 19 项（均标注 `readOnlyHint` / `destructiveHint` / `idempotentHint`）：
 - **只读诊断**：`doctor`、`status`、`tail_logs`、`vault_info`、`list_known_hosts`
-- **只读查询**：`list_hosts`、`list_groups`、`list_scripts`、`list_forwards`
-- **变更写入（支持 `dry_run` 预览）**：`upsert_host`、`upsert_group`、`upsert_script`、`upsert_forward`
+- **只读查询**：`list_hosts`、`list_groups`、`list_scripts`、`list_forwards`、`list_shortcuts`
+- **变更写入（支持 `dry_run` 预览）**：`upsert_host`、`upsert_group`、`upsert_script`、`upsert_forward`、`set_shortcut`、`reset_shortcuts`
 - **破坏性删除（支持 `dry_run`，执行必须传 `confirm: true`）**：`delete_host`、`delete_script`、`delete_forward`
 
 ### 无界面 CLI（`--json` 与 `--profile`）

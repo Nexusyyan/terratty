@@ -4,14 +4,15 @@ use chrono::Utc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img, px,
 };
 use terratty_core::{
-    AuthMethod, HostOs, HostProfile, I18n, ImportedSshHost, Locale, SecretString, TagColor,
-    ThemeMode,
+    AuthMethod, HostOs, HostProfile, I18n, ImportedSshHost, Locale, SecretString, ShortcutAction,
+    ShortcutBinding, ShortcutCategory, ShortcutPlatform, TagColor, ThemeMode,
+    customized_shortcut_count, resolve_action_binding,
 };
 use terratty_sftp::SftpClient;
 use terratty_ssh::{HostKeyDecision, HostKeyPromptRequest};
@@ -21,9 +22,10 @@ use uuid::Uuid;
 use crate::assets::{brand_logo_image, render_os_icon};
 use crate::state::{SshAuthPromptRequest, UpdateStatus};
 use crate::theme::{
-    RADIUS_LG, RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, WarmPalette, rgb_hsla, rgba_hsla,
+    RADIUS_LG, RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, RADIUS_XS, WarmPalette, rgb_hsla,
+    rgba_hsla,
 };
-use crate::workspace::WorkspaceView;
+use crate::workspace::{TopTab, WorkspaceView};
 
 /// Authentication mode picker inside the Host Add/Edit modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,15 +69,17 @@ pub struct CommandPaletteModal {
 pub enum SettingsTab {
     Appearance,
     Terminal,
+    Shortcuts,
     Vault,
     Automation,
     Updates,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Appearance,
         SettingsTab::Terminal,
+        SettingsTab::Shortcuts,
         SettingsTab::Vault,
         SettingsTab::Automation,
         SettingsTab::Updates,
@@ -85,6 +89,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Appearance => IconName::Sun,
             SettingsTab::Terminal => IconName::SquareTerminal,
+            SettingsTab::Shortcuts => IconName::Keyboard,
             SettingsTab::Vault => IconName::Database,
             SettingsTab::Automation => IconName::Bot,
             SettingsTab::Updates => IconName::ArrowUp,
@@ -95,6 +100,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Appearance => "settings.tab.appearance",
             SettingsTab::Terminal => "settings.tab.terminal",
+            SettingsTab::Shortcuts => "settings.tab.shortcuts",
             SettingsTab::Vault => "settings.tab.vault",
             SettingsTab::Automation => "settings.tab.automation",
             SettingsTab::Updates => "settings.tab.updates",
@@ -105,11 +111,20 @@ impl SettingsTab {
         match self {
             SettingsTab::Appearance => "settings.subtitle.appearance",
             SettingsTab::Terminal => "settings.subtitle.terminal",
+            SettingsTab::Shortcuts => "settings.subtitle.shortcuts",
             SettingsTab::Vault => "settings.subtitle.vault",
             SettingsTab::Automation => "settings.subtitle.automation",
             SettingsTab::Updates => "settings.subtitle.updates",
         }
     }
+}
+
+/// Pending shortcut conflict awaiting user resolution (Swap, Replace, or Cancel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutConflict {
+    pub target_action: ShortcutAction,
+    pub binding: ShortcutBinding,
+    pub conflict_action: ShortcutAction,
 }
 
 pub struct SettingsModal {
@@ -118,9 +133,14 @@ pub struct SettingsModal {
     pub font_size_input: Entity<InputState>,
     pub scrollback_input: Entity<InputState>,
     pub keepalive_input: Entity<InputState>,
+    pub shortcuts_search_input: Entity<InputState>,
+    pub recording_action: Option<ShortcutAction>,
+    pub recording_error: Option<String>,
+    pub pending_conflict: Option<ShortcutConflict>,
     pub vault_passphrase_input: Entity<InputState>,
     pub vault_json_input: Entity<InputState>,
     pub status_message: Option<String>,
+    _shortcuts_search_sub: Subscription,
 }
 
 pub struct HostKeyVerifyModal {
@@ -626,6 +646,26 @@ impl SettingsModal {
         let i18n = state.i18n;
         let pass_ph = i18n.t("settings.vault_passphrase").to_string();
         let json_ph = i18n.t("settings.vault_json_placeholder").to_string();
+        let shortcuts_search_ph = i18n.t("shortcuts.search_placeholder").to_string();
+        let shortcuts_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(shortcuts_search_ph));
+        let shortcuts_search_sub = cx.subscribe_in(
+            &shortcuts_search_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Focus => {
+                    if let Some(ActiveModal::Settings(m)) = this.active_modal.as_mut()
+                        && m.recording_action.is_some()
+                    {
+                        m.recording_action = None;
+                        m.recording_error = None;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        );
 
         Self {
             active_tab,
@@ -642,6 +682,10 @@ impl SettingsModal {
                 InputState::new(window, cx)
                     .default_value(settings.default_keepalive_secs.to_string())
             }),
+            shortcuts_search_input,
+            recording_action: None,
+            recording_error: None,
+            pending_conflict: None,
             vault_passphrase_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(pass_ph)
@@ -649,6 +693,7 @@ impl SettingsModal {
             }),
             vault_json_input: cx.new(|cx| InputState::new(window, cx).placeholder(json_ph)),
             status_message: None,
+            _shortcuts_search_sub: shortcuts_search_sub,
         }
     }
 }
@@ -1334,14 +1379,41 @@ fn render_command_palette(
     let footer_hint = i18n.t("palette.footer_hint").to_string();
     let sftp_label = i18n.t("sftp.title").to_string();
     let monitor_label = i18n.t("monitor.title").to_string();
+    let clear_terminal_label = i18n.t("shortcuts.action.terminal_clear").to_string();
+    let shortcuts_label = i18n.t("shortcuts.action.open_shortcuts").to_string();
     #[cfg(target_os = "windows")]
     let new_admin_label = i18n.t("chrome.new_admin_tab").to_string();
     let wsl_distros = state.wsl_distros.clone();
-    let mod_key = if cfg!(target_os = "macos") {
-        "Cmd"
-    } else {
-        "Ctrl"
-    };
+    let new_local_shortcut = state
+        .settings
+        .shortcut_label(ShortcutAction::NewLocalTab)
+        .unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    let new_admin_shortcut = state
+        .settings
+        .shortcut_label(ShortcutAction::NewAdminTab)
+        .unwrap_or_default();
+    let new_wsl_shortcut = state
+        .settings
+        .shortcut_label(ShortcutAction::NewWslTab)
+        .unwrap_or_default();
+    let clear_terminal_shortcut = state
+        .settings
+        .shortcut_label(ShortcutAction::TerminalClear)
+        .unwrap_or_default();
+    let import_ssh_shortcut = state
+        .settings
+        .shortcut_label(ShortcutAction::ImportSshConfig)
+        .unwrap_or_else(|| "~/.ssh/config".to_string());
+    let shortcuts_shortcut = state
+        .settings
+        .shortcut_label(ShortcutAction::OpenShortcuts)
+        .unwrap_or_default();
+    let settings_shortcut = state
+        .settings
+        .shortcut_label(ShortcutAction::OpenSettings)
+        .unwrap_or_default();
+    let is_terminal_tab = matches!(workspace.active_tab, TopTab::Terminal(_));
 
     items = items
         .child(
@@ -1356,7 +1428,7 @@ fn render_command_palette(
             IconName::SquareTerminal,
             TagColor::Sand,
             new_local_label,
-            format!("{mod_key}+T"),
+            new_local_shortcut,
             palette,
             cx.listener(|this, _, window, cx| {
                 this.active_modal = None;
@@ -1371,7 +1443,7 @@ fn render_command_palette(
             IconName::Shield,
             TagColor::Peach,
             new_admin_label,
-            format!("{mod_key}+Shift+T"),
+            new_admin_shortcut,
             palette,
             cx.listener(|this, _, window, cx| {
                 this.active_modal = None;
@@ -1386,8 +1458,8 @@ fn render_command_palette(
         if !query.is_empty() && !distro_lower.contains(&query) && !"wsl".contains(&query) {
             continue;
         }
-        let secondary = if distro.is_default || idx == 0 {
-            format!("{mod_key}+Shift+L")
+        let secondary = if (distro.is_default || idx == 0) && !new_wsl_shortcut.is_empty() {
+            new_wsl_shortcut.clone()
         } else {
             format!("WSL {}", distro.version)
         };
@@ -1402,6 +1474,21 @@ fn render_command_palette(
             cx.listener(move |this, _, window, cx| {
                 this.active_modal = None;
                 this.open_wsl_terminal(Some(distro_for_click.clone()), window, cx);
+            }),
+        ));
+    }
+
+    if is_terminal_tab {
+        items = items.child(palette_row(
+            "palette-clear-terminal",
+            IconName::Eraser,
+            TagColor::Sand,
+            clear_terminal_label,
+            clear_terminal_shortcut,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.active_modal = None;
+                this.clear_active_terminal(window, cx);
             }),
         ));
     }
@@ -1448,10 +1535,21 @@ fn render_command_palette(
             IconName::Download,
             TagColor::Lilac,
             import_label,
-            "~/.ssh/config".to_string(),
+            import_ssh_shortcut,
             palette,
             cx.listener(|this, _, window, cx| {
                 this.open_ssh_import_modal(window, cx);
+            }),
+        ))
+        .child(palette_row(
+            "palette-shortcuts",
+            IconName::Keyboard,
+            TagColor::Butter,
+            shortcuts_label,
+            shortcuts_shortcut,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.open_settings_modal_tab(SettingsTab::Shortcuts, window, cx);
             }),
         ))
         .child(palette_row(
@@ -1459,7 +1557,7 @@ fn render_command_palette(
             IconName::Settings,
             TagColor::Gray,
             settings_label,
-            "Cmd+,".to_string(),
+            settings_shortcut,
             palette,
             cx.listener(|this, _, window, cx| {
                 this.open_settings_modal(window, cx);
@@ -1610,6 +1708,11 @@ fn render_settings(
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(ActiveModal::Settings(m)) = this.active_modal.as_mut() {
                     m.active_tab = tab;
+                    if tab != SettingsTab::Shortcuts {
+                        m.recording_action = None;
+                        m.recording_error = None;
+                        m.pending_conflict = None;
+                    }
                     cx.notify();
                 }
             }))
@@ -1694,461 +1797,485 @@ fn render_settings(
                 .child(format!("TerraTTY v{}", env!("CARGO_PKG_VERSION"))),
         );
 
-    // Right active section body with generous breathing room
-    let mut section_body = div()
-        .id("settings-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .px(px(26.0))
-        .py(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(16.0));
+    // Right active section body with generous breathing room.
+    // Shortcuts uses a pinned search/status header above its own scrollable list so recording
+    // hints and conflict-resolution banners never scroll out of view.
+    let section_content: gpui_kit::AnyElement = if active_tab == SettingsTab::Shortcuts {
+        render_settings_shortcuts_pane(modal, &settings.keybindings, i18n, palette, cx)
+            .into_any_element()
+    } else {
+        let mut section_body = div()
+            .id("settings-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(26.0))
+            .py(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0));
 
-    match active_tab {
-        SettingsTab::Appearance => {
-            let theme_label = i18n.t("settings.theme").to_string();
-            let dark_canvas_label = i18n.t("settings.dark_terminal_canvas").to_string();
-            let dark_canvas_desc = i18n.t("settings.dark_terminal_desc").to_string();
-            let locale_label = i18n.t("settings.locale").to_string();
+        match active_tab {
+            SettingsTab::Appearance => {
+                let theme_label = i18n.t("settings.theme").to_string();
+                let dark_canvas_label = i18n.t("settings.dark_terminal_canvas").to_string();
+                let dark_canvas_desc = i18n.t("settings.dark_terminal_desc").to_string();
+                let locale_label = i18n.t("settings.locale").to_string();
 
-            section_body = section_body
-                .child(
-                    div()
-                        .p(px(16.0))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgb_hsla(palette.bg_subtle))
-                        .border_1()
-                        .border_color(rgba_hsla(palette.border_subtle))
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_medium()
-                                        .text_color(rgb_hsla(palette.text_primary))
-                                        .child(SharedString::from(theme_label)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(6.0))
-                                        .child(setting_pill(
-                                            "set-theme-sys",
-                                            i18n.t("chrome.theme_system").to_string(),
-                                            settings.theme == ThemeMode::System,
-                                            palette,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.set_theme_mode(ThemeMode::System, window, cx);
-                                            }),
-                                        ))
-                                        .child(setting_pill(
-                                            "set-theme-light",
-                                            i18n.t("chrome.theme_light").to_string(),
-                                            settings.theme == ThemeMode::Light,
-                                            palette,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.set_theme_mode(ThemeMode::Light, window, cx);
-                                            }),
-                                        ))
-                                        .child(setting_pill(
-                                            "set-theme-dark",
-                                            i18n.t("chrome.theme_dark").to_string(),
-                                            settings.theme == ThemeMode::Dark,
-                                            palette,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.set_theme_mode(ThemeMode::Dark, window, cx);
-                                            }),
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h(px(1.0))
-                                .w_full()
-                                .bg(rgba_hsla(palette.border_subtle)),
-                        )
-                        .child(
-                            div()
-                                .id("set-always-dark-term")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(16.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app_state.update(cx, |st, _| {
-                                        st.settings.always_dark_terminal =
-                                            !st.settings.always_dark_terminal;
-                                        let _ = st.save_settings();
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_medium()
-                                                .text_color(rgb_hsla(palette.text_primary))
-                                                .child(SharedString::from(dark_canvas_label)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .text_color(rgb_hsla(palette.text_muted))
-                                                .child(SharedString::from(dark_canvas_desc)),
-                                        ),
-                                )
-                                .child({
-                                    let mut track = div()
-                                        .flex_shrink_0()
-                                        .w(px(36.0))
-                                        .h(px(20.0))
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(rgb_hsla(if settings.always_dark_terminal {
-                                            palette.accent
-                                        } else {
-                                            palette.sw_off
-                                        }))
-                                        .p(px(2.0))
-                                        .flex()
-                                        .items_center();
-                                    track = if settings.always_dark_terminal {
-                                        track.justify_end()
-                                    } else {
-                                        track.justify_start()
-                                    };
-                                    track.child(
-                                        div().w(px(16.0)).h(px(16.0)).rounded(px(RADIUS_PILL)).bg(
-                                            rgb_hsla(if settings.always_dark_terminal {
-                                                palette.on_accent
-                                            } else {
-                                                palette.bg_surface
-                                            }),
-                                        ),
+                section_body = section_body
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .rounded(px(RADIUS_LG))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_medium()
+                                            .text_color(rgb_hsla(palette.text_primary))
+                                            .child(SharedString::from(theme_label)),
                                     )
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .p(px(16.0))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgb_hsla(palette.bg_subtle))
-                        .border_1()
-                        .border_color(rgba_hsla(palette.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_medium()
-                                .text_color(rgb_hsla(palette.text_primary))
-                                .child(SharedString::from(locale_label)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.0))
-                                .child(setting_pill(
-                                    "set-locale-en",
-                                    "English".to_string(),
-                                    settings.locale == Locale::En,
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_locale(Locale::En, cx);
-                                    }),
-                                ))
-                                .child(setting_pill(
-                                    "set-locale-zh",
-                                    "ZH-CN".to_string(),
-                                    settings.locale == Locale::ZhCn,
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_locale(Locale::ZhCn, cx);
-                                    }),
-                                )),
-                        ),
-                );
-        }
-        SettingsTab::Terminal => {
-            let font_label = i18n.t("settings.font_family").to_string();
-            let size_label = i18n.t("settings.font_size").to_string();
-            let scrollback_label = i18n.t("settings.scrollback_lines").to_string();
-            let keepalive_label = i18n.t("settings.keepalive_secs").to_string();
-            let guardrail = i18n.t("settings.terminal_guardrail").to_string();
-            let restore_label = i18n.t("settings.restore_session").to_string();
-            let restore_desc = i18n.t("settings.restore_session_desc").to_string();
-            let restore_enabled = settings.restore_session;
-
-            section_body = section_body
-                .child(
-                    div()
-                        .p(px(16.0))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgb_hsla(palette.bg_subtle))
-                        .border_1()
-                        .border_color(rgba_hsla(palette.border_subtle))
-                        .child(
-                            div()
-                                .id("set-restore-session")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(16.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app_state.update(cx, |st, _| {
-                                        st.settings.restore_session = !st.settings.restore_session;
-                                        let _ = st.save_settings();
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_medium()
-                                                .text_color(rgb_hsla(palette.text_primary))
-                                                .child(SharedString::from(restore_label)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .text_color(rgb_hsla(palette.text_muted))
-                                                .child(SharedString::from(restore_desc)),
-                                        ),
-                                )
-                                .child({
-                                    let mut track = div()
-                                        .flex_shrink_0()
-                                        .w(px(36.0))
-                                        .h(px(20.0))
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(rgb_hsla(if restore_enabled {
-                                            palette.accent
-                                        } else {
-                                            palette.sw_off
-                                        }))
-                                        .p(px(2.0))
-                                        .flex()
-                                        .items_center();
-                                    track = if restore_enabled {
-                                        track.justify_end()
-                                    } else {
-                                        track.justify_start()
-                                    };
-                                    track.child(
-                                        div().w(px(16.0)).h(px(16.0)).rounded(px(RADIUS_PILL)).bg(
-                                            rgb_hsla(if restore_enabled {
-                                                palette.on_accent
-                                            } else {
-                                                palette.bg_surface
-                                            }),
-                                        ),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(setting_pill(
+                                                "set-theme-sys",
+                                                i18n.t("chrome.theme_system").to_string(),
+                                                settings.theme == ThemeMode::System,
+                                                palette,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_theme_mode(
+                                                        ThemeMode::System,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(setting_pill(
+                                                "set-theme-light",
+                                                i18n.t("chrome.theme_light").to_string(),
+                                                settings.theme == ThemeMode::Light,
+                                                palette,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_theme_mode(
+                                                        ThemeMode::Light,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(setting_pill(
+                                                "set-theme-dark",
+                                                i18n.t("chrome.theme_dark").to_string(),
+                                                settings.theme == ThemeMode::Dark,
+                                                palette,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_theme_mode(
+                                                        ThemeMode::Dark,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(1.0))
+                                    .w_full()
+                                    .bg(rgba_hsla(palette.border_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .id("set-always-dark-term")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(16.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app_state.update(cx, |st, _| {
+                                            st.settings.always_dark_terminal =
+                                                !st.settings.always_dark_terminal;
+                                            let _ = st.save_settings();
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_medium()
+                                                    .text_color(rgb_hsla(palette.text_primary))
+                                                    .child(SharedString::from(dark_canvas_label)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(rgb_hsla(palette.text_muted))
+                                                    .child(SharedString::from(dark_canvas_desc)),
+                                            ),
                                     )
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .p(px(16.0))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgb_hsla(palette.bg_subtle))
-                        .border_1()
-                        .border_color(rgba_hsla(palette.border_subtle))
-                        .flex()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_medium()
-                                        .text_color(rgb_hsla(palette.text_secondary))
-                                        .child(SharedString::from(font_label)),
-                                )
-                                .child(Input::new(&modal.font_family_input)),
-                        )
-                        .child(
-                            div()
-                                .w(px(156.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_medium()
-                                        .text_color(rgb_hsla(palette.text_secondary))
-                                        .child(SharedString::from(size_label)),
-                                )
-                                .child(Input::new(&modal.font_size_input)),
-                        ),
-                )
-                .child(
-                    div()
-                        .p(px(16.0))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgb_hsla(palette.bg_subtle))
-                        .border_1()
-                        .border_color(rgba_hsla(palette.border_subtle))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(14.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
+                                    .child({
+                                        let mut track = div()
+                                            .flex_shrink_0()
+                                            .w(px(36.0))
+                                            .h(px(20.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(rgb_hsla(if settings.always_dark_terminal {
+                                                palette.accent
+                                            } else {
+                                                palette.sw_off
+                                            }))
+                                            .p(px(2.0))
+                                            .flex()
+                                            .items_center();
+                                        track = if settings.always_dark_terminal {
+                                            track.justify_end()
+                                        } else {
+                                            track.justify_start()
+                                        };
+                                        track.child(
                                             div()
-                                                .text_size(px(13.0))
-                                                .font_medium()
-                                                .text_color(rgb_hsla(palette.text_secondary))
-                                                .child(SharedString::from(scrollback_label)),
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(rgb_hsla(if settings.always_dark_terminal {
+                                                    palette.on_accent
+                                                } else {
+                                                    palette.bg_surface
+                                                })),
                                         )
-                                        .child(Input::new(&modal.scrollback_input)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_medium()
-                                                .text_color(rgb_hsla(palette.text_secondary))
-                                                .child(SharedString::from(keepalive_label)),
-                                        )
-                                        .child(Input::new(&modal.keepalive_input)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(rgb_hsla(palette.text_muted))
-                                .child(SharedString::from(guardrail)),
-                        ),
-                );
-        }
-        SettingsTab::Vault => {
-            let vault_desc = i18n.t("settings.vault_desc").to_string();
-            let pass_label = i18n.t("settings.vault_passphrase").to_string();
-            let export_label = i18n.t("settings.export_vault").to_string();
-            let import_label = i18n.t("settings.import_vault").to_string();
-
-            let mut vault_card = div()
-                .p(px(18.0))
-                .rounded(px(RADIUS_LG))
-                .bg(rgb_hsla(palette.bg_subtle))
-                .border_1()
-                .border_color(rgba_hsla(palette.border_subtle))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(rgb_hsla(palette.text_secondary))
-                        .child(SharedString::from(vault_desc)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_medium()
-                                .text_color(rgb_hsla(palette.text_secondary))
-                                .child(SharedString::from(pass_label)),
-                        )
-                        .child(Input::new(&modal.vault_passphrase_input)),
-                )
-                .child(Input::new(&modal.vault_json_input))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(10.0))
-                        .pt(px(2.0))
-                        .child(modal_secondary_btn(
-                            "settings-export-vault",
-                            export_label,
-                            palette,
-                            cx.listener(|this, _, window, cx| {
-                                this.export_encrypted_vault_from_modal(window, cx);
-                            }),
-                        ))
-                        .child(modal_secondary_btn(
-                            "settings-import-vault",
-                            import_label,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.import_encrypted_vault_from_modal(cx);
-                            }),
-                        )),
-                );
-
-            if let Some(ref msg) = modal.status_message {
-                vault_card = vault_card.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(RADIUS_SM))
-                        .bg(rgb_hsla(palette.ok_soft))
-                        .text_size(px(12.5))
-                        .text_color(rgb_hsla(palette.ok))
-                        .child(SharedString::from(msg.clone())),
-                );
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .rounded(px(RADIUS_LG))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_medium()
+                                    .text_color(rgb_hsla(palette.text_primary))
+                                    .child(SharedString::from(locale_label)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(setting_pill(
+                                        "set-locale-en",
+                                        "English".to_string(),
+                                        settings.locale == Locale::En,
+                                        palette,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_locale(Locale::En, cx);
+                                        }),
+                                    ))
+                                    .child(setting_pill(
+                                        "set-locale-zh",
+                                        "ZH-CN".to_string(),
+                                        settings.locale == Locale::ZhCn,
+                                        palette,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_locale(Locale::ZhCn, cx);
+                                        }),
+                                    )),
+                            ),
+                    );
             }
-            section_body = section_body.child(vault_card);
-        }
-        SettingsTab::Automation => {
-            let ai_mcp_title = i18n.t("settings.ai_mcp").to_string();
-            let ai_mcp_badge = i18n.t("settings.ai_mcp_badge").to_string();
-            let ai_mcp_desc = i18n.t("settings.ai_mcp_desc").to_string();
-            let ai_mcp_copy = i18n.t("settings.ai_mcp_copy").to_string();
-            let snippet_label = i18n.t("settings.ai_mcp_snippet_label").to_string();
-            let cli_label = i18n.t("settings.ai_mcp_cli_label").to_string();
-            let (sky_bg, sky_fg) = palette.tag_pair_hsla(TagColor::Sky);
-            let exe =
-                std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("terratty"));
-            let snippet = terratty_core::mcp_config_snippet(&exe);
+            SettingsTab::Terminal => {
+                let font_label = i18n.t("settings.font_family").to_string();
+                let size_label = i18n.t("settings.font_size").to_string();
+                let scrollback_label = i18n.t("settings.scrollback_lines").to_string();
+                let keepalive_label = i18n.t("settings.keepalive_secs").to_string();
+                let guardrail = i18n.t("settings.terminal_guardrail").to_string();
+                let restore_label = i18n.t("settings.restore_session").to_string();
+                let restore_desc = i18n.t("settings.restore_session_desc").to_string();
+                let restore_enabled = settings.restore_session;
 
-            section_body = section_body
+                section_body = section_body
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .rounded(px(RADIUS_LG))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .child(
+                                div()
+                                    .id("set-restore-session")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(16.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app_state.update(cx, |st, _| {
+                                            st.settings.restore_session =
+                                                !st.settings.restore_session;
+                                            let _ = st.save_settings();
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_medium()
+                                                    .text_color(rgb_hsla(palette.text_primary))
+                                                    .child(SharedString::from(restore_label)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(rgb_hsla(palette.text_muted))
+                                                    .child(SharedString::from(restore_desc)),
+                                            ),
+                                    )
+                                    .child({
+                                        let mut track = div()
+                                            .flex_shrink_0()
+                                            .w(px(36.0))
+                                            .h(px(20.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(rgb_hsla(if restore_enabled {
+                                                palette.accent
+                                            } else {
+                                                palette.sw_off
+                                            }))
+                                            .p(px(2.0))
+                                            .flex()
+                                            .items_center();
+                                        track = if restore_enabled {
+                                            track.justify_end()
+                                        } else {
+                                            track.justify_start()
+                                        };
+                                        track.child(
+                                            div()
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(rgb_hsla(if restore_enabled {
+                                                    palette.on_accent
+                                                } else {
+                                                    palette.bg_surface
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .rounded(px(RADIUS_LG))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .flex()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_medium()
+                                            .text_color(rgb_hsla(palette.text_secondary))
+                                            .child(SharedString::from(font_label)),
+                                    )
+                                    .child(Input::new(&modal.font_family_input)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(156.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_medium()
+                                            .text_color(rgb_hsla(palette.text_secondary))
+                                            .child(SharedString::from(size_label)),
+                                    )
+                                    .child(Input::new(&modal.font_size_input)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .rounded(px(RADIUS_LG))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_medium()
+                                                    .text_color(rgb_hsla(palette.text_secondary))
+                                                    .child(SharedString::from(scrollback_label)),
+                                            )
+                                            .child(Input::new(&modal.scrollback_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_medium()
+                                                    .text_color(rgb_hsla(palette.text_secondary))
+                                                    .child(SharedString::from(keepalive_label)),
+                                            )
+                                            .child(Input::new(&modal.keepalive_input)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .child(SharedString::from(guardrail)),
+                            ),
+                    );
+            }
+            SettingsTab::Shortcuts => unreachable!(),
+            SettingsTab::Vault => {
+                let vault_desc = i18n.t("settings.vault_desc").to_string();
+                let pass_label = i18n.t("settings.vault_passphrase").to_string();
+                let export_label = i18n.t("settings.export_vault").to_string();
+                let import_label = i18n.t("settings.import_vault").to_string();
+
+                let mut vault_card = div()
+                    .p(px(18.0))
+                    .rounded(px(RADIUS_LG))
+                    .bg(rgb_hsla(palette.bg_subtle))
+                    .border_1()
+                    .border_color(rgba_hsla(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb_hsla(palette.text_secondary))
+                            .child(SharedString::from(vault_desc)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .text_color(rgb_hsla(palette.text_secondary))
+                                    .child(SharedString::from(pass_label)),
+                            )
+                            .child(Input::new(&modal.vault_passphrase_input)),
+                    )
+                    .child(Input::new(&modal.vault_json_input))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.0))
+                            .pt(px(2.0))
+                            .child(modal_secondary_btn(
+                                "settings-export-vault",
+                                export_label,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.export_encrypted_vault_from_modal(window, cx);
+                                }),
+                            ))
+                            .child(modal_secondary_btn(
+                                "settings-import-vault",
+                                import_label,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.import_encrypted_vault_from_modal(cx);
+                                }),
+                            )),
+                    );
+
+                if let Some(ref msg) = modal.status_message {
+                    vault_card = vault_card.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(rgb_hsla(palette.ok_soft))
+                            .text_size(px(12.5))
+                            .text_color(rgb_hsla(palette.ok))
+                            .child(SharedString::from(msg.clone())),
+                    );
+                }
+                section_body = section_body.child(vault_card);
+            }
+            SettingsTab::Automation => {
+                let ai_mcp_title = i18n.t("settings.ai_mcp").to_string();
+                let ai_mcp_badge = i18n.t("settings.ai_mcp_badge").to_string();
+                let ai_mcp_desc = i18n.t("settings.ai_mcp_desc").to_string();
+                let ai_mcp_copy = i18n.t("settings.ai_mcp_copy").to_string();
+                let snippet_label = i18n.t("settings.ai_mcp_snippet_label").to_string();
+                let cli_label = i18n.t("settings.ai_mcp_cli_label").to_string();
+                let (sky_bg, sky_fg) = palette.tag_pair_hsla(TagColor::Sky);
+                let exe = std::env::current_exe()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("terratty"));
+                let snippet = terratty_core::mcp_config_snippet(&exe);
+
+                section_body = section_body
                 .child(
                     div()
                         .p(px(16.0))
@@ -2290,77 +2417,81 @@ fn render_settings(
                                 .child("terratty forward upsert --host ... --kind local --bind-port 8080 --target-port 80 --json"),
                         ),
                 );
-        }
-        SettingsTab::Updates => {
-            let about_desc = i18n.t("settings.about_desc").to_string();
-            let brand_logo = brand_logo_image(cx);
-            let updater_card = render_updater_card(
-                &update_status,
-                settings.auto_check_updates,
-                i18n,
-                palette,
-                cx,
-            );
+            }
+            SettingsTab::Updates => {
+                let about_desc = i18n.t("settings.about_desc").to_string();
+                let brand_logo = brand_logo_image(cx);
+                let updater_card = render_updater_card(
+                    &update_status,
+                    settings.auto_check_updates,
+                    i18n,
+                    palette,
+                    cx,
+                );
 
-            section_body = section_body
-                .child(
-                    div()
-                        .p(px(16.0))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgb_hsla(palette.bg_subtle))
-                        .border_1()
-                        .border_color(rgba_hsla(palette.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(14.0))
-                                .min_w_0()
-                                .children(brand_logo.map(|logo| img(logo).w(px(44.0)).h(px(44.0))))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(15.5))
-                                                .font_semibold()
-                                                .text_color(rgb_hsla(palette.text_primary))
-                                                .child(format!(
-                                                    "TerraTTY v{}",
-                                                    env!("CARGO_PKG_VERSION")
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .text_color(rgb_hsla(palette.text_muted))
-                                                .child(SharedString::from(about_desc)),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(11.0))
-                                .py(px(4.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(rgb_hsla(palette.ok_soft))
-                                .text_color(rgb_hsla(palette.ok))
-                                .text_size(px(12.5))
-                                .font_medium()
-                                .child(SharedString::from(rss_badge)),
-                        ),
-                )
-                .child(updater_card);
+                section_body = section_body
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .rounded(px(RADIUS_LG))
+                            .bg(rgb_hsla(palette.bg_subtle))
+                            .border_1()
+                            .border_color(rgba_hsla(palette.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(14.0))
+                                    .min_w_0()
+                                    .children(
+                                        brand_logo.map(|logo| img(logo).w(px(44.0)).h(px(44.0))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.5))
+                                                    .font_semibold()
+                                                    .text_color(rgb_hsla(palette.text_primary))
+                                                    .child(format!(
+                                                        "TerraTTY v{}",
+                                                        env!("CARGO_PKG_VERSION")
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(rgb_hsla(palette.text_muted))
+                                                    .child(SharedString::from(about_desc)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(11.0))
+                                    .py(px(4.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(rgb_hsla(palette.ok_soft))
+                                    .text_color(rgb_hsla(palette.ok))
+                                    .text_size(px(12.5))
+                                    .font_medium()
+                                    .child(SharedString::from(rss_badge)),
+                            ),
+                    )
+                    .child(updater_card);
+            }
         }
-    }
+        section_body.into_any_element()
+    };
 
     let right_pane = div()
         .flex_1()
@@ -2416,7 +2547,7 @@ fn render_settings(
                         .child(Icon::new(IconName::Close)),
                 ),
         )
-        .child(section_body)
+        .child(section_content)
         // Right bottom action footer
         .child(
             div()
@@ -2447,8 +2578,8 @@ fn render_settings(
         );
 
     div()
-        .w(px(780.0))
-        .h(px(560.0))
+        .w(px(820.0))
+        .h(px(620.0))
         .rounded(px(RADIUS_MODAL))
         .bg(rgb_hsla(palette.bg_surface))
         .border_1()
@@ -2458,6 +2589,681 @@ fn render_settings(
         .flex()
         .child(left_rail)
         .child(right_pane)
+}
+
+fn render_settings_shortcuts_pane(
+    modal: &SettingsModal,
+    overrides: &std::collections::BTreeMap<String, String>,
+    i18n: I18n,
+    palette: WarmPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let platform = ShortcutPlatform::current();
+    let query = modal
+        .shortcuts_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+    let customized_count = customized_shortcut_count(overrides, platform);
+    let reset_all_label = i18n.t("shortcuts.reset_all").to_string();
+    let custom_suffix = i18n.t("shortcuts.customized_count_suffix").to_string();
+
+    // Pinned top area: search toolbar + recording/error/conflict status banner
+    let mut header_box = div()
+        .flex_shrink_0()
+        .px(px(26.0))
+        .pt(px(16.0))
+        .pb(px(12.0))
+        .border_b_1()
+        .border_color(rgba_hsla(palette.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(10.0));
+
+    let mut toolbar = div().flex().items_center().gap(px(10.0)).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(Input::new(&modal.shortcuts_search_input)),
+    );
+
+    if customized_count > 0 {
+        toolbar = toolbar.child(
+            div()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.5))
+                .rounded(px(RADIUS_PILL))
+                .bg(rgba_hsla(palette.accent_soft))
+                .text_size(px(11.5))
+                .font_medium()
+                .text_color(rgb_hsla(palette.accent_text))
+                .child(SharedString::from(format!(
+                    "{customized_count} {custom_suffix}"
+                ))),
+        );
+    }
+
+    let mut reset_btn = div()
+        .id("shortcuts-reset-all")
+        .flex_shrink_0()
+        .h(px(32.0))
+        .px(px(11.0))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(12.5))
+        .font_medium()
+        .child(Icon::new(IconName::RotateCcw).w(px(13.0)).h(px(13.0)))
+        .child(SharedString::from(reset_all_label));
+
+    if customized_count > 0 {
+        reset_btn = reset_btn
+            .cursor_pointer()
+            .bg(rgb_hsla(palette.bg_surface))
+            .border_color(rgba_hsla(palette.border_control))
+            .text_color(rgb_hsla(palette.text_primary))
+            .hover(|s| s.bg(rgb_hsla(palette.bg_selected)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.reset_all_shortcuts(cx);
+            }));
+    } else {
+        reset_btn = reset_btn
+            .bg(rgb_hsla(palette.bg_subtle))
+            .border_color(rgba_hsla(palette.border_subtle))
+            .text_color(rgb_hsla(palette.text_muted));
+    }
+
+    header_box = header_box.child(toolbar.child(reset_btn));
+
+    // Inline status / recording / validation / conflict resolution banner (always pinned above scroll)
+    if let Some(ref conflict) = modal.pending_conflict {
+        let prefix = i18n.t("shortcuts.conflict_prefix").to_string();
+        let conflict_name = i18n.t(conflict.conflict_action.title_key()).to_string();
+        let swap_label = i18n.t("shortcuts.conflict_swap").to_string();
+        let replace_label = i18n.t("shortcuts.conflict_replace").to_string();
+        let cancel_label = i18n.t("common.cancel").to_string();
+        let key_display = conflict.binding.display_label(platform);
+
+        header_box = header_box.child(
+            div()
+                .p(px(12.0))
+                .rounded(px(RADIUS_LG))
+                .bg(rgb_hsla(palette.warn_soft))
+                .border_1()
+                .border_color(rgba_hsla(palette.border_control))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .font_medium()
+                        .text_color(rgb_hsla(palette.warn))
+                        .child(Icon::new(IconName::TriangleAlert).w(px(15.0)).h(px(15.0)))
+                        .child(div().flex_1().min_w_0().child(SharedString::from(format!(
+                            "{key_display}: {prefix} \"{conflict_name}\""
+                        )))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(modal_secondary_btn(
+                            "shortcut-conflict-cancel",
+                            cancel_label,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.dismiss_shortcut_conflict(cx);
+                            }),
+                        ))
+                        .child(modal_secondary_btn(
+                            "shortcut-conflict-replace",
+                            replace_label,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.resolve_shortcut_conflict_replace(cx);
+                            }),
+                        ))
+                        .child(modal_primary_btn(
+                            "shortcut-conflict-swap",
+                            swap_label,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.resolve_shortcut_conflict_swap(cx);
+                            }),
+                        )),
+                ),
+        );
+    } else if let Some(ref err_msg) = modal.recording_error {
+        header_box = header_box.child(
+            div()
+                .px(px(12.0))
+                .py(px(8.5))
+                .rounded(px(RADIUS_MD))
+                .bg(rgb_hsla(palette.danger_soft))
+                .text_size(px(12.5))
+                .text_color(rgb_hsla(palette.danger))
+                .child(SharedString::from(err_msg.clone())),
+        );
+    } else if let Some(recording) = modal.recording_action {
+        let action_name = i18n.t(recording.title_key()).to_string();
+        let rec_hint = i18n.t("shortcuts.recording_hint").to_string();
+        let cancel_label = i18n.t("common.cancel").to_string();
+
+        header_box = header_box.child(
+            div()
+                .px(px(12.0))
+                .py(px(8.5))
+                .rounded(px(RADIUS_MD))
+                .bg(rgba_hsla(palette.accent_soft))
+                .border_1()
+                .border_color(rgba_hsla(palette.accent_border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .text_color(rgb_hsla(palette.accent_text))
+                        .child(SharedString::from(format!("{action_name}: {rec_hint}"))),
+                )
+                .child(
+                    div()
+                        .id("shortcut-cancel-record")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(RADIUS_SM))
+                        .bg(rgb_hsla(palette.bg_surface))
+                        .border_1()
+                        .border_color(rgba_hsla(palette.border_control))
+                        .text_size(px(11.5))
+                        .font_medium()
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .hover(|s| s.text_color(rgb_hsla(palette.text_primary)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_recording_shortcut(cx);
+                        }))
+                        .child(SharedString::from(cancel_label)),
+                ),
+        );
+    } else {
+        let click_hint = i18n.t("shortcuts.click_hint").to_string();
+        header_box = header_box.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(click_hint)),
+        );
+    }
+
+    let mut list_scroll = div()
+        .id("shortcuts-list-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(26.0))
+        .py(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0));
+
+    let custom_badge_label = i18n.t("shortcuts.custom_badge").to_string();
+    let unbound_label = i18n.t("shortcuts.unbound").to_string();
+    let press_keys_label = i18n.t("shortcuts.press_keys").to_string();
+    let mut matched_any = false;
+
+    for category in ShortcutCategory::ALL {
+        let mut rows = Vec::new();
+        for action in ShortcutAction::ALL {
+            if action.category() != category || !action.is_relevant_for_platform(platform) {
+                continue;
+            }
+            let resolved = resolve_action_binding(overrides, action, platform);
+            let title = i18n.t(action.title_key()).to_string();
+            let desc = i18n.t(action.desc_key()).to_string();
+            let display = resolved
+                .binding
+                .as_ref()
+                .map(|b| b.display_label(platform))
+                .unwrap_or_default();
+            let canonical = resolved
+                .binding
+                .as_ref()
+                .map(|b| b.canonical())
+                .unwrap_or_default();
+
+            if !query.is_empty() {
+                let matches = title.to_ascii_lowercase().contains(&query)
+                    || desc.to_ascii_lowercase().contains(&query)
+                    || action.id().contains(&query)
+                    || display.to_ascii_lowercase().contains(&query)
+                    || canonical.contains(&query);
+                if !matches {
+                    continue;
+                }
+            }
+            rows.push((action, resolved, title, desc));
+        }
+
+        if rows.is_empty() {
+            continue;
+        }
+        matched_any = true;
+
+        let cat_title = i18n.t(category.title_key()).to_string();
+        let mut card = div()
+            .rounded(px(RADIUS_LG))
+            .bg(rgb_hsla(palette.bg_subtle))
+            .border_1()
+            .border_color(rgba_hsla(palette.border_subtle))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        for (idx, (action, resolved, title, desc)) in rows.into_iter().enumerate() {
+            let is_recording = modal.recording_action == Some(action);
+            if idx > 0 {
+                card = card.child(
+                    div()
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(rgba_hsla(palette.border_subtle)),
+                );
+            }
+
+            let key_button = if is_recording {
+                div()
+                    .id(("shortcut-record-btn", action as usize))
+                    .cursor_pointer()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(rgba_hsla(palette.accent_soft))
+                    .border_1()
+                    .border_color(rgb_hsla(palette.accent))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .font_semibold()
+                    .text_color(rgb_hsla(palette.accent_text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_recording_shortcut(cx);
+                    }))
+                    .child(SharedString::from(press_keys_label.clone()))
+            } else {
+                let mut trigger = div()
+                    .id(("shortcut-record-btn", action as usize))
+                    .cursor_pointer()
+                    .h(px(28.0))
+                    .px(px(6.0))
+                    .rounded(px(RADIUS_SM))
+                    .border_1()
+                    .border_color(rgba_hsla(terratty_term::TermRgba::new(0, 0, 0, 0)))
+                    .hover(|s| {
+                        s.bg(rgba_hsla(palette.bg_hover))
+                            .border_color(rgba_hsla(palette.accent_border))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_recording_shortcut(action, window, cx);
+                    }));
+
+                if let Some(ref binding) = resolved.binding {
+                    for token in binding.display_tokens(platform) {
+                        trigger = trigger.child(render_kbd_chip(token, false, palette));
+                    }
+                } else {
+                    trigger = trigger.child(render_kbd_chip(unbound_label.clone(), true, palette));
+                }
+                trigger
+            };
+
+            let mut title_line = div().flex().items_center().gap(px(6.0)).child(
+                div()
+                    .text_size(px(13.5))
+                    .font_medium()
+                    .text_color(rgb_hsla(palette.text_primary))
+                    .truncate()
+                    .child(SharedString::from(title)),
+            );
+            if resolved.is_custom {
+                title_line = title_line.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(rgba_hsla(palette.accent_soft))
+                        .text_size(px(10.5))
+                        .font_semibold()
+                        .text_color(rgb_hsla(palette.accent_text))
+                        .child(SharedString::from(custom_badge_label.clone())),
+                );
+            }
+
+            let mut controls = div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(4.0))
+                .child(key_button);
+
+            if resolved.is_custom {
+                controls = controls.child(
+                    div()
+                        .id(("shortcut-reset-btn", action as usize))
+                        .cursor_pointer()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(RADIUS_XS))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb_hsla(palette.text_muted))
+                        .hover(|s| {
+                            s.bg(rgba_hsla(palette.bg_hover))
+                                .text_color(rgb_hsla(palette.text_primary))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reset_shortcut_action(action, cx);
+                        }))
+                        .child(Icon::new(IconName::RotateCcw).w(px(13.0)).h(px(13.0))),
+                );
+            }
+            if resolved.binding.is_some() {
+                controls = controls.child(
+                    div()
+                        .id(("shortcut-unbind-btn", action as usize))
+                        .cursor_pointer()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(RADIUS_XS))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb_hsla(palette.text_muted))
+                        .hover(|s| {
+                            s.bg(rgb_hsla(palette.danger_soft))
+                                .text_color(rgb_hsla(palette.danger))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.unbind_shortcut_action(action, cx);
+                        }))
+                        .child(Icon::new(IconName::Close).w(px(13.0)).h(px(13.0))),
+                );
+            }
+
+            card = card.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(8.5))
+                    .bg(if is_recording {
+                        rgba_hsla(palette.accent_row)
+                    } else {
+                        rgb_hsla(palette.bg_subtle)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(title_line)
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .truncate()
+                                    .child(SharedString::from(desc)),
+                            ),
+                    )
+                    .child(controls),
+            );
+        }
+
+        list_scroll = list_scroll.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .px(px(2.0))
+                        .text_size(px(12.0))
+                        .font_semibold()
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .child(SharedString::from(cat_title)),
+                )
+                .child(card),
+        );
+    }
+
+    // Built-in system & mouse reference rows (read-only cheat sheet)
+    let mut ref_rows: Vec<(String, String, Vec<String>)> = Vec::new();
+    if platform.is_macos() {
+        ref_rows.push((
+            i18n.t("shortcuts.ref.quit").to_string(),
+            i18n.t("shortcuts.ref.quit_desc").to_string(),
+            vec!["\u{2318}".to_string(), "Q".to_string()],
+        ));
+    }
+    ref_rows.push((
+        i18n.t("shortcuts.ref.escape").to_string(),
+        i18n.t("shortcuts.ref.escape_desc").to_string(),
+        vec!["Esc".to_string()],
+    ));
+    ref_rows.push((
+        i18n.t("shortcuts.ref.open_url").to_string(),
+        i18n.t("shortcuts.ref.open_url_desc").to_string(),
+        if platform.is_macos() {
+            vec!["\u{2318}".to_string(), "Click".to_string()]
+        } else {
+            vec!["Ctrl".to_string(), "Click".to_string()]
+        },
+    ));
+    ref_rows.push((
+        i18n.t("shortcuts.ref.bypass_mouse").to_string(),
+        i18n.t("shortcuts.ref.bypass_mouse_desc").to_string(),
+        if platform.is_macos() {
+            vec!["\u{21E7}".to_string(), "Drag".to_string()]
+        } else {
+            vec!["Shift".to_string(), "Drag".to_string()]
+        },
+    ));
+    ref_rows.push((
+        i18n.t("shortcuts.ref.sftp_select").to_string(),
+        i18n.t("shortcuts.ref.sftp_select_desc").to_string(),
+        if platform.is_macos() {
+            vec!["\u{2318} / \u{21E7}".to_string(), "Click".to_string()]
+        } else {
+            vec!["Ctrl / Shift".to_string(), "Click".to_string()]
+        },
+    ));
+
+    let filtered_refs: Vec<(String, String, Vec<String>)> = ref_rows
+        .into_iter()
+        .filter(|(t, d, tokens)| {
+            query.is_empty()
+                || t.to_ascii_lowercase().contains(&query)
+                || d.to_ascii_lowercase().contains(&query)
+                || tokens
+                    .iter()
+                    .any(|tok| tok.to_ascii_lowercase().contains(&query))
+        })
+        .collect();
+
+    if !filtered_refs.is_empty() {
+        matched_any = true;
+        let ref_cat_title = i18n.t("shortcuts.category.reference").to_string();
+        let builtin_badge = i18n.t("shortcuts.builtin_badge").to_string();
+        let mut ref_card = div()
+            .rounded(px(RADIUS_LG))
+            .bg(rgb_hsla(palette.bg_subtle))
+            .border_1()
+            .border_color(rgba_hsla(palette.border_subtle))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        for (idx, (title, desc, tokens)) in filtered_refs.into_iter().enumerate() {
+            if idx > 0 {
+                ref_card = ref_card.child(
+                    div()
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(rgba_hsla(palette.border_subtle)),
+                );
+            }
+            let mut chips = div().flex().items_center().flex_shrink_0().gap(px(4.0));
+            for tok in tokens {
+                chips = chips.child(render_kbd_chip(tok, true, palette));
+            }
+            ref_card = ref_card.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(8.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_medium()
+                                            .text_color(rgb_hsla(palette.text_primary))
+                                            .truncate()
+                                            .child(SharedString::from(title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(rgb_hsla(palette.bg_selected))
+                                            .text_size(px(10.5))
+                                            .font_medium()
+                                            .text_color(rgb_hsla(palette.text_muted))
+                                            .child(SharedString::from(builtin_badge.clone())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .truncate()
+                                    .child(SharedString::from(desc)),
+                            ),
+                    )
+                    .child(chips),
+            );
+        }
+
+        list_scroll = list_scroll.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .px(px(2.0))
+                        .text_size(px(12.0))
+                        .font_semibold()
+                        .text_color(rgb_hsla(palette.text_secondary))
+                        .child(SharedString::from(ref_cat_title)),
+                )
+                .child(ref_card),
+        );
+    }
+
+    if !matched_any {
+        let empty = i18n.t("shortcuts.no_matches").to_string();
+        list_scroll = list_scroll.child(
+            div()
+                .p(px(24.0))
+                .rounded(px(RADIUS_LG))
+                .bg(rgb_hsla(palette.bg_subtle))
+                .border_1()
+                .border_color(rgba_hsla(palette.border_subtle))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(rgb_hsla(palette.text_muted))
+                .child(SharedString::from(empty)),
+        );
+    }
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(header_box)
+        .child(list_scroll)
+}
+
+fn render_kbd_chip(label: String, muted: bool, palette: WarmPalette) -> impl IntoElement {
+    div()
+        .min_w(px(24.0))
+        .h(px(22.0))
+        .px(px(6.5))
+        .rounded(px(RADIUS_XS))
+        .bg(if muted {
+            rgb_hsla(palette.bg_chrome)
+        } else {
+            rgb_hsla(palette.bg_surface)
+        })
+        .border_1()
+        .border_color(rgba_hsla(if muted {
+            palette.border_subtle
+        } else {
+            palette.border_control
+        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.5))
+        .font_medium()
+        .text_color(rgb_hsla(if muted {
+            palette.text_muted
+        } else {
+            palette.text_primary
+        }))
+        .child(SharedString::from(label))
 }
 
 fn render_host_key_verify(

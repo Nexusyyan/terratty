@@ -37,9 +37,9 @@ use serde_json::json;
 use terratty_core::{
     ActionSource, AiCore, AppResult, CliStructuredOutput, DebugBundleArgs, DeleteForwardArgs,
     DeleteHostArgs, DeleteScriptArgs, ListForwardsArgs, ListHostsArgs, ListScriptsArgs,
-    TailLogsArgs, UpsertForwardArgs, UpsertGroupArgs, UpsertHostArgs, UpsertScriptArgs,
-    init_logging, mcp_config_snippet, profile_log_dir, resolve_profile_dir, run_cli_structured,
-    run_mcp_stdio,
+    ListShortcutsArgs, ResetShortcutsArgs, SetShortcutArgs, TailLogsArgs, UpsertForwardArgs,
+    UpsertGroupArgs, UpsertHostArgs, UpsertScriptArgs, init_logging, mcp_config_snippet,
+    profile_log_dir, resolve_profile_dir, run_cli_structured, run_mcp_stdio,
 };
 
 use crate::assets::AppAssets;
@@ -162,6 +162,12 @@ enum TopCommand {
         #[command(subcommand)]
         action: Option<KnownHostsAction>,
     },
+    /// Inspect, customize, swap, or reset keyboard shortcuts.
+    #[command(aliases = ["shortcut", "keybindings", "keys"])]
+    Shortcuts {
+        #[command(subcommand)]
+        action: Option<ShortcutsAction>,
+    },
     /// Backward-compatible legacy headless CLI namespace (`terratty cli ...`).
     Cli {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -212,6 +218,13 @@ enum ForwardAction {
 #[derive(Subcommand)]
 enum KnownHostsAction {
     List,
+}
+
+#[derive(Subcommand)]
+enum ShortcutsAction {
+    List(ListShortcutsArgs),
+    Set(SetShortcutArgs),
+    Reset(ResetShortcutsArgs),
 }
 
 fn verify_engine_crates_linked() {
@@ -273,6 +286,10 @@ fn should_attach_parent_console(first_arg: Option<&str>) -> bool {
                 | "tunnels"
                 | "known-hosts"
                 | "known_hosts"
+                | "shortcuts"
+                | "shortcut"
+                | "keybindings"
+                | "keys"
         )
     )
 }
@@ -423,6 +440,19 @@ fn run_headless_command(command: TopCommand, profile_opt: Option<PathBuf>, json_
         },
         TopCommand::KnownHosts { action } => match action {
             None | Some(KnownHostsAction::List) => emit_result(json_mode, core.list_known_hosts()),
+        },
+        TopCommand::Shortcuts { action } => match action {
+            None => emit_result(
+                json_mode,
+                core.list_shortcuts(&ListShortcutsArgs::default()),
+            ),
+            Some(ShortcutsAction::List(req)) => emit_result(json_mode, core.list_shortcuts(&req)),
+            Some(ShortcutsAction::Set(req)) => {
+                emit_result(json_mode, core.set_shortcut(&req, ActionSource::Cli))
+            }
+            Some(ShortcutsAction::Reset(req)) => {
+                emit_result(json_mode, core.reset_shortcuts(&req, ActionSource::Cli))
+            }
         },
         TopCommand::Mcp { print_config: true }
         | TopCommand::Cli { .. }

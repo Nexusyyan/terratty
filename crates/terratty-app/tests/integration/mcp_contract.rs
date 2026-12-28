@@ -102,16 +102,19 @@ fn mcp_real_binary_lists_and_calls_all_tools_cleanly() {
         "list_scripts",
         "list_forwards",
         "list_known_hosts",
+        "list_shortcuts",
     ];
     let expected_mutating = [
         "upsert_host",
         "upsert_group",
         "upsert_script",
         "upsert_forward",
+        "set_shortcut",
+        "reset_shortcuts",
     ];
     let expected_destructive = ["delete_host", "delete_script", "delete_forward"];
 
-    assert_eq!(tools.len(), 16, "unexpected tool set: {names:?}");
+    assert_eq!(tools.len(), 19, "unexpected tool set: {names:?}");
     for name in expected_read_only {
         let tool = tools
             .iter()
@@ -189,6 +192,27 @@ fn mcp_real_binary_lists_and_calls_all_tools_cleanly() {
         call_tool("list_known_hosts", json!({}))["result"]["structuredContent"]["data"]["count"],
         0
     );
+    let sc_list = call_tool("list_shortcuts", json!({}));
+    assert_eq!(sc_list["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        sc_list["result"]["structuredContent"]["data"]["customized_count"],
+        0
+    );
+    let sc_set = call_tool(
+        "set_shortcut",
+        json!({
+            "action": "terminal.clear",
+            "key": "cmd-shift-k",
+            "dry_run": true
+        }),
+    );
+    assert_eq!(sc_set["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        sc_set["result"]["structuredContent"]["data"]["dry_run"],
+        true
+    );
+    let sc_reset = call_tool("reset_shortcuts", json!({ "dry_run": true }));
+    assert_eq!(sc_reset["result"]["structuredContent"]["ok"], true);
 
     // 4. dry_run preview does not write
     let dry_host = call_tool(

@@ -8,6 +8,7 @@ pub mod memory;
 pub mod model;
 pub mod runtime;
 pub mod secrets;
+pub mod shortcuts;
 pub mod ssh_config;
 pub mod updater;
 pub mod vault;
@@ -17,8 +18,9 @@ pub use agent_api::run_mcp_stdio;
 pub use agent_api::{
     ActionSource, AiCore, AppError, AppResult, CliStructuredOutput, DebugBundleArgs,
     DeleteForwardArgs, DeleteHostArgs, DeleteScriptArgs, ListForwardsArgs, ListHostsArgs,
-    ListScriptsArgs, ScriptParamInput, TailLogsArgs, UpsertForwardArgs, UpsertGroupArgs,
-    UpsertHostArgs, UpsertScriptArgs, mcp_config_snippet, run_cli, run_cli_structured,
+    ListScriptsArgs, ListShortcutsArgs, ResetShortcutsArgs, ScriptParamInput, SetShortcutArgs,
+    TailLogsArgs, UpsertForwardArgs, UpsertGroupArgs, UpsertHostArgs, UpsertScriptArgs,
+    mcp_config_snippet, run_cli, run_cli_structured,
 };
 pub use error::{CoreError, CoreResult};
 pub use i18n::I18n;
@@ -33,6 +35,13 @@ pub use model::{
 };
 pub use runtime::{SharedRuntime, bounded_worker_threads};
 pub use secrets::{KeyringSecretStore, MemorySecretStore, SecretStore, SecretString};
+pub use shortcuts::{
+    ResolvedShortcut, ShortcutAction, ShortcutBinding, ShortcutCategory, ShortcutPlatform,
+    ShortcutScope, ShortcutValidationError, customized_shortcut_count, find_shortcut_conflict,
+    match_shortcut_action, reset_all_shortcut_overrides, reset_shortcut_override,
+    resolve_action_binding, resolve_all_shortcuts, set_shortcut_override, shortcut_display_label,
+    should_yield_terminal_to_workspace, swap_shortcut_bindings,
+};
 pub use ssh_config::{
     ImportedForward, ImportedSshHost, default_ssh_config_path, parse_default_ssh_config,
     parse_ssh_config_file, parse_ssh_config_str,

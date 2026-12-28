@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -734,6 +734,10 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_restore_session")]
     pub restore_session: bool,
+    /// Custom keyboard shortcut overrides keyed by [`crate::ShortcutAction::id`].
+    /// Absent -> platform default; `""` -> explicitly unbound; non-empty -> canonical chord.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -749,7 +753,54 @@ impl Default for AppSettings {
             sidebar_collapsed: false,
             auto_check_updates: true,
             restore_session: true,
+            keybindings: BTreeMap::new(),
         }
+    }
+}
+
+impl AppSettings {
+    /// Resolve the effective keyboard shortcut for `action` on the current platform.
+    pub fn resolve_shortcut(&self, action: crate::ShortcutAction) -> crate::ResolvedShortcut {
+        crate::resolve_action_binding(
+            &self.keybindings,
+            action,
+            crate::ShortcutPlatform::current(),
+        )
+    }
+
+    /// Return the formatted shortcut label for `action` on the current platform, or `None` if unbound.
+    pub fn shortcut_label(&self, action: crate::ShortcutAction) -> Option<String> {
+        crate::shortcut_display_label(
+            &self.keybindings,
+            action,
+            crate::ShortcutPlatform::current(),
+        )
+    }
+
+    /// Match an incoming chord against all active shortcuts on the current platform.
+    pub fn match_shortcut(
+        &self,
+        binding: &crate::ShortcutBinding,
+    ) -> Option<crate::ShortcutAction> {
+        crate::match_shortcut_action(
+            &self.keybindings,
+            binding,
+            crate::ShortcutPlatform::current(),
+        )
+    }
+
+    /// Whether a matched global shortcut should preempt terminal PTY input when focused.
+    pub fn should_yield_terminal_shortcut(
+        &self,
+        action: crate::ShortcutAction,
+        binding: &crate::ShortcutBinding,
+    ) -> bool {
+        crate::should_yield_terminal_to_workspace(
+            &self.keybindings,
+            action,
+            binding,
+            crate::ShortcutPlatform::current(),
+        )
     }
 }
 

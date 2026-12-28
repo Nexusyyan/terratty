@@ -13,8 +13,9 @@ use serde_json::json;
 
 use crate::agent_api::{
     ActionSource, AiCore, AppResult, DeleteForwardArgs, DeleteHostArgs, DeleteScriptArgs,
-    ListForwardsArgs, ListHostsArgs, ListScriptsArgs, TailLogsArgs, UpsertForwardArgs,
-    UpsertGroupArgs, UpsertHostArgs, UpsertScriptArgs,
+    ListForwardsArgs, ListHostsArgs, ListScriptsArgs, ListShortcutsArgs, ResetShortcutsArgs,
+    SetShortcutArgs, TailLogsArgs, UpsertForwardArgs, UpsertGroupArgs, UpsertHostArgs,
+    UpsertScriptArgs,
 };
 
 fn wrap(result: AppResult) -> Result<CallToolResult, McpError> {
@@ -198,6 +199,41 @@ impl TerraTtyMcp {
     async fn list_known_hosts(&self) -> Result<CallToolResult, McpError> {
         wrap(self.core.list_known_hosts())
     }
+
+    /// List all keyboard shortcuts with their effective platform bindings, defaults, and customization status.
+    #[tool(annotations(read_only_hint = true))]
+    async fn list_shortcuts(
+        &self,
+        Parameters(req): Parameters<ListShortcutsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        wrap(self.core.list_shortcuts(&req))
+    }
+
+    /// Customize or unbind a keyboard shortcut (with conflict detection, swap/force resolution, and dry_run preview).
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true
+    ))]
+    async fn set_shortcut(
+        &self,
+        Parameters(req): Parameters<SetShortcutArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        wrap(self.core.set_shortcut(&req, ActionSource::Mcp))
+    }
+
+    /// Reset a single shortcut or all customized shortcuts back to platform defaults. Accepts dry_run=true.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true
+    ))]
+    async fn reset_shortcuts(
+        &self,
+        Parameters(req): Parameters<ResetShortcutsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        wrap(self.core.reset_shortcuts(&req, ActionSource::Mcp))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -320,7 +356,7 @@ mod tests {
         )
         .await;
 
-        // 2. tools/list covers all 16 tools with annotations
+        // 2. tools/list covers all 19 tools with annotations
         send_msg(
             &mut write_half,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
@@ -328,7 +364,7 @@ mod tests {
         .await;
         let list = recv_msg(&mut reader).await;
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 19);
 
         // 3. dry_run does not modify SQLite vault
         send_msg(
@@ -473,6 +509,107 @@ mod tests {
         let deleted = recv_msg(&mut reader).await;
         assert_eq!(deleted["result"]["structuredContent"]["ok"], true);
         assert!(gui_vault.list_hosts().unwrap().is_empty());
+
+        // 7. Shortcuts list / conflict / swap / reset roundtrip
+        send_msg(
+            &mut write_half,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_shortcuts",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        let sc_list = recv_msg(&mut reader).await;
+        assert_eq!(sc_list["result"]["structuredContent"]["ok"], true);
+        assert_eq!(
+            sc_list["result"]["structuredContent"]["data"]["customized_count"],
+            0
+        );
+
+        let palette_default = crate::ShortcutAction::CommandPalette
+            .default_spec(crate::ShortcutPlatform::current())
+            .unwrap();
+        send_msg(
+            &mut write_half,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_shortcut",
+                    "arguments": {
+                        "action": "terminal.clear",
+                        "key": palette_default
+                    }
+                }
+            }),
+        )
+        .await;
+        let conflict = recv_msg(&mut reader).await;
+        assert_eq!(conflict["result"]["isError"], true);
+        assert_eq!(
+            conflict["result"]["structuredContent"]["error"]["code"],
+            "CONFLICT"
+        );
+
+        send_msg(
+            &mut write_half,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_shortcut",
+                    "arguments": {
+                        "action": "terminal.clear",
+                        "key": palette_default,
+                        "swap": true
+                    }
+                }
+            }),
+        )
+        .await;
+        let swapped = recv_msg(&mut reader).await;
+        assert_eq!(swapped["result"]["structuredContent"]["ok"], true);
+        assert_eq!(
+            swapped["result"]["structuredContent"]["data"]["conflict_resolution"],
+            "swapped"
+        );
+        assert_eq!(
+            gui_vault
+                .load_settings()
+                .unwrap()
+                .resolve_shortcut(crate::ShortcutAction::TerminalClear)
+                .binding
+                .unwrap()
+                .canonical(),
+            palette_default
+        );
+
+        send_msg(
+            &mut write_half,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "reset_shortcuts",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        let reset = recv_msg(&mut reader).await;
+        assert_eq!(reset["result"]["structuredContent"]["ok"], true);
+        assert_eq!(
+            reset["result"]["structuredContent"]["data"]["customized_count"],
+            0
+        );
 
         let _ = write_half.shutdown().await;
         drop(write_half);

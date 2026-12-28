@@ -1140,6 +1140,8 @@ mod tests {
         assert_eq!(vault.list_known_hosts().unwrap().len(), 1);
 
         // Settings
+        let mut custom_keys = std::collections::BTreeMap::new();
+        custom_keys.insert("terminal.clear".to_string(), "cmd-shift-k".to_string());
         let settings = AppSettings {
             theme: ThemeMode::Dark,
             locale: Locale::ZhCn,
@@ -1151,6 +1153,7 @@ mod tests {
             sidebar_collapsed: true,
             auto_check_updates: true,
             restore_session: false,
+            keybindings: custom_keys,
         };
         vault.save_settings(&settings).unwrap();
         assert_eq!(vault.load_settings().unwrap(), settings);

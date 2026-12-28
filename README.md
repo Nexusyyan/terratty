@@ -156,10 +156,10 @@ args = ["mcp"]
 
 On Windows, point `"command"` (or the CLI path) at your `terratty.exe` path.
 
-Exposed MCP tools (16 total, all annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`):
+Exposed MCP tools (19 total, all annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`):
 - **Diagnostics (read-only)**: `doctor`, `status`, `tail_logs`, `vault_info`, `list_known_hosts`
-- **Read**: `list_hosts`, `list_groups`, `list_scripts`, `list_forwards`
-- **Mutate (`dry_run` supported)**: `upsert_host`, `upsert_group`, `upsert_script`, `upsert_forward`
+- **Read**: `list_hosts`, `list_groups`, `list_scripts`, `list_forwards`, `list_shortcuts`
+- **Mutate (`dry_run` supported)**: `upsert_host`, `upsert_group`, `upsert_script`, `upsert_forward`, `set_shortcut`, `reset_shortcuts`
 - **Destructive (`dry_run` supported, requires `confirm: true`)**: `delete_host`, `delete_script`, `delete_forward`
 
 ### Headless CLI (`--json` & `--profile`)

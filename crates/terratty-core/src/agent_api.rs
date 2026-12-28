@@ -19,6 +19,11 @@ use crate::model::{
     AuthMethod, ForwardKind, ForwardRule, HostGroup, HostOs, HostProfile, QuickScript, ScriptParam,
     TagColor,
 };
+use crate::shortcuts::{
+    ShortcutAction, ShortcutBinding, ShortcutPlatform, customized_shortcut_count,
+    find_shortcut_conflict, reset_all_shortcut_overrides, reset_shortcut_override,
+    resolve_action_binding, resolve_all_shortcuts, set_shortcut_override, swap_shortcut_bindings,
+};
 use crate::updater::{
     DEFAULT_RELEASES_API_URL, current_exe_translocated, current_platform_key, validate_download_url,
 };
@@ -379,6 +384,56 @@ pub struct DeleteForwardArgs {
     pub confirm: bool,
 }
 
+#[derive(Debug, Clone, Default, clap::Args, Deserialize, JsonSchema)]
+pub struct ListShortcutsArgs {
+    /// Optional category filter (`navigation` or `terminal`).
+    #[arg(long)]
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Show only shortcuts customized from their platform defaults.
+    #[arg(long = "custom-only")]
+    #[serde(default)]
+    pub custom_only: bool,
+    /// Include platform-specific actions from other operating systems.
+    #[arg(long = "all-platforms")]
+    #[serde(default)]
+    pub all_platforms: bool,
+}
+
+#[derive(Debug, Clone, clap::Args, Deserialize, JsonSchema)]
+pub struct SetShortcutArgs {
+    /// Shortcut action id (e.g. `terminal.clear`, `global.command_palette`, or alias `clear`).
+    #[arg(long)]
+    pub action: String,
+    /// New shortcut chord (e.g. `cmd-k`, `ctrl-shift-backspace`), or empty / `none` to unbind.
+    #[arg(long)]
+    pub key: String,
+    /// Swap bindings if another action already uses this chord.
+    #[arg(long)]
+    #[serde(default)]
+    pub swap: bool,
+    /// Force override by unbinding any conflicting action.
+    #[arg(long)]
+    #[serde(default)]
+    pub force: bool,
+    /// Preview the change without writing to the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, clap::Args, Deserialize, JsonSchema)]
+pub struct ResetShortcutsArgs {
+    /// Optional single action id to reset; omit to reset all shortcuts to defaults.
+    #[arg(long)]
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Preview the reset without writing to the vault.
+    #[arg(long = "dry-run")]
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 // -----------------------------------------------------------------------------
 // Core Domain Engine (`AiCore`)
 // -----------------------------------------------------------------------------
@@ -593,6 +648,8 @@ impl AiCore {
                 "default_keepalive_secs": settings.default_keepalive_secs,
                 "auto_check_updates": settings.auto_check_updates,
                 "restore_session": settings.restore_session,
+                "custom_shortcuts_count": customized_shortcut_count(&settings.keybindings, ShortcutPlatform::current()),
+                "keybindings": settings.keybindings,
             },
             "session": session_summary,
             "last_error": last_error,
@@ -1590,6 +1647,194 @@ impl AiCore {
         let entries = vault.list_known_hosts()?;
         Ok(json!({ "count": entries.len(), "known_hosts": entries }))
     }
+
+    pub fn list_shortcuts(&self, req: &ListShortcutsArgs) -> AppResult {
+        let vault = self.open_vault()?;
+        let settings = vault.load_settings()?;
+        let platform = ShortcutPlatform::current();
+        let cat_filter = req
+            .category
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+
+        let items: Vec<Value> = resolve_all_shortcuts(
+            &settings.keybindings,
+            platform,
+            req.all_platforms,
+        )
+        .into_iter()
+        .filter(|r| {
+            cat_filter
+                .as_deref()
+                .is_none_or(|c| c.is_empty() || r.action.category().id() == c)
+        })
+        .filter(|r| !req.custom_only || r.is_custom)
+        .map(|r| {
+            json!({
+                "action": r.action.id(),
+                "category": r.action.category().id(),
+                "scope": r.action.scope(),
+                "key": r.binding.as_ref().map(|b| b.canonical()),
+                "display": r.binding.as_ref().map(|b| b.display_label(platform)),
+                "default_key": r.default_binding.as_ref().map(|b| b.canonical()),
+                "default_display": r.default_binding.as_ref().map(|b| b.display_label(platform)),
+                "is_custom": r.is_custom,
+            })
+        })
+        .collect();
+
+        Ok(json!({
+            "platform": if platform.is_macos() { "macos" } else { "other" },
+            "count": items.len(),
+            "customized_count": customized_shortcut_count(&settings.keybindings, platform),
+            "shortcuts": items,
+        }))
+    }
+
+    pub fn set_shortcut(&self, req: &SetShortcutArgs, source: ActionSource) -> AppResult {
+        let action = ShortcutAction::from_id(&req.action).ok_or_else(|| {
+            AppError::new(
+                "INVALID_ARGUMENT",
+                format!("unknown shortcut action: '{}'", req.action),
+                "Run `terratty shortcuts list --json` (or MCP `list_shortcuts`) to inspect valid action IDs.",
+            )
+        })?;
+        let platform = ShortcutPlatform::current();
+        let key_trim = req.key.trim();
+        let unbind = key_trim.is_empty()
+            || key_trim.eq_ignore_ascii_case("none")
+            || key_trim.eq_ignore_ascii_case("unbind");
+
+        let parsed = if unbind {
+            None
+        } else {
+            Some(
+                ShortcutBinding::parse_for_platform(key_trim, platform).map_err(|err| {
+                    AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("invalid shortcut '{}': {err}", req.key),
+                        "Use modifiers plus a key such as `cmd-l`, `cmd-shift-k`, or `ctrl-shift-backspace`, or pass `none` to unbind.",
+                    )
+                })?,
+            )
+        };
+
+        let vault = self.open_vault()?;
+        let mut settings = vault.load_settings()?;
+        let conflict = parsed
+            .as_ref()
+            .and_then(|b| find_shortcut_conflict(&settings.keybindings, action, b, platform));
+
+        if let Some(conflict_action) = conflict
+            && !req.swap
+            && !req.force
+        {
+            let chord = parsed.as_ref().map(|b| b.canonical()).unwrap_or_default();
+            return Err(AppError::new(
+                "CONFLICT",
+                format!(
+                    "shortcut '{chord}' is already assigned to '{}'",
+                    conflict_action.id()
+                ),
+                "Re-run with --swap (swap=true) to exchange bindings, or --force (force=true) to unbind the existing action.",
+            ));
+        }
+
+        let mut next_overrides = settings.keybindings.clone();
+        let resolution = match (conflict, req.swap, req.force) {
+            (Some(conflict_action), true, _) => {
+                swap_shortcut_bindings(&mut next_overrides, action, conflict_action, platform);
+                Some("swapped")
+            }
+            (Some(conflict_action), false, true) => {
+                set_shortcut_override(&mut next_overrides, conflict_action, None, platform);
+                set_shortcut_override(&mut next_overrides, action, parsed.as_ref(), platform);
+                Some("replaced")
+            }
+            _ => {
+                set_shortcut_override(&mut next_overrides, action, parsed.as_ref(), platform);
+                None
+            }
+        };
+
+        let resolved = resolve_action_binding(&next_overrides, action, platform);
+        let payload = json!({
+            "dry_run": req.dry_run,
+            "action": action.id(),
+            "key": resolved.binding.as_ref().map(|b| b.canonical()),
+            "display": resolved.binding.as_ref().map(|b| b.display_label(platform)),
+            "is_custom": resolved.is_custom,
+            "conflict_action": conflict.map(|c| c.id()),
+            "conflict_resolution": resolution,
+            "customized_count": customized_shortcut_count(&next_overrides, platform),
+        });
+
+        if req.dry_run {
+            return Ok(payload);
+        }
+
+        settings.keybindings = next_overrides;
+        vault.save_settings(&settings)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "set_shortcut",
+            shortcut_action = action.id(),
+            key = resolved.binding.as_ref().map(|b| b.canonical()).unwrap_or_default(),
+            conflict_resolution = resolution.unwrap_or("none")
+        );
+
+        Ok(payload)
+    }
+
+    pub fn reset_shortcuts(&self, req: &ResetShortcutsArgs, source: ActionSource) -> AppResult {
+        let target = match non_empty(req.action.as_deref()) {
+            Some(raw) => Some(ShortcutAction::from_id(raw).ok_or_else(|| {
+                AppError::new(
+                    "INVALID_ARGUMENT",
+                    format!("unknown shortcut action: '{raw}'"),
+                    "Run `terratty shortcuts list --json` (or MCP `list_shortcuts`) to inspect valid action IDs.",
+                )
+            })?),
+            None => None,
+        };
+
+        let vault = self.open_vault()?;
+        let mut settings = vault.load_settings()?;
+        let platform = ShortcutPlatform::current();
+        let before_count = customized_shortcut_count(&settings.keybindings, platform);
+
+        let mut next_overrides = settings.keybindings.clone();
+        match target {
+            Some(action) => reset_shortcut_override(&mut next_overrides, action),
+            None => reset_all_shortcut_overrides(&mut next_overrides),
+        }
+        let after_count = customized_shortcut_count(&next_overrides, platform);
+
+        let payload = json!({
+            "dry_run": req.dry_run,
+            "scope": target.map(|a| a.id()).unwrap_or("all"),
+            "previous_customized_count": before_count,
+            "customized_count": after_count,
+        });
+
+        if req.dry_run {
+            return Ok(payload);
+        }
+
+        settings.keybindings = next_overrides;
+        vault.save_settings(&settings)?;
+        tracing::info!(
+            target: "audit",
+            source = source.as_str(),
+            action = "reset_shortcuts",
+            scope = target.map(|a| a.id()).unwrap_or("all"),
+            previous_customized_count = before_count,
+            customized_count = after_count
+        );
+
+        Ok(payload)
+    }
 }
 
 fn non_empty(val: Option<&str>) -> Option<&str> {
@@ -1707,7 +1952,7 @@ const CLI_HELP: &str = "\
 TerraTTY Headless CLI & MCP Server
 
 USAGE:
-  terratty [--profile <dir>] [--json] <doctor|status|logs|debug-bundle|mcp|host|group|script|forward|known-hosts> ...
+  terratty [--profile <dir>] [--json] <doctor|status|logs|debug-bundle|mcp|host|group|script|forward|known-hosts|shortcuts> ...
   terratty mcp [--profile <dir>] [--print-config]
   terratty cli [--profile <dir>|--data-dir <dir>] [--json] <resource> <action> [options]
 

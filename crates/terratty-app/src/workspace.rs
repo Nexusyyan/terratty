@@ -18,9 +18,11 @@ use gpui_kit::{
 };
 use terratty_core::{
     DEFAULT_RELEASES_PAGE_URL, HostOs, HostProfile, Locale, QuickScript, SecretString,
-    SharedRuntime, TagColor, ThemeMode, UpdateCheckOutcome, UpdaterConfig, UpdaterError,
-    apply_staged_update_and_relaunch, check_for_update, download_and_stage_update_cancellable,
-    mcp_config_snippet, open_url_in_browser,
+    SharedRuntime, ShortcutAction, ShortcutPlatform, ShortcutValidationError, TagColor, ThemeMode,
+    UpdateCheckOutcome, UpdaterConfig, UpdaterError, apply_staged_update_and_relaunch,
+    check_for_update, download_and_stage_update_cancellable, find_shortcut_conflict,
+    mcp_config_snippet, open_url_in_browser, reset_all_shortcut_overrides, reset_shortcut_override,
+    set_shortcut_override, swap_shortcut_bindings,
 };
 use terratty_monitor::detect_remote_os;
 use terratty_ssh::HostKeyDecision;
@@ -33,7 +35,8 @@ use crate::forward_view::{ForwardPanel, ForwardPanelEvent};
 use crate::ipc::SingleInstanceServer;
 use crate::modals::{
     ActiveModal, CommandPaletteModal, HostEditorModal, HostKeyVerifyModal, PassphraseModal,
-    RemoteQuickEditModal, SettingsModal, SettingsTab, SshImportModal, render_active_modal,
+    RemoteQuickEditModal, SettingsModal, SettingsTab, ShortcutConflict, SshImportModal,
+    render_active_modal,
 };
 use crate::monitor_view::{MonitorPanel, MonitorPanelEvent};
 use crate::scripts_view::{ScriptDispatchEvent, ScriptsPanel};
@@ -47,7 +50,7 @@ use crate::ssh_progress::{SshAttemptOrigin, SshAttemptStatus, format_duration_co
 use crate::ssh_progress_view::{SshProgressWindowView, open_ssh_progress_window};
 use crate::state::{
     AppState, KnownHostRecord, LaunchIntent, SshUiPrompt, StartupPanel, UpdateStatus,
-    infer_wsl_host_os, parse_quick_connect_ssh,
+    infer_wsl_host_os, keystroke_to_shortcut_binding, parse_quick_connect_ssh,
 };
 use crate::terminal_view::{TerminalDuplicateTarget, TerminalView, TerminalViewEvent};
 use crate::theme::{
@@ -319,6 +322,18 @@ impl WorkspaceView {
             this.session_dirty = true;
         });
 
+        let intercept_weak = cx.entity().downgrade();
+        let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            let intercepted = intercept_weak
+                .update(cx, |this, cx| {
+                    this.handle_intercepted_keystroke(&event.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if intercepted {
+                cx.stop_propagation();
+            }
+        });
+
         let close_weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = close_weak.update(cx, |this, cx| {
@@ -496,9 +511,11 @@ impl WorkspaceView {
                 monitor_sub,
                 activation_sub,
                 bounds_sub,
+                keystroke_interceptor,
             ],
         };
 
+        window.focus(&view.focus_handle, cx);
         if demo_workspace {
             // Keep one live local terminal tab present in the top tab bar while showcasing Vaults.
             view.open_local_terminal_with_focus(false, window, cx);
@@ -662,6 +679,9 @@ impl WorkspaceView {
             }
             StartupPanel::SettingsTerminal => {
                 self.open_settings_modal_tab(SettingsTab::Terminal, window, cx)
+            }
+            StartupPanel::SettingsShortcuts => {
+                self.open_settings_modal_tab(SettingsTab::Shortcuts, window, cx)
             }
             StartupPanel::SettingsVault => {
                 self.open_settings_modal_tab(SettingsTab::Vault, window, cx)
@@ -979,8 +999,11 @@ impl WorkspaceView {
             });
 
             let weak_panes = restored_panes
-                .into_iter()
-                .map(|(pane, _, _)| pane.downgrade())
+                .iter()
+                .map(|(pane, _, _)| {
+                    self.subscribe_terminal_common(pane, window, cx);
+                    pane.downgrade()
+                })
                 .collect();
 
             self.terminal_tabs.push(TerminalTabSession {
@@ -1030,7 +1053,11 @@ impl WorkspaceView {
         self.active_tab = tab;
         self.sync_panel_visibility(cx);
         match tab {
+            TopTab::Vaults => {
+                window.focus(&self.focus_handle, cx);
+            }
             TopTab::Sftp => {
+                window.focus(&self.focus_handle, cx);
                 self.sftp_panel
                     .update(cx, |sftp, cx| sftp.sync_from_active_session(window, cx));
             }
@@ -1050,7 +1077,6 @@ impl WorkspaceView {
                     }
                 }
             }
-            TopTab::Vaults => {}
         }
         self.persist_session_if_changed(Some(window), cx);
         cx.notify();
@@ -1323,9 +1349,32 @@ impl WorkspaceView {
                 TerminalViewEvent::Toast(msg) => {
                     this.show_toast(msg.clone(), cx);
                 }
+                TerminalViewEvent::TriggerShortcut(_) => {}
             },
         );
         self._subscriptions.push(term_sub);
+    }
+
+    fn subscribe_terminal_common(
+        &mut self,
+        term: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            term,
+            window,
+            |this, _pane, event: &TerminalViewEvent, window, cx| match event {
+                TerminalViewEvent::TriggerShortcut(action) => {
+                    this.execute_shortcut_action(*action, window, cx);
+                }
+                TerminalViewEvent::Toast(msg) => {
+                    this.show_toast(msg.clone(), cx);
+                }
+                _ => {}
+            },
+        );
+        self._subscriptions.push(sub);
     }
 
     pub fn is_ssh_progress_window_open(&self) -> bool {
@@ -1567,6 +1616,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let tab_id = Uuid::new_v4();
+        self.subscribe_terminal_common(&term, window, cx);
         let elevated = term.read(cx).is_elevated();
         let is_wsl = term.read(cx).is_wsl();
         let wsl_distro = term.read(cx).wsl_distro();
@@ -1710,6 +1760,7 @@ impl WorkspaceView {
             });
         }
 
+        self.subscribe_terminal_common(&new_term, window, cx);
         let focus = new_term.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.persist_session_if_changed(Some(window), cx);
@@ -1930,6 +1981,7 @@ impl WorkspaceView {
         self.new_tab_menu_open = false;
         let modal = SettingsModal::new_with_tab(tab, &self.app_state, window, cx);
         self.active_modal = Some(ActiveModal::Settings(modal));
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -2013,7 +2065,8 @@ impl WorkspaceView {
         let raw_json = modal.vault_json_input.read(cx).value().to_string();
         let res = self.app_state.update(cx, |st, _| {
             st.vault.import_encrypted_json(&raw_json, &pass, true)?;
-            st.reload_all()
+            st.reload_all()?;
+            st.reload_settings_from_vault()
         });
         match res {
             Ok(()) => {
@@ -2283,6 +2336,13 @@ impl WorkspaceView {
     pub fn dismiss_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_modal = None;
         self.advance_pending_prompts(window, cx);
+        if self.active_modal.is_none() {
+            if matches!(self.active_tab, TopTab::Terminal(_)) {
+                self.focus_active_terminal_pane(window, cx);
+            } else {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -2551,6 +2611,369 @@ impl WorkspaceView {
         .detach();
     }
 
+    pub fn start_recording_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+            m.recording_action = Some(action);
+            m.recording_error = None;
+            m.pending_conflict = None;
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_recording_shortcut(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+            m.recording_action = None;
+            m.recording_error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn unbind_shortcut_action(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        let platform = ShortcutPlatform::current();
+        self.app_state.update(cx, |st, _| {
+            set_shortcut_override(&mut st.settings.keybindings, action, None, platform);
+            let _ = st.save_settings();
+        });
+        if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+            if m.recording_action == Some(action) {
+                m.recording_action = None;
+            }
+            m.recording_error = None;
+            m.pending_conflict = None;
+        }
+        cx.notify();
+    }
+
+    pub fn reset_shortcut_action(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        self.app_state.update(cx, |st, _| {
+            reset_shortcut_override(&mut st.settings.keybindings, action);
+            let _ = st.save_settings();
+        });
+        if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+            if m.recording_action == Some(action) {
+                m.recording_action = None;
+            }
+            m.recording_error = None;
+            m.pending_conflict = None;
+        }
+        cx.notify();
+    }
+
+    pub fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let toast = self.app_state.update(cx, |st, _| {
+            reset_all_shortcut_overrides(&mut st.settings.keybindings);
+            let _ = st.save_settings();
+            st.i18n.t("shortcuts.toast.reset_all").to_string()
+        });
+        if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+            m.recording_action = None;
+            m.recording_error = None;
+            m.pending_conflict = None;
+        }
+        self.show_toast(toast, cx);
+    }
+
+    pub fn resolve_shortcut_conflict_swap(&mut self, cx: &mut Context<Self>) {
+        let conflict = match self.active_modal.as_mut() {
+            Some(ActiveModal::Settings(m)) => m.pending_conflict.take(),
+            _ => None,
+        };
+        if let Some(c) = conflict {
+            let platform = ShortcutPlatform::current();
+            self.app_state.update(cx, |st, _| {
+                swap_shortcut_bindings(
+                    &mut st.settings.keybindings,
+                    c.target_action,
+                    c.conflict_action,
+                    platform,
+                );
+                let _ = st.save_settings();
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn resolve_shortcut_conflict_replace(&mut self, cx: &mut Context<Self>) {
+        let conflict = match self.active_modal.as_mut() {
+            Some(ActiveModal::Settings(m)) => m.pending_conflict.take(),
+            _ => None,
+        };
+        if let Some(c) = conflict {
+            let platform = ShortcutPlatform::current();
+            self.app_state.update(cx, |st, _| {
+                set_shortcut_override(
+                    &mut st.settings.keybindings,
+                    c.conflict_action,
+                    None,
+                    platform,
+                );
+                set_shortcut_override(
+                    &mut st.settings.keybindings,
+                    c.target_action,
+                    Some(&c.binding),
+                    platform,
+                );
+                let _ = st.save_settings();
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_shortcut_conflict(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+            m.pending_conflict = None;
+            m.recording_error = None;
+        }
+        cx.notify();
+    }
+
+    fn handle_intercepted_keystroke(
+        &mut self,
+        ks: &gpui_kit::Keystroke,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let recording_action = match self.active_modal.as_ref() {
+            Some(ActiveModal::Settings(m)) if m.active_tab == SettingsTab::Shortcuts => {
+                m.recording_action
+            }
+            _ => return false,
+        };
+        let Some(action) = recording_action else {
+            return false;
+        };
+
+        let no_mods = !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && !ks.modifiers.platform;
+
+        if no_mods && ks.key.eq_ignore_ascii_case("escape") {
+            self.cancel_recording_shortcut(cx);
+            return true;
+        }
+        if no_mods
+            && (ks.key.eq_ignore_ascii_case("backspace") || ks.key.eq_ignore_ascii_case("delete"))
+        {
+            self.unbind_shortcut_action(action, cx);
+            return true;
+        }
+
+        let platform = ShortcutPlatform::current();
+        let binding = match keystroke_to_shortcut_binding(ks) {
+            Ok(b) => b,
+            Err(ShortcutValidationError::ModifierOnly) => {
+                // Wait for the user to finish pressing a non-modifier key.
+                return true;
+            }
+            Err(err) => {
+                let msg = self.app_state.read(cx).i18n.t(err.i18n_key()).to_string();
+                if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+                    m.recording_error = Some(msg);
+                }
+                cx.notify();
+                return true;
+            }
+        };
+
+        if let Err(err) = binding.validate(platform) {
+            let msg = self.app_state.read(cx).i18n.t(err.i18n_key()).to_string();
+            if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+                m.recording_error = Some(msg);
+            }
+            cx.notify();
+            return true;
+        }
+
+        let conflict = find_shortcut_conflict(
+            &self.app_state.read(cx).settings.keybindings,
+            action,
+            &binding,
+            platform,
+        );
+        if let Some(conflict_action) = conflict {
+            if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+                m.recording_action = None;
+                m.recording_error = None;
+                m.pending_conflict = Some(ShortcutConflict {
+                    target_action: action,
+                    binding,
+                    conflict_action,
+                });
+            }
+            cx.notify();
+            return true;
+        }
+
+        self.app_state.update(cx, |st, _| {
+            set_shortcut_override(
+                &mut st.settings.keybindings,
+                action,
+                Some(&binding),
+                platform,
+            );
+            let _ = st.save_settings();
+        });
+        if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+            m.recording_action = None;
+            m.recording_error = None;
+            m.pending_conflict = None;
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn clear_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let TopTab::Terminal(tab_id) = self.active_tab else {
+            return;
+        };
+        let Some(session) = self.terminal_tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let live_panes: Vec<Entity<TerminalView>> = session
+            .panes
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .collect();
+        let target = live_panes
+            .iter()
+            .find(|p| p.read(cx).focus_handle(cx).is_focused(window))
+            .or_else(|| live_panes.last())
+            .cloned();
+        if let Some(pane) = target {
+            pane.update(cx, |view, cx| {
+                view.clear_terminal(cx);
+            });
+            let focus = pane.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    pub fn execute_shortcut_action(
+        &mut self,
+        action: ShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            ShortcutAction::CommandPalette => {
+                self.open_command_palette(window, cx);
+                true
+            }
+            ShortcutAction::NewLocalTab => {
+                self.open_local_terminal(window, cx);
+                true
+            }
+            ShortcutAction::NewAdminTab => {
+                #[cfg(target_os = "windows")]
+                {
+                    self.open_admin_local_terminal(window, cx);
+                    return true;
+                }
+                #[cfg(not(target_os = "windows"))]
+                false
+            }
+            ShortcutAction::NewWslTab => {
+                #[cfg(target_os = "windows")]
+                {
+                    if !self.app_state.read(cx).wsl_distros.is_empty() {
+                        self.open_wsl_terminal(None, window, cx);
+                        return true;
+                    }
+                    return false;
+                }
+                #[cfg(not(target_os = "windows"))]
+                false
+            }
+            ShortcutAction::CloseTab => {
+                if let TopTab::Terminal(tab_id) = self.active_tab {
+                    self.close_terminal_tab(tab_id, window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            ShortcutAction::TabVaults => {
+                self.select_top_tab(TopTab::Vaults, window, cx);
+                true
+            }
+            ShortcutAction::TabSftp => {
+                self.select_top_tab(TopTab::Sftp, window, cx);
+                true
+            }
+            ShortcutAction::NewHost => {
+                self.open_host_editor(None, window, cx);
+                true
+            }
+            ShortcutAction::ImportSshConfig => {
+                self.open_ssh_import_modal(window, cx);
+                true
+            }
+            ShortcutAction::OpenSettings => {
+                self.open_settings_modal(window, cx);
+                true
+            }
+            ShortcutAction::OpenShortcuts => {
+                if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+                    if m.active_tab == SettingsTab::Shortcuts {
+                        self.active_modal = None;
+                        self.focus_active_terminal_pane(window, cx);
+                    } else {
+                        m.active_tab = SettingsTab::Shortcuts;
+                    }
+                    cx.notify();
+                } else {
+                    self.open_settings_modal_tab(SettingsTab::Shortcuts, window, cx);
+                }
+                true
+            }
+            ShortcutAction::ToggleScriptsDrawer => {
+                if matches!(self.active_tab, TopTab::Terminal(_)) {
+                    self.toggle_terminal_scripts_drawer(window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            ShortcutAction::SplitHorizontal => {
+                if matches!(self.active_tab, TopTab::Terminal(_)) {
+                    self.split_active_horizontal(window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            ShortcutAction::SplitVertical => {
+                if matches!(self.active_tab, TopTab::Terminal(_)) {
+                    self.split_active_vertical(window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            ShortcutAction::TerminalClear => {
+                if matches!(self.active_tab, TopTab::Terminal(_)) {
+                    self.clear_active_terminal(window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            ShortcutAction::TerminalFind
+            | ShortcutAction::TerminalCopy
+            | ShortcutAction::TerminalPaste
+            | ShortcutAction::TerminalSelectAll
+            | ShortcutAction::TerminalScrollPageUp
+            | ShortcutAction::TerminalScrollPageDown => false,
+        }
+    }
+
     fn handle_global_key(
         &mut self,
         event: &KeyDownEvent,
@@ -2558,13 +2981,23 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        let cmd = if cfg!(target_os = "macos") {
-            ks.modifiers.platform
-        } else {
-            ks.modifiers.control
-        };
 
         if ks.key == "escape" {
+            if let Some(ActiveModal::Settings(m)) = self.active_modal.as_mut() {
+                if m.recording_action.is_some() {
+                    m.recording_action = None;
+                    m.recording_error = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if m.pending_conflict.is_some() {
+                    m.pending_conflict = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             if self.active_modal.is_some() {
                 self.dismiss_active_modal(window, cx);
                 cx.stop_propagation();
@@ -2588,75 +3021,24 @@ impl WorkspaceView {
             }
         }
         #[cfg(target_os = "macos")]
-        if cmd && ks.key.eq_ignore_ascii_case("q") {
+        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("q") {
             cx.stop_propagation();
             window.dispatch_action(Box::new(crate::Quit), cx);
             return;
         }
-        if cmd
-            && ks.modifiers.shift
-            && ks.key.eq_ignore_ascii_case("s")
-            && matches!(self.active_tab, TopTab::Terminal(_))
+
+        // Do not trigger navigation shortcuts behind security verification prompts.
+        if matches!(
+            self.active_modal,
+            Some(ActiveModal::HostKeyVerify(_) | ActiveModal::Passphrase(_))
+        ) {
+            return;
+        }
+
+        if let Ok(binding) = keystroke_to_shortcut_binding(ks)
+            && let Some(action) = self.app_state.read(cx).settings.match_shortcut(&binding)
+            && self.execute_shortcut_action(action, window, cx)
         {
-            self.toggle_terminal_scripts_drawer(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if cmd && ks.key.eq_ignore_ascii_case("k") {
-            self.open_command_palette(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
-            self.open_admin_local_terminal(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        if cmd
-            && ks.modifiers.shift
-            && ks.key.eq_ignore_ascii_case("l")
-            && !self.app_state.read(cx).wsl_distros.is_empty()
-        {
-            self.open_wsl_terminal(None, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if cmd && ks.key.eq_ignore_ascii_case("t") {
-            self.open_local_terminal(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if cmd && ks.key.eq_ignore_ascii_case("w") {
-            if let TopTab::Terminal(tab_id) = self.active_tab {
-                self.close_terminal_tab(tab_id, window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-        if cmd && ks.key == "1" {
-            self.select_top_tab(TopTab::Vaults, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if cmd && ks.key == "2" {
-            self.select_top_tab(TopTab::Sftp, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if cmd && ks.key.eq_ignore_ascii_case("n") {
-            self.open_host_editor(None, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if cmd && ks.key.eq_ignore_ascii_case("i") {
-            self.open_ssh_import_modal(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if cmd && ks.key == "," {
-            self.open_settings_modal(window, cx);
             cx.stop_propagation();
         }
     }
@@ -2693,6 +3075,7 @@ impl WorkspaceView {
             i18n.t("status.panes")
         };
         let find_hint = i18n.t("status.search_hint").to_string();
+        let clear_hint = i18n.t("status.clear_hint").to_string();
         let quick_label = i18n.t("chrome.quick_connect").to_string();
         let scripts_label = i18n.t("chrome.panel_scripts").to_string();
         let admin_badge = i18n.t("terminal.admin_badge").to_string();
@@ -2706,10 +3089,24 @@ impl WorkspaceView {
             .unwrap_or(HostOs::Linux);
         let (wsl_badge_bg, wsl_badge_fg) = palette.tag_pair_hsla(TagColor::Sage);
         let scripts_open = self.term_scripts_drawer_open;
-        let mod_key = if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl"
+        let (scripts_btn_text, clear_btn_text, footer_hints_text) = {
+            let settings = &self.app_state.read(cx).settings;
+            let scripts_text = match settings.shortcut_label(ShortcutAction::ToggleScriptsDrawer) {
+                Some(k) => format!("{k} {scripts_label}"),
+                None => scripts_label.clone(),
+            };
+            let clear_text = match settings.shortcut_label(ShortcutAction::TerminalClear) {
+                Some(k) => format!("{k} {clear_hint}"),
+                None => clear_hint.clone(),
+            };
+            let mut parts = Vec::with_capacity(2);
+            if let Some(k) = settings.shortcut_label(ShortcutAction::TerminalFind) {
+                parts.push(format!("{k} {find_hint}"));
+            }
+            if let Some(k) = settings.shortcut_label(ShortcutAction::CommandPalette) {
+                parts.push(format!("{k} {quick_label}"));
+            }
+            (scripts_text, clear_text, parts.join("  |  "))
         };
 
         let dot_color = if is_live {
@@ -2964,13 +3361,33 @@ impl WorkspaceView {
                                 this.toggle_terminal_scripts_drawer(window, cx);
                             }))
                             .child(Icon::new(IconName::FileCode).w(px(12.5)).h(px(12.5)))
-                            .child(SharedString::from(format!(
-                                "{mod_key}+Shift+S {scripts_label}"
-                            ))),
+                            .child(SharedString::from(scripts_btn_text)),
                     )
-                    .child(SharedString::from(format!(
-                        "{mod_key}+F {find_hint}  |  {mod_key}+K {quick_label}"
-                    )))
+                    .child(
+                        div()
+                            .id("status-clear-terminal")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(RADIUS_SM))
+                            .text_color(rgb_hsla(palette.text_secondary))
+                            .hover(|s| {
+                                s.bg(rgb_hsla(palette.bg_selected))
+                                    .text_color(rgb_hsla(palette.accent_text))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_active_terminal(window, cx);
+                            }))
+                            .child(Icon::new(IconName::Eraser).w(px(12.5)).h(px(12.5)))
+                            .child(SharedString::from(clear_btn_text)),
+                    )
+                    .children(
+                        (!footer_hints_text.is_empty())
+                            .then(|| SharedString::from(footer_hints_text)),
+                    )
                     .child(SharedString::from(format!("{pane_count} {pane_word}"))),
             )
     }
@@ -3458,11 +3875,6 @@ impl WorkspaceView {
         let no_hosts_text = i18n.t("chrome.new_tab_menu.no_hosts").to_string();
         let no_match_text = i18n.t("chrome.new_tab_menu.no_match").to_string();
         let add_host_label = i18n.t("chrome.new_tab_menu.add_host").to_string();
-        let mod_key = if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl"
-        };
 
         let query = self
             .new_tab_menu_search_input
@@ -3508,6 +3920,10 @@ impl WorkspaceView {
         #[cfg(target_os = "windows")]
         let (admin_bg, admin_fg) = palette.tag_pair_hsla(TagColor::Peach);
         let (wsl_bg, wsl_fg) = palette.tag_pair_hsla(TagColor::Sage);
+        let local_shortcut_label = state.settings.shortcut_label(ShortcutAction::NewLocalTab);
+        #[cfg(target_os = "windows")]
+        let admin_shortcut_label = state.settings.shortcut_label(ShortcutAction::NewAdminTab);
+        let wsl_shortcut_label = state.settings.shortcut_label(ShortcutAction::NewWslTab);
 
         let local_group = div()
             .px(px(6.0))
@@ -3577,7 +3993,7 @@ impl WorkspaceView {
                                     .child(SharedString::from(local_desc)),
                             ),
                     )
-                    .child(
+                    .children(local_shortcut_label.map(|label| {
                         div()
                             .flex_shrink_0()
                             .px(px(6.0))
@@ -3588,8 +4004,8 @@ impl WorkspaceView {
                             .border_color(rgba_hsla(palette.border_subtle))
                             .text_size(px(11.0))
                             .text_color(rgb_hsla(palette.text_muted))
-                            .child(SharedString::from(format!("{mod_key}+T"))),
-                    ),
+                            .child(SharedString::from(label))
+                    })),
             );
 
         #[cfg(target_os = "windows")]
@@ -3645,7 +4061,7 @@ impl WorkspaceView {
                                 .child(SharedString::from(admin_desc)),
                         ),
                 )
-                .child(
+                .children(admin_shortcut_label.map(|label| {
                     div()
                         .flex_shrink_0()
                         .px(px(6.0))
@@ -3656,8 +4072,8 @@ impl WorkspaceView {
                         .border_color(rgba_hsla(palette.border_subtle))
                         .text_size(px(11.0))
                         .text_color(rgb_hsla(palette.text_muted))
-                        .child(SharedString::from("Ctrl+Shift+T")),
-                ),
+                        .child(SharedString::from(label))
+                })),
         );
 
         let mut local_group = local_group;
@@ -3725,19 +4141,24 @@ impl WorkspaceView {
                                     .child(SharedString::from(subtitle)),
                             ),
                     )
-                    .children(show_shortcut.then(|| {
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(rgb_hsla(palette.bg_subtle))
-                            .border_1()
-                            .border_color(rgba_hsla(palette.border_subtle))
-                            .text_size(px(11.0))
-                            .text_color(rgb_hsla(palette.text_muted))
-                            .child(SharedString::from("Ctrl+Shift+L"))
-                    })),
+                    .children(
+                        show_shortcut
+                            .then(|| wsl_shortcut_label.clone())
+                            .flatten()
+                            .map(|label| {
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(rgb_hsla(palette.bg_subtle))
+                                    .border_1()
+                                    .border_color(rgba_hsla(palette.border_subtle))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb_hsla(palette.text_muted))
+                                    .child(SharedString::from(label))
+                            }),
+                    ),
             );
         }
 
