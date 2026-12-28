@@ -2874,22 +2874,27 @@ impl WorkspaceView {
                 #[cfg(target_os = "windows")]
                 {
                     self.open_admin_local_terminal(window, cx);
-                    return true;
+                    true
                 }
                 #[cfg(not(target_os = "windows"))]
-                false
+                {
+                    false
+                }
             }
             ShortcutAction::NewWslTab => {
                 #[cfg(target_os = "windows")]
                 {
                     if !self.app_state.read(cx).wsl_distros.is_empty() {
                         self.open_wsl_terminal(None, window, cx);
-                        return true;
+                        true
+                    } else {
+                        false
                     }
-                    return false;
                 }
                 #[cfg(not(target_os = "windows"))]
-                false
+                {
+                    false
+                }
             }
             ShortcutAction::CloseTab => {
                 if let TopTab::Terminal(tab_id) = self.active_tab {
